@@ -1,0 +1,90 @@
+/// The root of the window and the helpers that the other draw files share.
+namespace suture
+
+/// Identity of the composer text area, for keyboard focus.
+pub fn composer_id() -> ui.Id {
+    ui.key("root").child("main").child("composer").child("card").child("input")
+}
+
+/// Identity of the message list of the thread with `thread_id`. Each thread has its own
+/// list, so each one keeps its own scroll position.
+pub fn messages_id(thread_id: u64) -> ui.Id {
+    ui.key("root").child("main").child("thread").index(thread_id).child("msgs")
+}
+
+/// Draws the whole window: the sidebar, a rule, and the chat column.
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let p = palette(app.dark)
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.NewThread)
+        v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, Msg.ToggleTheme)
+        for n in 1..=9u64 {
+            v.key(ui.KeyIn.Char { ch: 48u32 + n.to_u32() }, ui.Mods { cmd: true }, Msg.SelectNth { n })
+        }
+        draw_sidebar(app, p, mut v)
+        v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if app.has_thread() {
+                draw_header(app, p, mut v)
+                draw_messages(app, p, mut v)
+                draw_composer(app, p, mut v)
+            }
+        }
+    }
+}
+
+/// An SF Symbol in a square box of `size` points, drawn in `color`.
+pub fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, size, size * 0.82, 1u8, ui.IconTint.Color { color })
+}
+
+/// A small arc that turns, for a tool or a thread that runs.
+pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    v.canvas(key, ui.Size.new(size, size)) { mut c, _ =>
+        let st = ui.canvas.StrokeStyle {
+            width: 1.6, ink: color, caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Spin { rad_per_s: 5.0 }
+        }
+        c.arc(ui.canvas.Pt.new(size * 0.5, size * 0.5), size * 0.5 - 2.0, 0.0, 4.4, st)
+    }
+}
+
+/// Empty room that takes the free width of a row.
+pub fn fill(mut v: ui.View<Msg>, key: str) {
+    v.spacer(key, .Fill, .Fixed(1.0))
+}
+
+/// The name that the interface shows for a provider.
+pub fn provider_name(p: suture.model.Provider) -> str {
+    match p {
+        .Claude => "Claude"
+        .Codex => "Codex"
+    }
+}
+
+/// A path for display: the home folder becomes `~`.
+pub fn show_path(path: str, home: str) -> str {
+    if path.is_empty() { return "No folder" }
+    if !home.is_empty() && path.starts_with(home) {
+        let rest = path[home.len()..path.len()]
+        if rest.is_empty() { return "~" }
+        if rest.starts_with("/") {
+            let out = "~"
+            out.push(rest)
+            return out
+        }
+    }
+    path.clone()
+}
+
+/// The last component of a path: the name of a project folder.
+pub fn folder_name(path: str) -> str {
+    if path.is_empty() { return "No folder" }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47u8 { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47u8 { start -= 1 }
+    if start >= end { return path.clone() }
+    path[start..end].clone()
+}

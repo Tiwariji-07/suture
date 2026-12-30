@@ -1,0 +1,174 @@
+/// The command-line flags of the app.
+namespace suture
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub struct Args {
+    /// `--demo`: start with the built-in threads.
+    pub demo: bool = false
+    /// `--light`: the light theme. The default is dark.
+    pub light: bool = false
+    /// `--stress`: one thread with 500 messages, and a frame time report.
+    pub stress: bool = false
+    /// `--screenshot PATH`: draw off screen, write a PNG and exit.
+    pub screenshot: Option<str> = .None
+    /// `--size WxH`: the size of the window in points.
+    pub width: f32 = WINDOW_W
+    pub height: f32 = WINDOW_H
+    /// `--thread N`: select the thread at place N of the sidebar, counted from 1.
+    pub thread: u64 = 0
+    /// `--open`: open every card of the selected thread.
+    pub open: bool = false
+    /// `--draft TEXT`: put text in the composer.
+    pub draft: str = ""
+    /// `--send TEXT`: send a prompt to the selected thread before the first frame.
+    pub send: str = ""
+    /// `--ticks N`: run N steps of the demo stream before the first frame.
+    pub ticks: u64 = 0
+    /// `--deny` and `--allow`: answer the approval request after the ticks.
+    pub answer: Option<bool> = .None
+    /// `--messages N`: the number of messages in the thread of `--stress`.
+    pub messages: u64 = STRESS_MESSAGES
+    /// `--quit-after MS`: close the real window after this time. For checks of the loop.
+    pub quit_after: u64 = 0
+    /// `--live-shot PATH`: write a PNG of the real window when it closes.
+    pub live_shot: Option<str> = .None
+    pub help: bool = false
+    /// A message for the user when the flags are wrong.
+    pub error: Option<str> = .None
+}
+
+pub const USAGE: str = "usage: suture [flags]\n  --demo             start with built-in threads that show every part and status\n  --light            use the light theme (the default is dark)\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the demo agent\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval request after the ticks\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
+
+/// Reads a decimal number. Gives `.None` for an empty text or for a character that is no digit.
+pub fn parse_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 9 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10 + (b - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+/// Reads a size such as `1180x760`.
+pub fn parse_size(text: str) -> Option<(f32, f32)> {
+    let parts = text.split("x")
+    if parts.len() != 2 { return .None }
+    let .Some(w) = parse_number(parts[0]) else { return .None }
+    let .Some(h) = parse_number(parts[1]) else { return .None }
+    if w < 200 || h < 200 || w > 8000 || h > 8000 { return .None }
+    .Some((w.to_f32(), h.to_f32()))
+}
+
+/// Reads the flags. `words` are the arguments after the program name.
+pub fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        let value = if i + 1 < words.len() { Option<str>.Some(words[i + 1].clone()) } else { Option<str>.None }
+        let takes_value = w == "--screenshot" || w == "--size" || w == "--thread" || w == "--draft" || w == "--send" || w == "--ticks" || w == "--messages" || w == "--quit-after" || w == "--live-shot"
+        if takes_value {
+            let .Some(val) = value else {
+                a.error = .Some("${w} needs a value")
+                return a
+            }
+            if w == "--screenshot" {
+                a.screenshot = .Some(val)
+            } else if w == "--live-shot" {
+                a.live_shot = .Some(val)
+            } else if w == "--draft" {
+                a.draft = val
+            } else if w == "--send" {
+                a.send = val
+            } else if w == "--size" {
+                let .Some((width, height)) = parse_size(val) else {
+                    a.error = .Some("--size needs WxH, for example 1180x760")
+                    return a
+                }
+                a.width = width
+                a.height = height
+            } else {
+                let .Some(n) = parse_number(val) else {
+                    a.error = .Some("${w} needs a number")
+                    return a
+                }
+                if w == "--thread" {
+                    a.thread = n
+                } else if w == "--messages" {
+                    a.messages = n
+                } else if w == "--quit-after" {
+                    a.quit_after = n
+                } else {
+                    a.ticks = n
+                }
+            }
+            i += 2
+            continue
+        }
+        if w == "--demo" {
+            a.demo = true
+        } else if w == "--light" {
+            a.light = true
+        } else if w == "--dark" {
+            a.light = false
+        } else if w == "--stress" {
+            a.stress = true
+        } else if w == "--open" {
+            a.open = true
+        } else if w == "--allow" {
+            a.answer = .Some(true)
+        } else if w == "--deny" {
+            a.answer = .Some(false)
+        } else if w == "--help" || w == "-h" {
+            a.help = true
+        } else {
+            a.error = .Some("unknown flag ${w}")
+            return a
+        }
+        i += 1
+    }
+    a
+}
+
+/// Builds the first state of the app from the flags.
+pub fn start_app(a: Args, cwd: str, home: str) -> App {
+    let app = App.new(!a.light, cwd, home)
+    if a.stress {
+        app.threads = [stress_thread(1, a.messages)]
+        app.next_id = 2
+    } else if a.demo {
+        app.threads = demo_threads()
+        app.next_id = app.threads.len() + 1
+        app.open = demo_open()
+    }
+    if a.thread >= 1 {
+        let order = app.sidebar_order()
+        if a.thread <= order.len() { app.selected = order[a.thread - 1] }
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    if !a.send.is_empty() {
+        app.composer.insert(a.send)
+        on(mut app, .Send, mut cmds)
+    }
+    for _ in 0..a.ticks {
+        on(mut app, .Tick, mut cmds)
+    }
+    if a.answer is .Some(allow) {
+        on(mut app, if allow { .Approve } else { .Deny }, mut cmds)
+        for _ in 0..a.ticks {
+            on(mut app, .Tick, mut cmds)
+        }
+    }
+    if a.open { app.open = all_cards(app, app.selected) }
+    if !a.draft.is_empty() {
+        app.composer.insert(a.draft.replace("\\n", "\n"))
+        app.composer_focused = true
+    }
+    app
+}
+
+/// Messages in the thread of `--stress`.
+pub const STRESS_MESSAGES: u64 = 500

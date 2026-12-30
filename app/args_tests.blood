@@ -1,0 +1,141 @@
+/// Tests for the command-line flags and the first state they build.
+namespace suture
+
+test "no flags give the defaults" {
+    let a = parse_args([])
+    assert a == Args {}
+    assert !a.demo && !a.light && !a.stress
+    assert a.width == WINDOW_W && a.height == WINDOW_H
+}
+
+test "each flag sets its field" {
+    let a = parse_args(["--demo", "--light", "--screenshot", "out.png", "--size", "900x600", "--thread", "3", "--open", "--draft", "hi", "--send", "go", "--ticks", "40", "--deny", "--messages", "50"])
+    assert a.error is .None
+    assert a.demo && a.light && a.open
+    assert a.screenshot == .Some("out.png")
+    assert a.width == 900.0 && a.height == 600.0
+    assert a.thread == 3
+    assert a.draft == "hi"
+    assert a.send == "go"
+    assert a.ticks == 40
+    assert a.answer == .Some(false)
+    assert a.messages == 50
+    assert parse_args(["--stress"]).stress
+    assert parse_args(["--allow"]).answer == .Some(true)
+    assert parse_args(["--help"]).help
+    assert parse_args(["--quit-after", "500", "--live-shot", "x.png"]).quit_after == 500
+}
+
+test "a wrong flag gives an error" {
+    assert parse_args(["--nope"]).error == .Some("unknown flag --nope")
+    assert parse_args(["--screenshot"]).error == .Some("--screenshot needs a value")
+    assert parse_args(["--size", "big"]).error is .Some(_)
+    assert parse_args(["--size", "10x10"]).error is .Some(_)
+    assert parse_args(["--thread", "two"]).error == .Some("--thread needs a number")
+}
+
+test "numbers and sizes parse" {
+    assert parse_number("0") == .Some(0)
+    assert parse_number("1180") == .Some(1180)
+    assert parse_number("") is .None
+    assert parse_number("12a") is .None
+    assert parse_number("-3") is .None
+    assert parse_number("1234567890") is .None
+    assert parse_size("1180x760") == .Some((1180.0, 760.0))
+    assert parse_size("1180") is .None
+    assert parse_size("1180x760x2") is .None
+}
+
+test "the default start is one new thread in the dark theme" {
+    let app = start_app(Args {}, "/work/demo", "/home/me")
+    assert app.dark
+    assert app.threads.len() == 1
+    assert app.threads[0].messages.is_empty()
+    assert app.threads[0].cwd == "/work/demo"
+}
+
+test "the demo start shows every status and every part kind" {
+    let app = start_app(Args { demo: true, light: true }, "", "")
+    assert !app.dark
+    let idle = false
+    let running = false
+    let waiting = false
+    let failed = false
+    let text = false
+    let thinking = false
+    let pending = false
+    let run_tool = false
+    let done = false
+    let fail_tool = false
+    let denied = false
+    let diff = false
+    for t in app.threads {
+        match t.status {
+            .Idle => idle = true
+            .Running => running = true
+            .WaitingApproval => waiting = true
+            .Failed => failed = true
+        }
+        if t.status == .WaitingApproval { assert t.approval is .Some(_) }
+        for m in t.messages {
+            for part in m.parts {
+                match part {
+                    .Text { .. } => text = true
+                    .Thinking { .. } => thinking = true
+                    .Tool { call } => {
+                        match call.status {
+                            .Pending => pending = true
+                            .Running => run_tool = true
+                            .Done => done = true
+                            .Failed => fail_tool = true
+                            .Denied => denied = true
+                        }
+                        if !call.diff.is_empty() { diff = true }
+                    }
+                }
+            }
+        }
+    }
+    assert idle && running && waiting && failed
+    assert text && thinking
+    assert pending && run_tool && done && fail_tool && denied && diff
+    // The card with the diff starts open.
+    assert app.open.len() == 1
+    let k = app.open[0]
+    if app.threads[0].messages[k.msg].parts[k.part] is .Tool { call } {
+        assert !call.diff.is_empty()
+    } else {
+        assert false
+    }
+    // Thread ids are unique, and the next new thread gets a new one.
+    assert app.next_id == 7
+}
+
+test "the stress start has one thread with the asked number of messages" {
+    let app = start_app(Args { stress: true }, "", "")
+    assert app.threads.len() == 1
+    assert app.threads[0].messages.len() == 500
+    let small = start_app(Args { stress: true, messages: 7 }, "", "")
+    assert small.threads[0].messages.len() == 7
+}
+
+test "thread, open, draft, send and ticks prepare a state for a screenshot" {
+    let app = start_app(Args { demo: true, thread: 4, open: true, draft: "line one\\nline two" }, "", "")
+    assert app.selected == 3
+    assert app.open.len() == 2
+    assert app.composer.text == "line one\nline two"
+    assert app.composer_focused
+
+    let sent = start_app(Args { send: "change it", ticks: 400 }, "", "")
+    assert sent.threads[0].status == .WaitingApproval
+    let allowed = start_app(Args { send: "change it", ticks: 400, answer: .Some(true) }, "", "")
+    assert allowed.threads[0].status == .Idle
+}
+
+test "all_cards lists the tool and thinking parts of a thread" {
+    let app = start_app(Args { demo: true }, "", "")
+    let cards = all_cards(app, 0)
+    assert cards.len() == 4
+    assert cards[0] == CardKey { thread: 1, msg: 1, part: 0 }
+    assert all_cards(app, 99).is_empty()
+}

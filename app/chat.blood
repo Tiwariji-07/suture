@@ -1,0 +1,420 @@
+/// The chat column above the composer: the header of the selected thread and its messages.
+namespace suture
+
+/// The header: the title on the left, and the provider, model and working directory after it.
+pub fn draw_header(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    let pad = ui.Insets.xy(TOPBAR_PAD_X, 0.0)
+    v.row("header", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, gap: 12.0, pad }) { mut v =>
+        let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
+        v.text_box("title", t.title, .Fill, .Fixed(20.0), title)
+        draw_status_label(p, t.status, mut v)
+        let chip = v.style(ui.Style { radius: RADIUS_SM + 2.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(8.0, 3.0) })
+        v.row("provider", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: chip }) { mut v =>
+            icon(mut v, "icon", provider_symbol(t.provider), 12.0, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+            v.text("name", provider_name(t.provider), label)
+        }
+        let meta = v.style(ui.Style { color: .Some(p.muted), font: font_mono_small() })
+        v.text("model", if t.model.is_empty() { "default model" } else { t.model }, meta)
+        v.row("cwd", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            icon(mut v, "icon", "folder", 13.0, p.muted)
+            v.text("path", show_path(t.cwd, app.home), meta)
+        }
+    }
+}
+
+/// The symbol that stands for a provider.
+pub fn provider_symbol(provider: suture.model.Provider) -> str {
+    match provider {
+        .Claude => "sparkle"
+        .Codex => "chevron.left.forwardslash.chevron.right"
+    }
+}
+
+priv fn draw_status_label(p: Palette, status: suture.model.ThreadStatus, mut v: ui.View<Msg>) {
+    if status == .Idle { return }
+    let (word, ink) = match status {
+        .Running => ("Working", p.running)
+        .WaitingApproval => ("Waiting for approval", p.warning)
+        .Failed => ("Failed", p.error)
+        .Idle => ("", p.muted)
+    }
+    v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        draw_thread_mark(p, status, mut v)
+        let label = v.style(ui.Style { color: .Some(ink), font: font_small_medium() })
+        v.text("word", word, label)
+    }
+}
+
+/// The gutter on each side of the chat column, which is smaller in a narrow window.
+pub fn chat_gutter(mut v: ui.View<Msg>) -> f32 {
+    if v.vp().w - SIDEBAR_W < CHAT_MAX_W + CHAT_GUTTER { CHAT_GUTTER_NARROW } else { CHAT_GUTTER }
+}
+
+/// The message list of the selected thread. It scrolls, and the loop keeps it at the bottom.
+pub fn draw_messages(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    let gutter = chat_gutter(mut v)
+    v.col_at("thread", t.id, ui.Box { h: .Fill }) { mut v =>
+        if t.messages.is_empty() {
+            draw_empty(app, p, mut v)
+            return
+        }
+        let pad = ui.Insets { left: gutter, top: CHAT_TOP_PAD, right: gutter, bottom: CHAT_BOTTOM_PAD }
+        // The top of the list fades under the header, as the timeline of T3 Code does.
+        let fade = v.style(ui.Style { scroll_fade_top: SCROLL_FADE })
+        v.scroll("msgs", ui.Box { h: .Fill, pad, style: fade }) { mut v =>
+            // A scroll does not center its children, so a row centers the column.
+            v.row("lane", ui.Box { justify: .Center }) { mut v =>
+                v.col("column", ui.Box { max_w: CHAT_MAX_W, gap: MESSAGE_GAP }) { mut v =>
+                    for i in 0..t.messages.len() {
+                        // A message that did not change comes from the last frame. With 500
+                        // messages, a streamed piece of text then draws one message, not 500.
+                        let stamp = message_stamp(app, t.id, i, t.messages[i])
+                        if v.begin_memo_prefixed("msg", i, stamp) is .Some(memo) {
+                            let complete = false
+                            defer {
+                                if complete { v.end_memo(move memo) } else { v.abort_memo(move memo) }
+                            }
+                            let group = v.open_col_ix(i, ui.Box { gap: PART_GAP })
+                            defer v.end(move group)
+                            if t.messages[i].role == .User {
+                                draw_user_message(t.messages[i], p, mut v)
+                            } else {
+                                draw_assistant_message(app, t.id, i, t.messages[i], p, mut v)
+                            }
+                            complete = true
+                        }
+                    }
+                    draw_tail(t, p, mut v)
+                }
+            }
+        }
+        if !app.follow { draw_jump(p, mut v) }
+    }
+}
+
+/// A number that changes when anything that `draw` reads for one message changes: its
+/// text, its tool calls, which of its cards are open, and the theme.
+pub fn message_stamp(app: App, thread: u64, index: u64, m: suture.model.Message) -> u64 {
+    let h = Stamp.new()
+    h.add(thread)
+    h.add(index)
+    h.add(if app.dark { 1u64 } else { 0u64 })
+    h.add(if m.role == .User { 1u64 } else { 2u64 })
+    for i in 0..m.parts.len() {
+        match m.parts[i] {
+            .Text { md } => {
+                h.add(11)
+                h.text(md)
+            }
+            .Thinking { text } => {
+                h.add(12)
+                h.text(text)
+                h.add(if app.is_open(CardKey { thread, msg: index, part: i }) { 1u64 } else { 0u64 })
+            }
+            .Tool { call } => {
+                h.add(13)
+                h.text(call.name)
+                h.text(call.title)
+                h.text(call.output)
+                h.text(call.diff)
+                h.add(tool_status_code(call.status))
+                h.add(if app.is_open(CardKey { thread, msg: index, part: i }) { 1u64 } else { 0u64 })
+            }
+        }
+    }
+    h.value
+}
+
+priv fn tool_status_code(s: suture.model.ToolStatus) -> u64 {
+    match s {
+        .Pending => 1
+        .Running => 2
+        .Done => 3
+        .Failed => 4
+        .Denied => 5
+    }
+}
+
+/// An FNV-1a hash of numbers and texts.
+@derive(Copy)
+pub struct Stamp {
+    pub value: u64
+}
+
+pub fn Stamp.new() -> Stamp { Stamp { value: 0xcbf29ce484222325u64 } }
+
+@overflow(wrap)
+pub fn Stamp.add(mut s: Stamp, n: u64) {
+    s.value = (s.value ^ n) * 0x100000001b3u64
+}
+
+@overflow(wrap)
+pub fn Stamp.text(mut s: Stamp, t: str) {
+    let h = s.value
+    for i in 0..t.len() {
+        h = (h ^ t.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    // The length keeps "ab" + "c" apart from "a" + "bc".
+    s.value = (h ^ t.len()) * 0x100000001b3u64
+}
+
+/// The empty state of a thread with no messages.
+priv fn draw_empty(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(CHAT_GUTTER) }) { mut v =>
+        icon(mut v, "icon", provider_symbol(t.provider), 28.0, p.muted)
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        let title = v.style(ui.Style { color: .Some(p.fg), font: font_title() })
+        v.text("title", "What do you want to do?", title)
+        let sub = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+        v.text("sub", "${provider_name(t.provider)} starts in ${show_path(t.cwd, app.home)}", sub)
+    }
+}
+
+/// A user message: a bubble on the right that takes at most 80% of the column.
+priv fn draw_user_message(m: suture.model.Message, p: Palette, mut v: ui.View<Msg>) {
+    let bubble = v.style(ui.Style { bg: .Some(p.message), radius: RADIUS_2XL, pad: ui.Insets.all(BUBBLE_PAD) })
+    v.row("user", ui.Box { justify: .End }) { mut v =>
+        v.col("bubble", ui.Box { w: .Hug, max_w: CHAT_MAX_W * BUBBLE_MAX_FRACTION, gap: PART_GAP, style: bubble }) { mut v =>
+            for i in 0..m.parts.len() {
+                if m.parts[i] is .Text { md } { draw_markdown(mut v, "text-${i}", md, p, p.fg) }
+            }
+        }
+    }
+}
+
+/// An assistant message: its parts in order, with no bubble.
+priv fn draw_assistant_message(app: App, thread: u64, msg: u64, m: suture.model.Message, p: Palette, mut v: ui.View<Msg>) {
+    for i in 0..m.parts.len() {
+        let key = CardKey { thread, msg, part: i }
+        match m.parts[i] {
+            .Text { md } => draw_markdown(mut v, "text-${i}", md, p, p.fg_soft)
+            .Thinking { text } => draw_thinking(app.is_open(key), key, text, p, mut v)
+            .Tool { call } => draw_tool(app.is_open(key), key, call, p, mut v)
+        }
+    }
+    // `pkg/ui` has no text selection, so each reply with text has a copy button. It is
+    // faint until the pointer is over it.
+    let has_text = false
+    for part in m.parts {
+        if part is .Text { .. } { has_text = true }
+    }
+    if !has_text { return }
+    let copy = v.style(ui.Style {
+        opacity: COPY_REST_OPACITY, hover_opacity: .Some(1.0), radius: RADIUS - 2.0, hover_bg: .Some(p.accent)
+    })
+    v.row("copy", ui.Box { w: .Fixed(CONTROL_H - 6.0), h: .Fixed(CONTROL_H - 6.0), align: .Center, justify: .Center, style: copy }) { mut v =>
+        v.on_click(Msg.CopyMessage { thread, msg })
+        icon(mut v, "icon", "doc.on.doc", ICON_SM, p.muted)
+    }
+}
+
+/// The row that opens and closes a card: a mark, a name, a title that is cut to one line,
+/// and an arrow.
+priv fn card_head_style(p: Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.accent), pad: ui.Insets.xy(4.0, TOOL_ROW_PAD_Y) })
+}
+
+/// A thinking block. It is closed until the user opens it.
+priv fn draw_thinking(open: bool, key: CardKey, text: str, p: Palette, mut v: ui.View<Msg>) {
+    v.col_at("think", key.part, ui.Box { gap: 4.0 }) { mut v =>
+        let head = card_head_style(p, mut v)
+        v.row("head", ui.Box { w: .Hug, align: .Center, gap: TOOL_ROW_GAP, style: head }) { mut v =>
+            v.on_click(Msg.ToggleCard { key })
+            icon(mut v, "icon", "brain", ICON, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+            v.text("label", "Thinking", label)
+            icon(mut v, "arrow", if open { "chevron.down" } else { "chevron.right" }, 11.0, p.label)
+        }
+        if open {
+            v.row("body", ui.Box { gap: TOOL_ROW_GAP, pad: ui.Insets { left: 11.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+                v.rect("rule", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border), radius: 1.0 }) })
+                v.col("text", ui.Box { pad: ui.Insets { left: TOOL_BODY_INDENT - 23.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    draw_markdown(mut v, "md", text, p, p.muted)
+                }
+            }
+        }
+    }
+}
+
+/// A tool card: a status mark, the tool name and the title. A click opens it to show the
+/// output and, when there is a diff, the diff.
+priv fn draw_tool(open: bool, key: CardKey, call: suture.model.ToolCall, p: Palette, mut v: ui.View<Msg>) {
+    v.col_at("tool", key.part, ui.Box { gap: 4.0 }) { mut v =>
+        let head = card_head_style(p, mut v)
+        v.row("head", ui.Box { align: .Center, gap: TOOL_ROW_GAP, style: head }) { mut v =>
+            v.on_click(Msg.ToggleCard { key })
+            v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center }) { mut v =>
+                draw_tool_mark(p, call.status, mut v)
+            }
+            let name = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
+            v.text("name", call.name, name)
+            let failed = call.status == .Failed || call.status == .Denied
+            let title = v.style(ui.Style { color: .Some(if failed { p.error } else { p.muted }), font: font_mono_small() })
+            v.text_box("title", call.title, .Fill, .Fixed(18.0), title)
+            if call.status == .Denied {
+                let tag = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
+                v.text("tag", "Denied", tag)
+            }
+            icon(mut v, "arrow", if open { "chevron.down" } else { "chevron.right" }, 11.0, p.label)
+        }
+        if open { draw_tool_body(call, p, mut v) }
+    }
+}
+
+priv fn draw_tool_mark(p: Palette, status: suture.model.ToolStatus, mut v: ui.View<Msg>) {
+    match status {
+        .Pending => icon(mut v, "pending", "clock", ICON_SM, p.muted)
+        .Running => spinner(mut v, "running", ICON_SM, p.running)
+        .Done => icon(mut v, "done", "checkmark", ICON_SM, p.success)
+        .Failed => icon(mut v, "failed", "xmark", ICON_SM, p.error)
+        .Denied => icon(mut v, "denied", "nosign", ICON_SM, p.warning)
+    }
+}
+
+/// The open part of a tool card: the output, then the diff as plain colored lines.
+priv fn draw_tool_body(call: suture.model.ToolCall, p: Palette, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style {
+        bg: .Some(p.code_bg), radius: RADIUS, border_w: 1.0, border: .Some(p.border), clip_children: true
+    })
+    v.col("body", ui.Box { pad: ui.Insets { left: TOOL_BODY_INDENT, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        v.col("frame", ui.Box { style: frame }) { mut v =>
+            let code = v.style(ui.Style { color: .Some(p.label), font: font_code() })
+            let note = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+            if call.output.is_empty() && call.diff.is_empty() {
+                v.col("none", ui.Box { pad: ui.Insets.all(TOOL_BODY_PAD) }) { mut v =>
+                    v.text("note", tool_wait_note(call.status), note)
+                }
+            }
+            if !call.output.is_empty() {
+                v.col("output", ui.Box { pad: ui.Insets.all(TOOL_BODY_PAD) }) { mut v =>
+                    let lines = call.output.lines()
+                    let shown = std.num.min(lines.len(), TOOL_OUTPUT_MAX_LINES)
+                    for i in 0..shown {
+                        if lines[i].is_empty() {
+                            v.spacer("blank-${i}", .Fixed(1.0), .Fixed(LEADING_CODE))
+                        } else {
+                            v.item_styled(i, lines[i], code)
+                        }
+                    }
+                    if lines.len() > shown {
+                        v.text("more", "… ${lines.len() - shown} more lines", note)
+                    }
+                }
+            }
+            if !call.diff.is_empty() {
+                if !call.output.is_empty() {
+                    v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+                }
+                draw_diff(call.diff, p, mut v)
+            }
+        }
+    }
+}
+
+priv fn tool_wait_note(status: suture.model.ToolStatus) -> str {
+    match status {
+        .Pending => "Waiting to start."
+        .Running => "Running. No output yet."
+        .Done => "No output."
+        .Failed => "Failed with no output."
+        .Denied => "Denied."
+    }
+}
+
+/// What a line of unified diff text is.
+@derive(Copy, Eq, Show)
+pub enum DiffKind { Add, Del, Hunk, File, Context }
+
+/// Classifies one line of unified diff text by its first characters.
+pub fn diff_kind(line: str) -> DiffKind {
+    if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
+        return .File
+    }
+    if line.starts_with("@@") { return .Hunk }
+    if line.starts_with("+") { return .Add }
+    if line.starts_with("-") { return .Del }
+    .Context
+}
+
+/// The diff as plain lines: green for added, red for removed, blue for hunk headers.
+priv fn draw_diff(diff: str, p: Palette, mut v: ui.View<Msg>) {
+    let add = v.style(ui.Style { color: .Some(p.diff_add), font: font_code() })
+    let del = v.style(ui.Style { color: .Some(p.diff_del), font: font_code() })
+    let hunk = v.style(ui.Style { color: .Some(p.info), font: font_code() })
+    let file = v.style(ui.Style { color: .Some(p.muted), font: font_code() })
+    let context = v.style(ui.Style { color: .Some(p.label), font: font_code() })
+    let add_row = v.style(ui.Style { bg: .Some(p.diff_add_bg) })
+    let del_row = v.style(ui.Style { bg: .Some(p.diff_del_bg) })
+    let row_pad = ui.Insets.xy(TOOL_BODY_PAD, 0.0)
+    v.col("diff", ui.Box { pad: ui.Insets.xy(0.0, TOOL_BODY_PAD - 4.0) }) { mut v =>
+        let lines = diff.lines()
+        let shown = std.num.min(lines.len(), DIFF_MAX_LINES)
+        for i in 0..shown {
+            let kind = diff_kind(lines[i])
+            let row = match kind {
+                .Add => add_row
+                .Del => del_row
+                _ => ui.StyleId.none()
+            }
+            let ink = match kind {
+                .Add => add
+                .Del => del
+                .Hunk => hunk
+                .File => file
+                .Context => context
+            }
+            v.row_ix(i, ui.Box { pad: row_pad, min_h: LEADING_CODE, align: .Center, style: row }) { mut v =>
+                v.text_box("line", if lines[i].is_empty() { " " } else { lines[i] }, .Fill, .Hug, ink)
+            }
+        }
+        if lines.len() > shown {
+            let note = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+            v.row("more", ui.Box { pad: row_pad }) { mut v =>
+                v.text("note", "… ${lines.len() - shown} more lines", note)
+            }
+        }
+    }
+}
+
+/// The end of the list: a "working" line while the thread runs, or the error after it failed.
+priv fn draw_tail(t: suture.model.Thread, p: Palette, mut v: ui.View<Msg>) {
+    if t.status == .Running {
+        v.row("working", ui.Box { align: .Center, gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            spinner(mut v, "spin", ICON_SM, p.running)
+            let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+            v.text("label", "Working…", label)
+        }
+    }
+    if t.status == .Failed && !t.error.is_empty() {
+        let banner = v.style(ui.Style {
+            bg: .Some(p.error_surface), radius: RADIUS_XL, pad: ui.Insets.xy(12.0, 10.0)
+        })
+        v.row("error", ui.Box { gap: TOOL_ROW_GAP, style: banner }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(LEADING_RELAXED - 3.0), align: .Center, justify: .Center }) { mut v =>
+                icon(mut v, "icon", "exclamationmark.triangle.fill", ICON_SM, p.error)
+            }
+            let text = v.style(ui.Style { color: .Some(p.error), font: font_body() })
+            v.text_box("text", t.error, .Fill, .Hug, text)
+        }
+    }
+}
+
+/// A button over the list that goes back to the newest message.
+priv fn draw_jump(p: Palette, mut v: ui.View<Msg>) {
+    v.row("jump", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        let pill = v.style(ui.Style {
+            bg: .Some(p.card), hover_bg: .Some(p.accent), corners: .Capsule
+            border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(12.0, 5.0)
+        })
+        v.row("pill", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: pill }) { mut v =>
+            v.on_click(Msg.JumpToBottom)
+            icon(mut v, "icon", "arrow.down", 12.0, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.muted), font: font_small_medium() })
+            v.text("label", "Newest messages", label)
+        }
+    }
+}

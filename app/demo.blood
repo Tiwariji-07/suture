@@ -1,0 +1,159 @@
+/// Built-in threads for `--demo` and `--stress`. They show every part kind and every status
+/// with no agent and no network.
+namespace suture
+
+priv fn text(md: str) -> suture.model.Part { .Text { md: md.clone() } }
+
+priv fn thinking(t: str) -> suture.model.Part { .Thinking { text: t.clone() } }
+
+priv fn tool(id: str, name: str, title: str, status: suture.model.ToolStatus, output: str, diff: str) -> suture.model.Part {
+    .Tool { call: suture.model.ToolCall {
+        id: id.clone(), name: name.clone(), title: title.clone(), status
+        output: output.clone(), diff: diff.clone()
+    } }
+}
+
+priv fn user(md: str) -> suture.model.Message {
+    suture.model.Message { role: .User, parts: [text(md)] }
+}
+
+priv fn assistant(move parts: Vec<suture.model.Part>) -> suture.model.Message {
+    suture.model.Message { role: .Assistant, parts }
+}
+
+priv fn thread(id: u64, title: str, provider: suture.model.Provider, model: str, cwd: str) -> suture.model.Thread {
+    let t = suture.model.Thread.new(id, title, provider)
+    t.model = model.clone()
+    t.cwd = cwd.clone()
+    t.session_id = "demo-${id}"
+    t
+}
+
+priv const THEME_DIFF: str = "--- a/app/theme.blood\n+++ b/app/theme.blood\n@@ -64,6 +64,23 @@ pub fn Palette.dark() -> Palette {\n     }\n }\n \n+/// The light theme: a zinc-25 canvas and white raised surfaces.\n+pub fn Palette.light() -> Palette {\n+    let bg = hex(0xfcfcfc)\n+    let fg = hex(0x18181b)\n+    Palette {\n+        bg\n+        sidebar: hex(0xfafafa)\n+        card: hex(0xffffff)\n+        fg\n+        muted: hex(0x71717b)\n+        border: hex(0xe4e4e7)\n+    }\n+}\n+\n /// Returns the palette for the theme flag of the app.\n-pub fn palette() -> Palette { Palette.dark() }\n+pub fn palette(dark: bool) -> Palette {\n+    if dark { Palette.dark() } else { Palette.light() }\n+}"
+
+/// The threads that `--demo` starts with.
+pub fn demo_threads() -> Vec<suture.model.Thread> {
+    let suture_dir = "~/code/suture"
+    let blood_dir = "~/code/blood"
+    let notes_dir = "~/notes"
+
+    let done = thread(1, "Add a light theme", .Claude, "claude-opus-5-6", suture_dir)
+    done.messages = [
+        user("Add a light theme to the window. Keep each color in app/theme.blood and add a --light flag.")
+        assistant([
+            thinking("The window reads each color from one Palette value. A second constructor gives the light colors, and a flag in the app state selects one of the two. No draw function needs a change, because each one gets the palette as a parameter.")
+            text("I will read the theme file, add a light palette next to the dark one, and then connect the --light flag.")
+            tool("demo-1-read", "Read", "app/theme.blood", .Done, "/// Every visual constant of the window: colors, sizes, radii and fonts.\nnamespace suture\n\npub struct Palette {\n    pub bg: ui.Color\n    pub sidebar: ui.Color\n    pub card: ui.Color\n    pub fg: ui.Color\n    pub muted: ui.Color\n    pub border: ui.Color\n}", "")
+            tool("demo-1-edit", "Edit", "app/theme.blood", .Done, "Applied 2 edits to app/theme.blood.", THEME_DIFF)
+            tool("demo-1-test", "Bash", "blood test app/ && blood check app/", .Done, "running 31 tests\nok: 31 passed, 0 failed\nok: check", "")
+            text("The light theme is in. Palette.light() holds the zinc colors of the light theme, and palette(dark) selects one of the two palettes.\n\nStart the app with --light to see it. The default is the dark theme.")
+        ])
+        user("Good. Does the diff view use the same colors?")
+        assistant([
+            text("Yes. The diff lines read diff_add and diff_del from the same palette, so the two themes each have their own green and red. The tint behind a changed line is the same color at a low opacity.")
+        ])
+    ]
+
+    let running = thread(2, "Fix the flaky reducer test", .Codex, "gpt-6.3-astra", suture_dir)
+    running.status = .Running
+    running.messages = [
+        user("The test \"text deltas join\" fails on some runs. Find the cause and fix it.")
+        assistant([
+            thinking("A test that fails only on some runs usually depends on order or on shared state.")
+            text("I will run the test a few times with different seeds to see the failure.")
+            tool("demo-2-run", "Bash", "blood test pkg/model/ -k \"text deltas join\" --seeds 16", .Done, "running 16 seeds\nseed 0: ok\nseed 1: ok\nseed 2: ok\nseed 3: FAILED\n  blood failure: assert failed\n    left:  \"Hello, wor\"\n    right: \"Hello, world\"\nseed 4: ok", "")
+            text("Seed 3 fails: the last delta is lost. I will read the reducer now.")
+            tool("demo-2-read", "Read", "pkg/model/model.blood", .Running, "", "")
+        ])
+    ]
+
+    let waiting = thread(3, "Update the release notes", .Claude, "claude-sonnet-5-6", suture_dir)
+    waiting.status = .WaitingApproval
+    waiting.messages = [
+        user("Add the new flags to README.md.")
+        assistant([
+            text("The README has a table of flags. I will add --light, --demo and --screenshot to it.")
+            tool("demo-3-edit", "Edit", "README.md", .Pending, "", "")
+        ])
+    ]
+    waiting.approval = .Some(suture.model.Approval {
+        request_id: "demo-3-approval"
+        tool_id: "demo-3-edit"
+        title: "Edit README.md"
+        detail: "Add 3 rows to the table of command-line flags"
+    })
+
+    let failed = thread(4, "Port the tokenizer to views", .Codex, "gpt-6.3-astra", blood_dir)
+    failed.status = .Failed
+    failed.error = "The agent stopped: the process ended with status 1 before the turn was complete."
+    failed.messages = [
+        user("Change the tokenizer so that it returns views into the source and makes no copies.")
+        assistant([
+            text("I will change Token.text from str to view str, then correct each caller.")
+            tool("demo-4-edit", "Edit", "compiler/lex/token.blood", .Denied, "The user denied this edit.", "")
+            tool("demo-4-build", "Bash", "blood check compiler/lex/", .Failed, "error[view_escapes]: a view of a local cannot be returned\n  --> compiler/lex/token.blood:88:5\n   |\n88 |     buf[start..end]\n   |     ^^^^^^^^^^^^^^^ `buf` ends with this function\n\n1 refusal", "")
+        ])
+    ]
+
+    let idle = thread(5, "Explain the frame phases", .Claude, "claude-opus-5-6", blood_dir)
+    idle.messages = [
+        user("How does pkg/ui decide between a rebuild, a relayout and a paint?")
+        assistant([
+            text("Each input asks for the smallest frame that can show its result.\n\nA message from the app asks for a rebuild, because the draw function must run again. A resize asks for a relayout: the declared tree is the same, and only the rectangles change. A scroll or a hover asks for a paint: the layout is the same, and only an offset or a color changes.\n\nThe scene joins the requests of one turn and keeps the largest.")
+        ])
+    ]
+
+    let notes = thread(6, "Sort the meeting notes", .Claude, "claude-haiku-5-5", notes_dir)
+    notes.messages = [
+        user("Put the notes of this month into one file per week.")
+        assistant([
+            tool("demo-6-ls", "Bash", "ls 2026-12", .Done, "2026-12-01.md\n2026-12-03.md\n2026-12-09.md\n2026-12-17.md\n2026-12-22.md", "")
+            text("There are 5 notes in 4 weeks. I wrote week-49.md, week-50.md, week-51.md and week-52.md, and I kept the daily files.")
+        ])
+    ]
+
+    [done, running, waiting, failed, idle, notes]
+}
+
+/// The cards that `--demo` starts with open: the edit with a diff in the first thread.
+pub fn demo_open() -> Vec<CardKey> {
+    [CardKey { thread: 1, msg: 1, part: 3 }]
+}
+
+/// One thread with `count` messages for `--stress`: prompts, long replies and tool calls.
+pub fn stress_thread(id: u64, count: u64) -> suture.model.Thread {
+    let t = thread(id, "Stress: ${count} messages", .Claude, "claude-opus-5-6", "~/code/suture")
+    let i: u64 = 0
+    while t.messages.len() < count {
+        i += 1
+        t.messages.push(user("Prompt ${i}: change the handler so that case ${i} has a test, and tell me what you did."))
+        if t.messages.len() >= count { break }
+        let parts: Vec<suture.model.Part> = [
+            text("Reply ${i}. The handler had no test for this case, so I added one. The test builds the input, runs the handler and compares the result with the value that the specification gives. It also runs the handler a second time to make sure that the result does not depend on earlier calls.")
+        ]
+        if i % 3 == 0 {
+            parts.push(tool("stress-${i}", "Bash", "blood test pkg/model/ -k case_${i}", .Done, "running 1 test\nok: 1 passed, 0 failed", ""))
+            parts.push(text("The new test passes. All other tests in the package pass too."))
+        }
+        if i % 7 == 0 {
+            parts.push(thinking("Case ${i} is a multiple of seven, so this reply also has a thinking block."))
+        }
+        t.messages.push(assistant(move parts))
+    }
+    t
+}
+
+/// Every card and thinking block of the thread at `index`, for `--open`.
+pub fn all_cards(app: App, index: u64) -> Vec<CardKey> {
+    let out: Vec<CardKey> = []
+    if index >= app.threads.len() { return out }
+    let id = app.threads[index].id
+    for m in 0..app.threads[index].messages.len() {
+        for p in 0..app.threads[index].messages[m].parts.len() {
+            if !(app.threads[index].messages[m].parts[p] is .Text { .. }) {
+                out.push(CardKey { thread: id, msg: m, part: p })
+            }
+        }
+    }
+    out
+}

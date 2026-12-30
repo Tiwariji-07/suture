@@ -1,27 +1,293 @@
+/// The entry point: the `ui.app.Runner` loop, the off-screen screenshot and the stress report.
 namespace suture
 
-@derive(Copy, Eq) enum Msg { Add, Reset }
-@derive(Copy) struct State { count: u64 = 0 }
-
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.text("count", "Clicked ${s.count} times", ui.StyleId.none())
-        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("add", "Add one", .Add)
-            v.button("reset", "Reset", .Reset)
+/// Declares the window and the timers for one turn of the loop. A driver for a real agent
+/// later adds its descriptor here with `sh.fd(fd, msg)`.
+priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, timers: bool, quit_after: u64) {
+    sh.window_with(ui.app.MAIN, "Suture", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size.new(w, h)
+            min: .Some(ui.Size.new(WINDOW_MIN_W, WINDOW_MIN_H))
+            // The unified toolbar makes the title bar as high as the top bar, so the
+            // window buttons of macOS sit on the center line of the app name.
+            toolbar: .Unified { sidebar_w: 0.0 }
         }
+        theme: if app.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        capacity: 2048
+    })
+    if timers && app.turns.streaming() {
+        sh.every("demo-stream", std.time.millis(TICK_MS), Msg.Tick)
+    }
+    if timers && quit_after > 0 {
+        sh.every("quit-after", std.time.millis(quit_after.to_i64()), Msg.Quit)
     }
 }
 
-fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match msg {
-        .Add => s.count += 1
-        .Reset => s.count = 0
+/// What the loop knows about the message list from the turn before.
+@derive(Copy)
+priv struct ScrollSync {
+    thread: u64 = 0
+    was: ScrollPos = ScrollPos { at: 0.0, most: 0.0 }
+    rev: u64 = 0
+}
+
+/// Keeps the message list at the newest message while `app.follow` is true, and turns
+/// `app.follow` off when the user scrolls up. `pkg/ui` gives `draw` no scroll position, so
+/// the loop reads it from the scene after each turn.
+priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st: ScrollSync) needs { ui.WindowHost } {
+    if !app.has_thread() { return }
+    let thread = app.threads[app.selected].id
+    let id = messages_id(thread)
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        let most = match lw.session.scene.scroll_range_of(id) {
+            .Some(range) => range.most
+            .None => 0.0
+        }
+        let now = ScrollPos { at: lw.session.scene.scroll_of(id), most }
+        if st.thread != thread {
+            st.thread = thread
+        } else {
+            let follow = follow_next(app.follow, st.was, now)
+            if follow != app.follow {
+                app.follow = follow
+                lw.session.invalidate()
+            }
+        }
+        if app.follow && now.at < now.most - 0.5 {
+            if lw.session.scene.rect_of(id) is .Some(rect) {
+                let wheel = ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy: now.most - now.at }
+                lw.session.scene.input_with(
+                    mut app,
+                    wheel,
+                    { s, mut v => { draw(s, mut v) } },
+                    { mut s, move m, move c => {
+                        on(mut s, move m, mut c)
+                        move c
+                    } },
+                )
+                now = ScrollPos { at: lw.session.scene.scroll_of(id), most }
+            }
+        }
+        st.was = now
+    }
+    if st.rev != app.rev {
+        // The list changed. The next turn lays it out, and then this function runs again.
+        st.rev = app.rev
+        r.wake_now()
     }
 }
 
+/// Runs the window until the user closes it.
+priv fn run_window(mut app: App, a: Args) -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let st = ScrollSync {}
+    let opened = false
+    while r.next(
+        mut app,
+        { s, mut sh => { shell(s, mut sh, a.width, a.height, true, a.quit_after) } },
+        { _w, s, mut v => { draw(s, mut v) } },
+        { mut s, move m, mut c => { on(mut s, move m, mut c) } },
+    ) {
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { return 2u8 }
+            opened = true
+            let _ = r.send(mut app, ui.app.MAIN, Msg.ComposerFocus { on: true }, { mut s, move m, mut c => {
+                on(mut s, move m, mut c)
+                c.focus(composer_id())
+            } })
+        }
+        if app.paste_request {
+            app.paste_request = false
+            let pasted: Option<str> = .None
+            let _ = r.with_window(ui.app.MAIN, |mut sh| { pasted = sh.clipboard_read() })
+            if move pasted is .Some(text) {
+                let _ = r.send(mut app, ui.app.MAIN, Msg.Edit { op: .Insert { text } }, { mut s, move m, mut c => { on(mut s, move m, mut c) } })
+            }
+        }
+        if std.mem.take(mut app.copy_request) is .Some(text) {
+            let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.clipboard_write(text) })
+        }
+        sync_scroll(mut r, mut app, mut st)
+    }
+    if a.live_shot is .Some(path) {
+        let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.screenshot(path) })
+    }
+    0u8
+}
+
+/// Opens an off-screen window and draws `app` until the frame is stable.
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync, turns: u64) needs { ui.WindowHost } {
+    for _ in 0..turns {
+        let go = r.next(
+            mut app,
+            { s, mut sh => { shell(s, mut sh, a.width, a.height, false, 0) } },
+            { _w, s, mut v => { draw(s, mut v) } },
+            { mut s, move m, mut c => { on(mut s, move m, mut c) } },
+        )
+        if !go { return }
+        sync_scroll(mut r, mut app, mut st)
+    }
+}
+
+/// Draws the window off screen and writes it to `path` as a PNG.
+priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0u64)
+    let st = ScrollSync {}
+    settle(mut r, mut app, a, mut st, 8)
+    if !r.is_open(ui.app.MAIN) {
+        std.sys.Stdio.eprintln("suture: the off-screen window did not open")
+        return 2u8
+    }
+    if a.stress { report_stress(mut r, mut app, a, mut st) }
+    let ok = false
+    let _ = r.with_window(ui.app.MAIN, |mut sh| { ok = sh.screenshot(path) })
+    if !ok {
+        std.sys.Stdio.eprintln("suture: could not write ${path}")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn ms(ns: u64) -> str {
+    let hundredths = ns / 10000
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac < 10 { "${whole}.0${frac} ms" } else { "${whole}.${frac} ms" }
+}
+
+/// Mean and largest value of `samples`, as text.
+priv fn summary(samples: Vec<u64>) -> str {
+    if samples.is_empty() { return "no samples" }
+    let total: u64 = 0
+    let most: u64 = 0
+    for s in samples {
+        total += s
+        if s > most { most = s }
+    }
+    "mean ${ms(total / samples.len())}, max ${ms(most)}"
+}
+
+/// Measures three kinds of frame on the stress thread and prints the times:
+/// a full rebuild, a rebuild after one streamed piece of text, and a scroll.
+priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync) needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let rounds: u64 = 40
+    let rebuild: Vec<u64> = []
+    let stream: Vec<u64> = []
+    let scroll: Vec<u64> = []
+    let nodes: u64 = 0
+    for _ in 0..rounds {
+        r.invalidate(ui.app.MAIN)
+        let t0 = std.sys.Clock.now()
+        settle(mut r, mut app, a, mut st, 1)
+        rebuild.push(std.sys.Clock.now() - t0)
+    }
+    for _ in 0..rounds {
+        // One piece of streamed text at the end of the thread, as `Turns.tick` adds it.
+        let t0 = std.sys.Clock.now()
+        app.threads[app.selected].apply(.TextDelta { text: "more " })
+        app.rev += 1
+        r.invalidate(ui.app.MAIN)
+        settle(mut r, mut app, a, mut st, 2)
+        stream.push(std.sys.Clock.now() - t0)
+    }
+    // The share of `draw` alone, with no layout and no present.
+    let declare: Vec<u64> = []
+    let scratch = ui.View.new<Msg>(4096, a.width, a.height)
+    for _ in 0..rounds {
+        scratch.begin()
+        let t0 = std.sys.Clock.now()
+        draw(app, mut scratch)
+        declare.push(std.sys.Clock.now() - t0)
+        scratch.finish_build()
+    }
+    let id = messages_id(app.threads[app.selected].id)
+    for k in 0..rounds {
+        let dy: f32 = if k % 2 == 0 { -240.0 } else { 240.0 }
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                defer r.restore_slot(ix, move lw)
+                nodes = lw.session.scene.node_count()
+                if lw.session.scene.rect_of(id) is .Some(rect) {
+                    lw.session.scene.input_with(
+                        mut app,
+                        ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy },
+                        { s, mut v => { draw(s, mut v) } },
+                        { mut s, move m, move c => {
+                            on(mut s, move m, mut c)
+                            move c
+                        } },
+                    )
+                }
+            }
+        }
+        // The scroll must not go back to the bottom while this loop measures it.
+        app.follow = false
+        st.was = ScrollPos { at: 0.0, most: 0.0 }
+        let t0 = std.sys.Clock.now()
+        let _ = r.next(
+            mut app,
+            { s, mut sh => { shell(s, mut sh, a.width, a.height, false, 0) } },
+            { _w, s, mut v => { draw(s, mut v) } },
+            { mut s, move m, mut c => { on(mut s, move m, mut c) } },
+        )
+        scroll.push(std.sys.Clock.now() - t0)
+    }
+    app.follow = true
+    app.rev += 1
+    settle(mut r, mut app, a, mut st, 4)
+    let count = app.threads[app.selected].messages.len()
+    std.sys.Stdio.eprintln("stress: ${count} messages, ${nodes} nodes, ${a.width.to_u64()}x${a.height.to_u64()} points at 2x")
+    std.sys.Stdio.eprintln("stress: full rebuild frame    ${summary(rebuild)}")
+    std.sys.Stdio.eprintln("stress:   of which draw       ${summary(declare)}")
+    std.sys.Stdio.eprintln("stress: streamed text frame   ${summary(stream)} (draw, layout, scroll to the bottom, 2 presents)")
+    std.sys.Stdio.eprintln("stress: scroll frame          ${summary(scroll)}")
+}
+
+/// The executable entry: `blood build suture.main -o build/suture`.
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.app.run("Suture", 320.0, 160.0, State {}, draw, on) }
+    provide { ui.WindowHost, std.sys.Host } {
+        let a = parse_args(std.os.args())
+        if a.error is .Some(message) {
+            std.sys.Stdio.eprintln("suture: ${message}")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        if a.help {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0u8
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let cwd = std.sys.Env.var("PWD") ?? ""
+        let app = start_app(a, cwd, home)
+        if a.screenshot is .Some(path) {
+            return run_screenshot(mut app, a, path)
+        }
+        if a.stress {
+            // Measure off screen first, then show the same thread in a real window.
+            let probe = start_app(a, cwd, home)
+            let _ = run_stress_only(mut probe, a)
+        }
+        run_window(mut app, a)
+    }
+}
+
+/// Runs the stress report with no screenshot.
+priv fn run_stress_only(mut app: App, a: Args) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0u64)
+    let st = ScrollSync {}
+    settle(mut r, mut app, a, mut st, 8)
+    if !r.is_open(ui.app.MAIN) { return 2u8 }
+    report_stress(mut r, mut app, a, mut st)
+    0u8
 }

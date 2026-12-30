@@ -1,0 +1,140 @@
+/// The text of the composer and the caret in it. `pkg/ui` has no multi-line text field that
+/// the `Runner` loop can drive, so the window keeps this small edit model and draws it itself.
+namespace suture
+
+/// The draft prompt. `caret` is a byte offset on a character boundary of `text`.
+@derive(Eq, Show)
+pub struct Composer {
+    pub text: str = ""
+    pub caret: u64 = 0
+}
+
+/// One change to the composer.
+@derive(Eq, Show)
+pub enum EditOp {
+    Insert { text: str }
+    Newline
+    Backspace
+    Delete
+    /// Deletes back to the start of the word before the caret.
+    WordBack
+    /// Deletes back to the start of the line.
+    LineBack
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    Clear
+}
+
+/// True when the composer holds nothing that a send would use.
+pub fn Composer.is_blank(c: Composer) -> bool { c.text.trim().is_empty() }
+
+/// Applies one edit. The caret stays on a character boundary inside the text.
+pub fn Composer.apply(mut c: Composer, move op: EditOp) {
+    match move op {
+        .Insert { text } => c.insert(text)
+        .Newline => c.insert("\n")
+        .Backspace => {
+            if c.caret > 0 { c.cut(prev_boundary(c.text, c.caret), c.caret) }
+        }
+        .Delete => {
+            if c.caret < c.text.len() { c.cut(c.caret, next_boundary(c.text, c.caret)) }
+        }
+        .WordBack => c.cut(word_start(c.text, c.caret), c.caret)
+        .LineBack => {
+            let start = line_start(c.text, c.caret)
+            if start == c.caret && c.caret > 0 {
+                c.cut(c.caret - 1, c.caret)
+            } else {
+                c.cut(start, c.caret)
+            }
+        }
+        .Left => { if c.caret > 0 { c.caret = prev_boundary(c.text, c.caret) } }
+        .Right => { if c.caret < c.text.len() { c.caret = next_boundary(c.text, c.caret) } }
+        .Up => {
+            let start = line_start(c.text, c.caret)
+            if start == 0 {
+                c.caret = 0
+            } else {
+                let col = c.caret - start
+                let prev = line_start(c.text, start - 1)
+                let width = start - 1 - prev
+                c.caret = c.text.floor_char_boundary(prev + std.num.min(col, width))
+            }
+        }
+        .Down => {
+            let end = line_end(c.text, c.caret)
+            if end >= c.text.len() {
+                c.caret = c.text.len()
+            } else {
+                let col = c.caret - line_start(c.text, c.caret)
+                let next = end + 1
+                let width = line_end(c.text, next) - next
+                c.caret = c.text.floor_char_boundary(next + std.num.min(col, width))
+            }
+        }
+        .Home => c.caret = line_start(c.text, c.caret)
+        .End => c.caret = line_end(c.text, c.caret)
+        .Clear => {
+            c.text = ""
+            c.caret = 0
+        }
+    }
+}
+
+/// Puts `text` at the caret and moves the caret after it.
+pub fn Composer.insert(mut c: Composer, text: str) {
+    if text.is_empty() { return }
+    let at = std.num.min(c.caret, c.text.len())
+    let next = c.text[0..at].clone()
+    next.push(text)
+    next.push(c.text[at..c.text.len()])
+    c.text = next
+    c.caret = at + text.len()
+}
+
+/// Removes the bytes `from..to` and puts the caret at `from`.
+priv fn Composer.cut(mut c: Composer, from: u64, to: u64) {
+    if from >= to { return }
+    let next = c.text[0..from].clone()
+    next.push(c.text[to..c.text.len()])
+    c.text = next
+    c.caret = from
+}
+
+/// The character boundary before `at`. `at` must be above zero.
+priv fn prev_boundary(text: str, at: u64) -> u64 { text.floor_char_boundary(at - 1) }
+
+/// The character boundary after `at`. `at` must be below the length.
+priv fn next_boundary(text: str, at: u64) -> u64 {
+    let n = at + 1
+    while n < text.len() && !text.is_char_boundary(n) { n += 1 }
+    n
+}
+
+/// Byte offset of the first character of the line that holds `at`.
+pub fn line_start(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i > 0 && text.byte(i - 1) != 10u8 { i -= 1 }
+    i
+}
+
+/// Byte offset of the line break that ends the line of `at`, or the length of the text.
+pub fn line_end(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i < text.len() && text.byte(i) != 10u8 { i += 1 }
+    i
+}
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 10u8 || b == 9u8 }
+
+/// Where a "delete word" from `at` stops: after the spaces and the word before the caret.
+priv fn word_start(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i > 0 && is_space(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && !is_space(text.byte(i - 1)) { i -= 1 }
+    i
+}

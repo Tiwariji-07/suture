@@ -1,0 +1,265 @@
+/// Every visual constant of the window: colors, sizes, radii and fonts.
+/// The values come from the T3 Code web UI (`apps/web/src/index.css` and its components),
+/// where 1 CSS px equals 1 point here. Other files read them from this file only.
+namespace suture
+
+/// The colors of one theme. Each field names its T3 Code CSS variable.
+pub struct Palette {
+    /// `--background`: the chat canvas.
+    pub bg: ui.Color
+    /// `--sidebar`.
+    pub sidebar: ui.Color
+    /// `--card`: tool cards and the approval bar.
+    pub card: ui.Color
+    /// `--surface-raised`: the composer.
+    pub raised: ui.Color
+    /// `--foreground`.
+    pub fg: ui.Color
+    /// Assistant text: `--foreground` at 90%.
+    pub fg_soft: ui.Color
+    /// `--muted-foreground`.
+    pub muted: ui.Color
+    /// `--secondary-label`: row metadata and tool output.
+    pub label: ui.Color
+    /// `--border`.
+    pub border: ui.Color
+    /// `--chat-composer-outline`.
+    pub outline: ui.Color
+    /// `--accent`: hover fill of buttons.
+    pub accent: ui.Color
+    /// `--sidebar-row-hover`.
+    pub row_hover: ui.Color
+    /// `--sidebar-row-selected`.
+    pub row_selected: ui.Color
+    /// `--message-surface`: the user bubble.
+    pub message: ui.Color
+    /// `--primary`: the send button.
+    pub primary: ui.Color
+    /// `--message-action-hover`.
+    pub primary_hover: ui.Color
+    /// `--primary-foreground`.
+    pub on_primary: ui.Color
+    /// The running mark: teal-300 at 90% (dark), teal-600 (light).
+    pub running: ui.Color
+    /// `--success-foreground`.
+    pub success: ui.Color
+    /// `--warning-foreground`.
+    pub warning: ui.Color
+    /// `--warning-surface` on the card.
+    pub warning_surface: ui.Color
+    /// `--error-foreground`.
+    pub error: ui.Color
+    /// `--error-surface` on the canvas.
+    pub error_surface: ui.Color
+    /// `--diff-addition-foreground` and its row tint.
+    pub diff_add: ui.Color
+    pub diff_add_bg: ui.Color
+    /// `--diff-deletion-foreground` and its row tint.
+    pub diff_del: ui.Color
+    pub diff_del_bg: ui.Color
+    /// `--info-foreground`: diff hunk headers.
+    pub info: ui.Color
+    /// `--code-background`: tool output.
+    pub code_bg: ui.Color
+}
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// The dark theme of T3 Code: a true black canvas with raised neutral surfaces.
+pub fn Palette.dark() -> Palette {
+    let black = hex(0x000000)
+    let white = hex(0xffffff)
+    let fg = hex(0xf5f5f5)
+    let card = hex(0x111111)
+    let error = hex(0xff6467)
+    let warning = hex(0xffb900)
+    let add = hex(0x00d492)
+    Palette {
+        bg: black
+        sidebar: black
+        card
+        raised: card
+        fg
+        fg_soft: ui.Color.over_srgb(black, fg, 0.9)
+        muted: hex(0xa1a1a1)
+        label: hex(0x8f8f8f)
+        border: ui.Color.over_srgb(black, white, 0.08)
+        outline: ui.Color.over_srgb(card, white, 0.05)
+        accent: ui.Color.over_srgb(black, white, 0.08)
+        row_hover: ui.Color.over_srgb(black, fg, 0.08)
+        row_selected: ui.Color.over_srgb(black, fg, 0.11)
+        message: hex(0x1e1e1e)
+        primary: hex(0x346bf1)
+        primary_hover: ui.Color.over_srgb(black, hex(0x346bf1), 0.9)
+        on_primary: white
+        running: ui.Color.over_srgb(black, hex(0x46ecd5), 0.9)
+        success: add
+        warning
+        warning_surface: ui.Color.over_srgb(card, hex(0xfe9a00), 0.16)
+        error
+        error_surface: ui.Color.over_srgb(black, hex(0xfb424b), 0.16)
+        diff_add: add
+        diff_add_bg: ui.Color.over_srgb(card, hex(0x00bc7d), 0.14)
+        diff_del: error
+        diff_del_bg: ui.Color.over_srgb(card, hex(0xfb2c36), 0.14)
+        info: hex(0x51a2ff)
+        code_bg: hex(0x0a0a0a)
+    }
+}
+
+/// The light theme of T3 Code: a zinc-25 canvas, a zinc-50 sidebar and white raised surfaces.
+pub fn Palette.light() -> Palette {
+    let bg = hex(0xfcfcfc)
+    let white = hex(0xffffff)
+    let fg = hex(0x18181b)
+    let sidebar = hex(0xfafafa)
+    Palette {
+        bg
+        sidebar
+        card: white
+        raised: white
+        fg
+        fg_soft: ui.Color.over_srgb(bg, fg, 0.9)
+        muted: hex(0x71717b)
+        label: hex(0x71717b)
+        border: hex(0xe4e4e7)
+        outline: ui.Color.over_srgb(white, hex(0x000000), 0.08)
+        accent: hex(0xf4f4f5)
+        row_hover: hex(0xf4f4f5)
+        row_selected: white
+        message: hex(0xebebed)
+        primary: hex(0x1b4ed8)
+        primary_hover: ui.Color.over_srgb(bg, hex(0x1b4ed8), 0.9)
+        on_primary: white
+        running: hex(0x009689)
+        success: hex(0x007a55)
+        warning: hex(0xbb4d00)
+        warning_surface: ui.Color.over_srgb(white, hex(0xfe9a00), 0.08)
+        error: hex(0xc10007)
+        error_surface: ui.Color.over_srgb(bg, hex(0xfb2c36), 0.08)
+        diff_add: hex(0x007a55)
+        diff_add_bg: ui.Color.over_srgb(white, hex(0x00bc7d), 0.12)
+        diff_del: hex(0xc10007)
+        diff_del_bg: ui.Color.over_srgb(white, hex(0xfb2c36), 0.1)
+        info: hex(0x1447e6)
+        code_bg: hex(0xfafafa)
+    }
+}
+
+/// Returns the palette for the theme flag of the app.
+pub fn palette(dark: bool) -> Palette {
+    if dark { Palette.dark() } else { Palette.light() }
+}
+
+// Window.
+pub const WINDOW_W: f32 = 1180.0
+pub const WINDOW_H: f32 = 760.0
+pub const WINDOW_MIN_W: f32 = 720.0
+pub const WINDOW_MIN_H: f32 = 420.0
+
+// Radii: `--radius` is 8, `rounded-xl` is 12 and `rounded-2xl` is 16.
+pub const RADIUS_SM: f32 = 4.0
+pub const RADIUS: f32 = 8.0
+pub const RADIUS_XL: f32 = 12.0
+pub const RADIUS_2XL: f32 = 16.0
+
+// Sidebar: 16rem wide, 0.5rem content inset, 0.625rem row inset, 2rem rows.
+pub const SIDEBAR_W: f32 = 256.0
+pub const SIDEBAR_INSET: f32 = 8.0
+pub const SIDEBAR_ROW_INSET: f32 = 10.0
+pub const SIDEBAR_ROW_H: f32 = 32.0
+pub const SIDEBAR_ROW_GAP: f32 = 10.0
+pub const SIDEBAR_GROUP_GAP: f32 = 8.0
+/// Room for the window buttons of macOS, which sit over the top left corner.
+pub const TRAFFIC_LIGHTS_W: f32 = 92.0
+pub const STATUS_DOT: f32 = 8.0
+
+// Top bar: `--workspace-topbar-height`.
+pub const TOPBAR_H: f32 = 52.0
+pub const TOPBAR_PAD_X: f32 = 20.0
+
+// Chat column: `--chat-content-max-width` is 46rem and the lane gutter is 3rem.
+pub const CHAT_MAX_W: f32 = 736.0
+pub const CHAT_GUTTER: f32 = 48.0
+pub const CHAT_GUTTER_NARROW: f32 = 12.0
+pub const CHAT_TOP_PAD: f32 = 16.0
+pub const CHAT_BOTTOM_PAD: f32 = 24.0
+/// `--workspace-titlebar-scroll-fade-height` is 1.5rem.
+pub const SCROLL_FADE: u8 = 24u8
+pub const MESSAGE_GAP: f32 = 16.0
+/// Opacity of the copy button of a reply while the pointer is not over the reply.
+pub const COPY_REST_OPACITY: f32 = 0.4
+pub const PART_GAP: f32 = 8.0
+/// The user bubble takes at most 80% of the column.
+pub const BUBBLE_MAX_FRACTION: f32 = 0.8
+pub const BUBBLE_PAD: f32 = 12.0
+
+// Tool rows and cards.
+pub const ICON: f32 = 16.0
+pub const ICON_SM: f32 = 14.0
+pub const TOOL_ROW_GAP: f32 = 10.0
+pub const TOOL_ROW_PAD_Y: f32 = 3.0
+/// `ms-7.5`: the open body lines up with the row label.
+pub const TOOL_BODY_INDENT: f32 = 26.0
+pub const TOOL_BODY_PAD: f32 = 10.0
+/// Output lines that an open card shows before it cuts the rest.
+pub const TOOL_OUTPUT_MAX_LINES: u64 = 40
+pub const DIFF_MAX_LINES: u64 = 200
+
+// Composer.
+pub const COMPOSER_PAD_X: f32 = 16.0
+pub const COMPOSER_PAD_TOP: f32 = 14.0
+pub const COMPOSER_PAD_BOTTOM: f32 = 10.0
+pub const COMPOSER_MIN_TEXT_H: f32 = 46.0
+pub const COMPOSER_MAX_LINES: u64 = 10
+pub const COMPOSER_BOTTOM_GAP: f32 = 16.0
+pub const SEND_BUTTON: f32 = 32.0
+pub const CONTROL_H: f32 = 28.0
+pub const CARET_W: f32 = 1.5
+
+// Approval bar.
+pub const APPROVAL_PAD: f32 = 12.0
+pub const APPROVAL_GAP: f32 = 10.0
+pub const BUTTON_H: f32 = 28.0
+pub const BUTTON_PAD_X: f32 = 12.0
+
+// Fonts: `--font-sans` is the system face and `--font-mono` is the system mono face.
+// `text-sm` is 14/20, `leading-relaxed` is 1.625, `text-xs` is 12/16 and `text-2xs` is 11/16.
+pub const TEXT_SM: f32 = 14.0
+pub const TEXT_XS: f32 = 12.0
+pub const TEXT_2XS: f32 = 11.0
+pub const TEXT_BASE: f32 = 16.0
+pub const TEXT_LG: f32 = 18.0
+pub const LEADING_RELAXED: f32 = 22.75
+pub const LEADING_XS: f32 = 16.0
+pub const LEADING_CODE: f32 = 17.875
+
+/// Body text of a message: 14 pt, relaxed lines.
+pub fn font_body() -> ui.Font {
+    ui.Font { line_height: LEADING_RELAXED, ..ui.Font.sized(TEXT_SM, ui.FACE_REGULAR) }
+}
+
+/// One line of interface text: 14 pt.
+pub fn font_ui() -> ui.Font { ui.Font.sized(TEXT_SM, ui.FACE_REGULAR) }
+
+/// One line of interface text with weight: 14 pt medium.
+pub fn font_ui_medium() -> ui.Font { ui.Font.sized(TEXT_SM, ui.FACE_MEDIUM) }
+
+/// Metadata: 12 pt.
+pub fn font_small() -> ui.Font {
+    ui.Font { line_height: LEADING_XS, ..ui.Font.sized(TEXT_XS, ui.FACE_REGULAR) }
+}
+
+/// Metadata with weight: 12 pt medium.
+pub fn font_small_medium() -> ui.Font { ui.Font.sized(TEXT_XS, ui.FACE_MEDIUM) }
+
+/// Tool output and diff lines: 11 pt mono.
+pub fn font_code() -> ui.Font {
+    ui.Font { line_height: LEADING_CODE, ..ui.Font.sized(TEXT_2XS, ui.FACE_MONO) }
+}
+
+/// One line of mono text in a row label: 12 pt mono.
+pub fn font_mono_small() -> ui.Font { ui.Font.sized(TEXT_XS, ui.FACE_MONO) }
+
+/// The headline of the empty state: 18 pt semibold.
+pub fn font_title() -> ui.Font { ui.Font.sized(TEXT_LG, ui.FACE_SEMIBOLD) }

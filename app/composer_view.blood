@@ -1,0 +1,303 @@
+/// The bottom of the chat column: the approval bar and the composer.
+namespace suture
+
+/// Draws the approval bar when the thread waits for an answer, then the composer card.
+pub fn draw_composer(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    let gutter = chat_gutter(mut v)
+    let pad = ui.Insets { left: gutter, top: 0.0, right: gutter, bottom: COMPOSER_BOTTOM_GAP }
+    v.col("composer", ui.Box { align: .Center, gap: 8.0, pad }) { mut v =>
+        if t.approval is .Some(approval) { draw_approval(approval, p, mut v) }
+        let card = v.style(ui.Style {
+            bg: .Some(p.raised), radius: RADIUS_2XL, border_w: 1.0
+            border: .Some(if app.composer_focused { ui.Color.over_srgb(p.raised, p.fg, 0.16) } else { p.outline })
+        })
+        v.col("card", ui.Box { max_w: CHAT_MAX_W, style: card }) { mut v =>
+            draw_input(app, p, gutter, mut v)
+            draw_composer_bar(app, p, mut v)
+        }
+    }
+}
+
+/// The approval bar: what the agent wants to do, with Deny and Allow.
+priv fn draw_approval(approval: suture.model.Approval, p: Palette, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(p.card), radius: RADIUS_XL, border_w: 1.0, border: .Some(p.border)
+        pad: ui.Insets.all(APPROVAL_PAD)
+    })
+    v.col("approval", ui.Box { max_w: CHAT_MAX_W, gap: APPROVAL_GAP, style: card }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", "exclamationmark.shield.fill", ICON, p.warning)
+            let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
+            v.text_box("title", approval.title, .Fill, .Hug, title)
+            let hint = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
+            v.text("hint", "Approval needed", hint)
+        }
+        if !approval.detail.is_empty() {
+            let detail = v.style(ui.Style {
+                bg: .Some(p.bg), radius: RADIUS, border_w: 1.0, border: .Some(p.border)
+                pad: ui.Insets.xy(10.0, 8.0)
+            })
+            v.col("detail", ui.Box { style: detail }) { mut v =>
+                let text = v.style(ui.Style { color: .Some(p.muted), font: font_mono_small() })
+                v.text_box("text", approval.detail, .Fill, .Hug, text)
+            }
+        }
+        v.row("actions", ui.Box { align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            let deny = v.style(ui.Style {
+                radius: RADIUS, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent)
+                pad: ui.Insets.xy(BUTTON_PAD_X, 0.0)
+            })
+            let allow = v.style(ui.Style {
+                radius: RADIUS, bg: .Some(p.primary), hover_bg: .Some(p.primary_hover)
+                pad: ui.Insets.xy(BUTTON_PAD_X, 0.0)
+            })
+            let deny_text = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+            let allow_text = v.style(ui.Style { color: .Some(p.on_primary), font: font_small_medium() })
+            v.row("deny", ui.Box { w: .Hug, h: .Fixed(BUTTON_H), align: .Center, style: deny }) { mut v =>
+                v.on_click(Msg.Deny)
+                v.text("label", "Deny", deny_text)
+            }
+            v.row("allow", ui.Box { w: .Hug, h: .Fixed(BUTTON_H), align: .Center, style: allow }) { mut v =>
+                v.on_click(Msg.Approve)
+                v.text("label", "Allow", allow_text)
+            }
+        }
+    }
+}
+
+/// One line of the composer as it shows: the bytes `from..to` of the text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+/// Splits `text` into the lines that fit `max_w`. `measure` gives the width of a piece.
+/// A line break always ends a line. A long line breaks after a space, and a word that is
+/// wider than a line breaks inside the word.
+@inline
+pub fn wrap_spans(text: str, max_w: f32, measure: |view str| -> f32) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let line_from: u64 = 0
+    let width: f32 = 0.0
+    let at: u64 = 0
+    // End of a word that is wider than a line. The loop takes such a word by characters.
+    let long_to: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 10u8 {
+            out.push(Span { from: line_from, to: at })
+            at += 1
+            line_from = at
+            width = 0.0
+            continue
+        }
+        // A piece is one word with the spaces after it, or one character of a long word.
+        let by_char = at < long_to
+        let end = if by_char { next_char(text, at) } else { word_end(text, at) }
+        let w: f32 = 0.0
+        loop {
+            w = measure(text[at..end])
+            if w <= max_w || by_char { break }
+            long_to = end
+            end = next_char(text, at)
+            by_char = true
+        }
+        if width + w > max_w && at > line_from {
+            out.push(Span { from: line_from, to: at })
+            line_from = at
+            width = 0.0
+        }
+        width += w
+        at = end
+    }
+    out.push(Span { from: line_from, to: text.len() })
+    out
+}
+
+/// End of the word that starts at `at`, with the spaces after it. Stops at a line break.
+priv fn word_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != 32u8 && text.byte(i) != 10u8 { i += 1 }
+    while i < text.len() && text.byte(i) == 32u8 { i += 1 }
+    if i == at { i + 1 } else { i }
+}
+
+/// The character boundary after `at`.
+priv fn next_char(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+/// Index of the line that shows the caret. A caret at the place where a long line wraps
+/// belongs to the start of the next line.
+pub fn caret_line(spans: Vec<Span>, text: str, caret: u64) -> u64 {
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if caret < s.from { continue }
+        if caret < s.to { return i }
+        if caret == s.to {
+            let wrapped = i + 1 < spans.len() && spans[i + 1].from == s.to
+            if !wrapped { return i }
+        }
+    }
+    let _ = text
+    if spans.is_empty() { 0 } else { spans.len() - 1 }
+}
+
+/// The text area: the draft with a caret, or the hint when the draft is empty.
+priv fn draw_input(app: App, p: Palette, gutter: f32, mut v: ui.View<Msg>) {
+    let c = app.composer
+    let font = font_body()
+    let pad = ui.Insets { left: COMPOSER_PAD_X, top: COMPOSER_PAD_TOP, right: COMPOSER_PAD_X, bottom: 4.0 }
+    let ink = v.style(ui.Style { color: .Some(p.fg), font })
+    let hint = v.style(ui.Style { color: .Some(ui.Color.over_srgb(p.raised, p.muted, 0.72)), font })
+    let caret = v.style(ui.Style { bg: .Some(p.fg), radius: 1.0 })
+    let focused = app.composer_focused
+    v.col("input", ui.Box { min_h: COMPOSER_MIN_TEXT_H + COMPOSER_PAD_TOP, pad }) { mut v =>
+        if c.text.is_empty() {
+            v.row("hint", ui.Box { h: .Fixed(LEADING_RELAXED), align: .Center }) { mut v =>
+                if focused { v.rect("caret", ui.Box { w: .Fixed(CARET_W), h: .Fixed(TEXT_SM + 4.0), style: caret }) }
+                v.text("text", "Ask anything", hint)
+            }
+            return
+        }
+        // A draft with text reads the width of the window, so a resize wraps it again.
+        let lane = std.num.min(v.width() - SIDEBAR_W - 1.0 - gutter * 2.0, CHAT_MAX_W)
+        let max_w = std.num.max(lane - COMPOSER_PAD_X * 2.0 - 2.0 - CARET_W, 40.0)
+        let spans = wrap_spans(c.text, max_w, { piece => v.measure_text(piece, font) })
+        let at = caret_line(spans, c.text, c.caret)
+        // A long draft shows the lines around the caret.
+        let first = if spans.len() <= COMPOSER_MAX_LINES {
+            0u64
+        } else if at + 1 >= COMPOSER_MAX_LINES {
+            std.num.min(at + 1 - COMPOSER_MAX_LINES + 1, spans.len() - COMPOSER_MAX_LINES)
+        } else {
+            0u64
+        }
+        let last = std.num.min(first + COMPOSER_MAX_LINES, spans.len())
+        for i in first..last {
+            let s = spans[i]
+            v.row_ix(i, ui.Box { h: .Fixed(LEADING_RELAXED), align: .Center }) { mut v =>
+                if i == at && focused {
+                    let cut = std.num.clamp(c.caret, s.from, s.to)
+                    if cut > s.from { v.text("before", c.text[s.from..cut], ink) }
+                    v.rect("caret", ui.Box { w: .Fixed(CARET_W), h: .Fixed(TEXT_SM + 4.0), style: caret })
+                    if cut < s.to { v.text("after", c.text[cut..s.to], ink) }
+                } else if s.to > s.from {
+                    v.text("line", c.text[s.from..s.to], ink)
+                }
+            }
+        }
+    }
+    v.on_input { move e => input_reply(move e) }
+}
+
+/// Turns one input event on the text area into a message. Keys that the composer does not
+/// use pass on, so that the shortcuts of the window still work.
+pub fn input_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let mods = e.mods
+    match move e.kind {
+        .Down { button, clicks } => {
+            let _ = button
+            let _ = clicks
+            .Send(Msg.ComposerFocus { on: true })
+        }
+        .Focus => .Send(Msg.ComposerFocus { on: true })
+        .Blur => .Send(Msg.ComposerFocus { on: false })
+        .Text { text } => {
+            if mods.cmd || mods.ctrl { .Pass } else { .Send(Msg.Edit { op: .Insert { text } }) }
+        }
+        .Key { key, repeat } => {
+            let _ = repeat
+            key_reply(key, mods)
+        }
+        _ => .Pass
+    }
+}
+
+/// The message for one key in the composer. Enter sends and Shift+Enter adds a line.
+pub fn key_reply(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
+    if mods.cmd {
+        return match key {
+            .Char { ch } => if ch == 'v' && !mods.shift { .Send(Msg.Paste) } else { .Pass }
+            .Backspace => .Send(Msg.Edit { op: .LineBack })
+            .Left => .Send(Msg.Edit { op: .Home })
+            .Right => .Send(Msg.Edit { op: .End })
+            .Enter => .Send(Msg.Send)
+            _ => .Pass
+        }
+    }
+    if mods.ctrl { return .Pass }
+    match key {
+        .Enter => if mods.shift || mods.opt { .Send(Msg.Edit { op: .Newline }) } else { .Send(Msg.Send) }
+        .Space => .Send(Msg.Edit { op: .Insert { text: " " } })
+        .Backspace => .Send(Msg.Edit { op: if mods.opt { .WordBack } else { .Backspace } })
+        .Delete => .Send(Msg.Edit { op: .Delete })
+        .Left => .Send(Msg.Edit { op: .Left })
+        .Right => .Send(Msg.Edit { op: .Right })
+        .Up => .Send(Msg.Edit { op: .Up })
+        .Down => .Send(Msg.Edit { op: .Down })
+        .Home => .Send(Msg.Edit { op: .Home })
+        .End => .Send(Msg.Edit { op: .End })
+        _ => .Pass
+    }
+}
+
+/// The row under the text: the provider picker on the left, send or stop on the right.
+priv fn draw_composer_bar(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    let pad = ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: COMPOSER_PAD_BOTTOM }
+    v.row("bar", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
+        draw_provider_option(t.provider, .Claude, p, mut v)
+        draw_provider_option(t.provider, .Codex, p, mut v)
+        fill(mut v, "gap")
+        let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+        v.text("hint", if app.busy() { "" } else { "⏎ to send  ·  ⇧⏎ for a new line" }, hint)
+        v.spacer("pad", .Fixed(6.0), .Fixed(1.0))
+        draw_send(app, p, mut v)
+    }
+}
+
+/// One choice of the provider picker. The provider of the thread is the marked one.
+priv fn draw_provider_option(current: suture.model.Provider, option: suture.model.Provider, p: Palette, mut v: ui.View<Msg>) {
+    let on = current == option
+    let pill = if on {
+        v.style(ui.Style { bg: .Some(p.accent), radius: RADIUS, pad: ui.Insets.xy(10.0, 0.0) })
+    } else {
+        v.style(ui.Style { hover_bg: .Some(p.accent), radius: RADIUS, pad: ui.Insets.xy(10.0, 0.0) })
+    }
+    let ink = if on { p.fg } else { p.muted }
+    v.row_at("provider", if option == .Claude { 0u64 } else { 1u64 }, ui.Box { w: .Hug, h: .Fixed(CONTROL_H), align: .Center, gap: 6.0, style: pill }) { mut v =>
+        v.on_click(Msg.PickProvider { provider: option })
+        icon(mut v, "icon", provider_symbol(option), 13.0, ink)
+        let label = v.style(ui.Style { color: .Some(ink), font: if on { font_small_medium() } else { font_small() } })
+        v.text("name", provider_name(option), label)
+    }
+}
+
+/// The round button on the right: send, or stop while the thread runs.
+priv fn draw_send(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let busy = app.busy()
+    let ready = !app.composer.is_blank()
+    let size = ui.Box { w: .Fixed(SEND_BUTTON), h: .Fixed(SEND_BUTTON), align: .Center, justify: .Center }
+    if busy {
+        let stop = v.style(ui.Style { bg: .Some(p.fg), hover_bg: .Some(ui.Color.over_srgb(p.raised, p.fg, 0.85)), corners: .Capsule })
+        v.row("stop", ui.Box { style: stop, ..size }) { mut v =>
+            v.on_click(Msg.Stop)
+            v.rect("square", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(p.raised), radius: 2.0 }) })
+        }
+    } else if ready {
+        let send = v.style(ui.Style { bg: .Some(p.primary), hover_bg: .Some(p.primary_hover), corners: .Capsule })
+        v.row("send", ui.Box { style: send, ..size }) { mut v =>
+            v.on_click(Msg.Send)
+            icon(mut v, "icon", "arrow.up", ICON, p.on_primary)
+        }
+    } else {
+        let off = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.raised, p.fg, 0.12)), corners: .Capsule })
+        v.row("send", ui.Box { style: off, ..size }) { mut v =>
+            icon(mut v, "icon", "arrow.up", ICON, p.muted)
+        }
+    }
+}

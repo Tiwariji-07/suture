@@ -1,0 +1,106 @@
+/// Tests for the demo agent behind `Turns`.
+namespace suture
+
+priv fn fresh(id: u64) -> suture.model.Thread {
+    let t = suture.model.Thread.new(id, "t", .Claude)
+    t.push_user("do the thing")
+    t
+}
+
+priv fn tick_until_pause(mut ts: Turns, mut threads: Vec<suture.model.Thread>) -> u64 {
+    let n: u64 = 0
+    while ts.streaming() && n < 5000 {
+        let _ = ts.tick(mut threads)
+        n += 1
+    }
+    n
+}
+
+test "the stream arrives in small pieces and joins to the whole text" {
+    let threads: Vec<suture.model.Thread> = [fresh(1)]
+    let ts = Turns {}
+    ts.start(threads[0], "do the thing")
+    let _ = ts.tick(mut threads)
+    let _ = ts.tick(mut threads)
+    // The first text part grows a few bytes at a time.
+    let early = if threads[0].messages[1].parts[0] is .Thinking { text } { text.len() } else { 0u64 }
+    assert early > 0 && early <= 14
+    let ticks = tick_until_pause(mut ts, mut threads)
+    assert ticks > 40
+    if threads[0].messages[1].parts[0] is .Thinking { text } {
+        assert text.starts_with("The request is \"do the thing\".")
+        assert text.ends_with("The edit needs an approval.")
+    } else {
+        assert false
+    }
+    assert threads[0].status == .WaitingApproval
+}
+
+test "a second start for the same thread does nothing" {
+    let threads: Vec<suture.model.Thread> = [fresh(1)]
+    let ts = Turns {}
+    ts.start(threads[0], "a")
+    ts.start(threads[0], "b")
+    assert ts.live.len() == 1
+}
+
+test "two turns in one thread have different tool ids" {
+    let threads: Vec<suture.model.Thread> = [fresh(1)]
+    let ts = Turns {}
+    ts.start(threads[0], "a")
+    let _ = tick_until_pause(mut ts, mut threads)
+    ts.answer(mut threads[0], true)
+    let _ = tick_until_pause(mut ts, mut threads)
+    assert threads[0].status == .Idle
+    threads[0].push_user("again")
+    ts.start(threads[0], "again")
+    let _ = tick_until_pause(mut ts, mut threads)
+    let ids: Vec<str> = []
+    for m in threads[0].messages {
+        for part in m.parts {
+            if part is .Tool { call } {
+                assert !ids.contains(call.id)
+                ids.push(call.id.clone())
+            }
+        }
+    }
+    assert ids.len() == 5
+}
+
+test "two threads stream at the same time" {
+    let threads: Vec<suture.model.Thread> = [fresh(1), fresh(2)]
+    let ts = Turns {}
+    ts.start(threads[0], "a")
+    ts.start(threads[1], "b")
+    let _ = tick_until_pause(mut ts, mut threads)
+    assert threads[0].status == .WaitingApproval
+    assert threads[1].status == .WaitingApproval
+    ts.answer(mut threads[1], false)
+    let _ = tick_until_pause(mut ts, mut threads)
+    assert threads[0].status == .WaitingApproval
+    assert threads[1].status == .Idle
+    assert ts.live.len() == 1
+}
+
+test "a turn whose thread is gone ends on the next tick" {
+    let threads: Vec<suture.model.Thread> = [fresh(1)]
+    let ts = Turns {}
+    ts.start(threads[0], "a")
+    let none: Vec<suture.model.Thread> = []
+    assert !ts.tick(mut none)
+    assert ts.live.is_empty()
+}
+
+test "first_line cuts at a line break and at the byte limit" {
+    assert first_line("  hello\nworld ", 48) == "hello"
+    assert first_line("short", 48) == "short"
+    assert first_line("one two three four", 7) == "one two…"
+    assert first_line("ééé", 3) == "é…"
+    assert first_line("", 10) == ""
+}
+
+test "thread_index finds a thread by id" {
+    let threads: Vec<suture.model.Thread> = [fresh(4), fresh(9)]
+    assert thread_index(threads, 9) == .Some(1)
+    assert thread_index(threads, 5) is .None
+}

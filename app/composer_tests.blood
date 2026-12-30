@@ -1,0 +1,175 @@
+/// Tests for the composer edit model, the line wrap and the key map.
+namespace suture
+
+priv fn composer(text: str, caret: u64) -> Composer { Composer { text: text.clone(), caret } }
+
+test "insert puts text at the caret" {
+    let c = Composer {}
+    c.apply(.Insert { text: "helo" })
+    assert c.text == "helo" && c.caret == 4
+    c.caret = 3
+    c.apply(.Insert { text: "l" })
+    assert c.text == "hello" && c.caret == 4
+    c.apply(.Insert { text: "" })
+    assert c.text == "hello" && c.caret == 4
+}
+
+test "newline adds a line break at the caret" {
+    let c = composer("ab", 1)
+    c.apply(.Newline)
+    assert c.text == "a\nb" && c.caret == 2
+}
+
+test "backspace and delete remove one whole character" {
+    let c = composer("aé✓b", 6)
+    c.apply(.Backspace)
+    assert c.text == "aéb" && c.caret == 3
+    c.apply(.Backspace)
+    assert c.text == "ab" && c.caret == 1
+    c.caret = 0
+    c.apply(.Backspace)
+    assert c.text == "ab" && c.caret == 0
+    let d = composer("é✓", 0)
+    d.apply(.Delete)
+    assert d.text == "✓" && d.caret == 0
+    d.apply(.Delete)
+    assert d.text == "" && d.caret == 0
+    d.apply(.Delete)
+    assert d.text == ""
+}
+
+test "left and right move by characters and stop at the ends" {
+    let c = composer("é✓", 0)
+    c.apply(.Left)
+    assert c.caret == 0
+    c.apply(.Right)
+    assert c.caret == 2
+    c.apply(.Right)
+    assert c.caret == 5
+    c.apply(.Right)
+    assert c.caret == 5
+    c.apply(.Left)
+    assert c.caret == 2
+}
+
+test "home, end, up and down move in lines" {
+    let c = composer("first\nsecond line\nx", 9)
+    c.apply(.Home)
+    assert c.caret == 6
+    c.apply(.End)
+    assert c.caret == 17
+    c.apply(.Up)
+    // Column 11 does not exist in "first": go to its end.
+    assert c.caret == 5
+    c.apply(.Up)
+    assert c.caret == 0
+    c.caret = 3
+    c.apply(.Down)
+    assert c.caret == 9
+    c.apply(.Down)
+    assert c.caret == 19
+    c.apply(.Down)
+    assert c.caret == 19
+}
+
+test "word back and line back delete to the left" {
+    let c = composer("one two  three", 14)
+    c.apply(.WordBack)
+    assert c.text == "one two  " && c.caret == 9
+    c.apply(.WordBack)
+    assert c.text == "one " && c.caret == 4
+    let d = composer("ab\ncd ef", 8)
+    d.apply(.LineBack)
+    assert d.text == "ab\n" && d.caret == 3
+    // At the start of a line, it joins the line with the one before.
+    d.apply(.LineBack)
+    assert d.text == "ab" && d.caret == 2
+}
+
+test "clear empties the composer and blank sees only spaces" {
+    let c = composer(" \n\t", 2)
+    assert c.is_blank()
+    c.apply(.Insert { text: "x" })
+    assert !c.is_blank()
+    c.apply(.Clear)
+    assert c.text == "" && c.caret == 0
+    assert c.is_blank()
+}
+
+/// Every byte is 10 points wide.
+priv fn spans(text: str, max_w: f32) -> Vec<Span> {
+    wrap_spans(text, max_w, { piece => piece.len().to_f32() * 10.0 })
+}
+
+test "wrap keeps a short line whole and splits at line breaks" {
+    assert spans("", 100.0) == [Span { from: 0, to: 0 }]
+    assert spans("hello", 100.0) == [Span { from: 0, to: 5 }]
+    assert spans("a\n\nb", 100.0) == [Span { from: 0, to: 1 }, Span { from: 2, to: 2 }, Span { from: 3, to: 4 }]
+    assert spans("a\n", 100.0) == [Span { from: 0, to: 1 }, Span { from: 2, to: 2 }]
+}
+
+test "wrap breaks a long line after a space" {
+    // "aaaa bbbb " is 100 points wide, so "cccc" starts the second line.
+    assert spans("aaaa bbbb cccc", 100.0) == [Span { from: 0, to: 10 }, Span { from: 10, to: 14 }]
+}
+
+test "wrap breaks a word that is wider than a line" {
+    assert spans("abcdefghijkl", 50.0) == [Span { from: 0, to: 5 }, Span { from: 5, to: 10 }, Span { from: 10, to: 12 }]
+}
+
+test "the spans of a wrap cover the text with no gap except line breaks" {
+    let text = "one two three\nfour  five six seven eight\n\nnine"
+    let got = spans(text, 70.0)
+    let at: u64 = 0
+    for s in got {
+        assert s.from == at || (s.from == at + 1 && text.byte(at) == 10u8)
+        assert s.to >= s.from
+        at = s.to
+    }
+    assert at == text.len()
+}
+
+test "the caret at a wrap point shows on the next line, at a line break on its own line" {
+    let text = "aaaa bbbb cccc\nx"
+    let got = spans(text, 100.0)
+    assert got.len() == 3
+    assert caret_line(got, text, 0) == 0
+    assert caret_line(got, text, 9) == 0
+    assert caret_line(got, text, 10) == 1
+    assert caret_line(got, text, 14) == 1
+    assert caret_line(got, text, 15) == 2
+    assert caret_line(got, text, 16) == 2
+}
+
+priv fn reply_msg(move r: ui.Reply<Msg>) -> Option<Msg> {
+    match move r {
+        .Send(m) => .Some(m)
+        _ => .None
+    }
+}
+
+test "enter sends and shift+enter adds a line" {
+    assert reply_msg(key_reply(.Enter, ui.Mods {})) == .Some(Msg.Send)
+    assert reply_msg(key_reply(.Enter, ui.Mods { shift: true })) == .Some(Msg.Edit { op: .Newline })
+    assert reply_msg(key_reply(.Enter, ui.Mods { opt: true })) == .Some(Msg.Edit { op: .Newline })
+    assert reply_msg(key_reply(.Enter, ui.Mods { cmd: true })) == .Some(Msg.Send)
+}
+
+test "edit keys map to edit messages" {
+    assert reply_msg(key_reply(.Backspace, ui.Mods {})) == .Some(Msg.Edit { op: .Backspace })
+    assert reply_msg(key_reply(.Backspace, ui.Mods { opt: true })) == .Some(Msg.Edit { op: .WordBack })
+    assert reply_msg(key_reply(.Backspace, ui.Mods { cmd: true })) == .Some(Msg.Edit { op: .LineBack })
+    assert reply_msg(key_reply(.Space, ui.Mods {})) == .Some(Msg.Edit { op: .Insert { text: " " } })
+    assert reply_msg(key_reply(.Left, ui.Mods {})) == .Some(Msg.Edit { op: .Left })
+    assert reply_msg(key_reply(.Left, ui.Mods { cmd: true })) == .Some(Msg.Edit { op: .Home })
+    assert reply_msg(key_reply(.Right, ui.Mods { cmd: true })) == .Some(Msg.Edit { op: .End })
+    assert reply_msg(key_reply(.Char { ch: 'v' }, ui.Mods { cmd: true })) == .Some(Msg.Paste)
+}
+
+test "the shortcuts of the window pass through the composer" {
+    assert reply_msg(key_reply(.Char { ch: 'n' }, ui.Mods { cmd: true })) is .None
+    assert reply_msg(key_reply(.Char { ch: '1' }, ui.Mods { cmd: true })) is .None
+    assert reply_msg(key_reply(.Tab, ui.Mods {})) is .None
+    assert reply_msg(key_reply(.Escape, ui.Mods {})) is .None
+    assert reply_msg(key_reply(.Left, ui.Mods { ctrl: true })) is .None
+}

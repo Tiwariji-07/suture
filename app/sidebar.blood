@@ -1,0 +1,123 @@
+/// The sidebar: the app name, the "new thread" button and the threads of each project folder.
+namespace suture
+
+/// Draws the sidebar.
+pub fn draw_sidebar(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(p.sidebar) })
+    v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style: side }) { mut v =>
+        draw_sidebar_top(app, p, mut v)
+        let list_pad = ui.Insets { left: SIDEBAR_INSET, top: 0.0, right: SIDEBAR_INSET, bottom: SIDEBAR_INSET }
+        v.scroll("threads", ui.Box { h: .Fill, pad: list_pad }) { mut v =>
+            let groups = app.groups()
+            for g in 0..groups.len() {
+                draw_group(app, p, groups[g], g, mut v)
+            }
+        }
+        draw_sidebar_foot(app, p, mut v)
+    }
+}
+
+/// The foot of the sidebar: the theme switch.
+priv fn draw_sidebar_foot(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: SIDEBAR_INSET, top: 4.0, right: SIDEBAR_INSET, bottom: SIDEBAR_INSET }
+    v.col("foot", ui.Box { pad }) { mut v =>
+        let row = v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_selected) })
+        let row_pad = ui.Insets.xy(SIDEBAR_ROW_INSET, 0.0)
+        v.row("theme", ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
+            v.on_click(Msg.ToggleTheme)
+            icon(mut v, "icon", if app.dark { "sun.max" } else { "moon" }, ICON, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+            v.text_box("label", if app.dark { "Light theme" } else { "Dark theme" }, .Fill, .Hug, label)
+            let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("hint", "⇧⌘L", hint)
+        }
+    }
+}
+
+/// The top bar with the app name, and the "new thread" row under it. The top bar has no
+/// control: on macOS the title bar lies over it and takes the clicks to move the window.
+priv fn draw_sidebar_top(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let left = if app.window_buttons { TRAFFIC_LIGHTS_W } else { SIDEBAR_INSET + SIDEBAR_ROW_INSET }
+    let top_pad = ui.Insets { left, top: 0.0, right: SIDEBAR_INSET + 2.0, bottom: 0.0 }
+    v.row("top", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: top_pad }) { mut v =>
+        let name = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
+        v.text("name", "Suture", name)
+    }
+    let action_pad = ui.Insets { left: SIDEBAR_INSET, top: 0.0, right: SIDEBAR_INSET, bottom: SIDEBAR_GROUP_GAP }
+    v.col("actions", ui.Box { pad: action_pad }) { mut v =>
+        let row = v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.row_selected) })
+        let row_pad = ui.Insets.xy(SIDEBAR_ROW_INSET, 0.0)
+        v.row("new", ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
+            v.on_click(Msg.NewThread)
+            icon(mut v, "icon", "square.and.pencil", ICON, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.fg), font: font_ui() })
+            v.text_box("label", "New thread", .Fill, .Hug, label)
+            let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("hint", "⌘N", hint)
+        }
+    }
+}
+
+/// One project folder: its header and, when it is open, its threads.
+priv fn draw_group(app: App, p: Palette, cwd: str, g: u64, mut v: ui.View<Msg>) {
+    let closed = app.collapsed.contains(cwd)
+    let top = if g == 0 { 0.0 } else { SIDEBAR_GROUP_GAP }
+    v.col_at("group", g, ui.Box { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let head = v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover) })
+        let row_pad = ui.Insets.xy(SIDEBAR_ROW_INSET, 0.0)
+        v.row("head", ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: head }) { mut v =>
+            v.on_click(Msg.ToggleGroup { cwd: cwd.clone() })
+            icon(mut v, "icon", if closed { "folder" } else { "folder.fill" }, ICON, p.muted)
+            let name = v.style(ui.Style { color: .Some(ui.Color.over_srgb(p.sidebar, p.fg, 0.9)), font: font_ui_medium() })
+            v.text_box("name", folder_name(cwd), .Fill, .Fixed(20.0), name)
+            let count = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            let n: u64 = 0
+            for t in app.threads {
+                if t.cwd == cwd { n += 1 }
+            }
+            v.text("count", "${n}", count)
+        }
+        if !closed {
+            for i in 0..app.threads.len() {
+                if app.threads[i].cwd == cwd { draw_thread_row(app, p, i, mut v) }
+            }
+        }
+    }
+}
+
+/// One thread: a status mark, the title and the provider.
+priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
+    let selected = i == app.selected
+    let row = if selected {
+        v.style(ui.Style { radius: RADIUS, bg: .Some(p.row_selected) })
+    } else {
+        v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover) })
+    }
+    let row_pad = ui.Insets.xy(SIDEBAR_ROW_INSET, 0.0)
+    let status = app.threads[i].status
+    v.row_at("thread", app.threads[i].id, ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
+        v.on_click(Msg.Select { index: i })
+        v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center }) { mut v =>
+            draw_thread_mark(p, status, mut v)
+        }
+        let ink = if selected { p.fg } else { ui.Color.over_srgb(p.sidebar, p.fg, 0.8) }
+        let title = v.style(ui.Style { color: .Some(ink), font: if selected { font_ui_medium() } else { font_ui() } })
+        v.text_box("title", app.threads[i].title, .Fill, .Fixed(20.0), title)
+        let meta = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+        v.text("provider", provider_name(app.threads[i].provider), meta)
+    }
+}
+
+/// The status mark of a thread: an arc that turns while it runs, a shield while it waits
+/// for an approval, a warning sign after it failed, and a small dot when it is idle.
+pub fn draw_thread_mark(p: Palette, status: suture.model.ThreadStatus, mut v: ui.View<Msg>) {
+    match status {
+        .Running => spinner(mut v, "run", ICON_SM, p.running)
+        .WaitingApproval => icon(mut v, "wait", "exclamationmark.shield.fill", ICON_SM, p.warning)
+        .Failed => icon(mut v, "fail", "exclamationmark.triangle.fill", ICON_SM, p.error)
+        .Idle => {
+            let dot = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.sidebar, p.muted, 0.45)), corners: .Capsule })
+            v.rect("idle", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot })
+        }
+    }
+}

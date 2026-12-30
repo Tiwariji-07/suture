@@ -1,0 +1,350 @@
+/// Tests that draw the window with no real window, and send clicks and keys through it.
+namespace suture
+
+/// Draws one frame of `app` into the scene.
+priv fn frame(mut w: ui.Scene<Msg>, app: App) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+}
+
+/// Sends one input through the scene, then draws the frame that results.
+priv fn input(mut w: ui.Scene<Msg>, mut app: App, ev: ui.Input) {
+    w.input_with(
+        mut app,
+        ev,
+        { s, mut v => { draw(s, mut v) } },
+        { mut s, move m, move c => {
+            on(mut s, move m, mut c)
+            move c
+        } },
+    )
+    frame(mut w, app)
+}
+
+priv fn open_scene(app: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    frame(mut w, app)
+    w
+}
+
+/// Identity of the row that opens the part `part` of message `msg`.
+priv fn card_head(thread: u64, msg: u64, kind: str, part: u64) -> ui.Id {
+    messages_id(thread).child("lane").child("column").index(msg).child(kind).index(part).child("head")
+}
+
+priv fn demo() -> App { start_app(Args { demo: true }, "", "") }
+
+test "every demo thread draws in both themes and at a small size" {
+    for dark in [true, false] {
+        let app = demo()
+        app.dark = dark
+        for i in 0..app.threads.len() {
+            app.selected = i
+            app.open = all_cards(app, i)
+            let w = open_scene(app)
+            assert w.node_count() > 40
+            assert w.rect_of(composer_id()) is .Some(_)
+            let small = ui.Scene.open<Msg>(512, WINDOW_MIN_W, WINDOW_MIN_H)
+            frame(mut small, app)
+            assert small.node_count() > 40
+        }
+    }
+}
+
+test "the empty state draws a headline and no message list" {
+    let app = App.new(true, "/work/demo", "/home/me")
+    let w = open_scene(app)
+    assert w.rect_of(messages_id(1)) is .None
+    assert w.rect_of(ui.key("root").child("main").child("thread").index(1).child("empty")) is .Some(_)
+}
+
+test "the sidebar is 256 points wide and the chat column is at most 736 points wide" {
+    let app = demo()
+    let w = open_scene(app)
+    let .Some(side) = w.rect_of(ui.key("root").child("side")) else { assert false; return }
+    assert side.w == SIDEBAR_W
+    let .Some(column) = w.rect_of(messages_id(1).child("lane").child("column")) else { assert false; return }
+    assert column.w == CHAT_MAX_W
+    let .Some(card) = w.rect_of(ui.key("root").child("main").child("composer").child("card")) else { assert false; return }
+    assert card.w == CHAT_MAX_W
+    // The column and the composer share one center line.
+    assert std.f32.abs((column.x + column.w * 0.5) - (card.x + card.w * 0.5)) < 0.5
+}
+
+test "a click on a tool row opens the card and a second click closes it" {
+    let app = demo()
+    app.open = []
+    let w = open_scene(app)
+    let head = card_head(1, 1, "tool", 3)
+    let key = CardKey { thread: 1, msg: 1, part: 3 }
+    assert w.rect_of(head) is .Some(_)
+    let body = messages_id(1).child("lane").child("column").index(1).child("tool").index(3).child("body")
+    assert w.rect_of(body) is .None
+    input(mut w, mut app, .Activate { id: head })
+    assert app.is_open(key)
+    assert w.rect_of(body) is .Some(_)
+    assert w.rect_of(body.child("frame").child("diff")) is .Some(_)
+    input(mut w, mut app, .Activate { id: head })
+    assert !app.is_open(key)
+    assert w.rect_of(body) is .None
+}
+
+test "a click on the thinking row opens the thinking text" {
+    let app = demo()
+    app.open = []
+    let w = open_scene(app)
+    let head = card_head(1, 1, "think", 0)
+    input(mut w, mut app, .Activate { id: head })
+    assert app.is_open(CardKey { thread: 1, msg: 1, part: 0 })
+}
+
+test "an open card with output but no diff shows the output only" {
+    let app = demo()
+    app.open = [CardKey { thread: 1, msg: 1, part: 4 }]
+    let w = open_scene(app)
+    let frame_id = messages_id(1).child("lane").child("column").index(1).child("tool").index(4).child("body").child("frame")
+    assert w.rect_of(frame_id.child("output")) is .Some(_)
+    assert w.rect_of(frame_id.child("diff")) is .None
+}
+
+test "a click on a sidebar row selects the thread" {
+    let app = demo()
+    let w = open_scene(app)
+    let row = ui.key("root").child("side").child("threads").child("group").index(1).child("thread").index(4)
+    input(mut w, mut app, .Activate { id: row })
+    assert app.selected == 3
+    assert app.threads[app.selected].title == "Port the tokenizer to views"
+}
+
+test "a click on a folder hides its threads" {
+    let app = demo()
+    let w = open_scene(app)
+    let group = ui.key("root").child("side").child("threads").child("group").index(0)
+    assert w.rect_of(group.child("thread").index(1)) is .Some(_)
+    input(mut w, mut app, .Activate { id: group.child("head") })
+    assert app.collapsed == ["~/code/suture"]
+    assert w.rect_of(group.child("thread").index(1)) is .None
+}
+
+test "the new thread row adds a thread" {
+    let app = demo()
+    let w = open_scene(app)
+    input(mut w, mut app, .Activate { id: ui.key("root").child("side").child("actions").child("new") })
+    assert app.threads.len() == 7
+    assert app.selected == 6
+}
+
+test "the approval bar shows only for a waiting thread, and Allow answers it" {
+    let app = demo()
+    let w = open_scene(app)
+    let bar = ui.key("root").child("main").child("composer").child("approval")
+    assert w.rect_of(bar) is .None
+    input(mut w, mut app, .Key { key: .Char { ch: '3' }, mods: ui.Mods { cmd: true } })
+    assert app.selected == 2
+    assert w.rect_of(bar) is .Some(_)
+    input(mut w, mut app, .Activate { id: bar.child("actions").child("allow") })
+    assert app.threads[2].approval is .None
+    assert app.threads[2].status == .Idle
+    assert w.rect_of(bar) is .None
+}
+
+test "Deny answers the approval bar" {
+    let app = demo()
+    app.selected = 2
+    let w = open_scene(app)
+    let bar = ui.key("root").child("main").child("composer").child("approval")
+    input(mut w, mut app, .Activate { id: bar.child("actions").child("deny") })
+    assert app.threads[2].approval is .None
+    if app.threads[2].messages[1].parts[1] is .Tool { call } {
+        assert call.status == .Denied
+    } else {
+        assert false
+    }
+}
+
+test "typing in the composer and Enter send a prompt, Shift+Enter adds a line" {
+    let app = App.new(true, "/work/demo", "/home/me")
+    let w = open_scene(app)
+    input(mut w, mut app, .Focus { id: composer_id() })
+    assert app.composer_focused
+    input(mut w, mut app, .Commit { text: "hello" })
+    assert app.composer.text == "hello"
+    input(mut w, mut app, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+    input(mut w, mut app, .Commit { text: "world" })
+    assert app.composer.text == "hello\nworld"
+    input(mut w, mut app, .Key { key: .Backspace })
+    assert app.composer.text == "hello\nworl"
+    input(mut w, mut app, .Key { key: .Enter })
+    assert app.composer.text == ""
+    assert app.threads[0].messages.len() == 1
+    assert app.threads[0].messages[0].parts[0] == suture.model.Part.Text { md: "hello\nworl" }
+    assert app.threads[0].status == .Running
+}
+
+test "the send button sends and becomes a stop button while the thread runs" {
+    let app = App.new(true, "/work/demo", "/home/me")
+    app.composer.insert("go")
+    let w = open_scene(app)
+    let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
+    assert w.rect_of(bar.child("send")) is .Some(_)
+    assert w.rect_of(bar.child("stop")) is .None
+    input(mut w, mut app, .Activate { id: bar.child("send") })
+    assert app.threads[0].status == .Running
+    assert w.rect_of(bar.child("send")) is .None
+    assert w.rect_of(bar.child("stop")) is .Some(_)
+    input(mut w, mut app, .Activate { id: bar.child("stop") })
+    assert app.threads[0].status == .Idle
+    assert w.rect_of(bar.child("stop")) is .None
+}
+
+test "the provider picker selects Codex" {
+    let app = App.new(true, "/work/demo", "/home/me")
+    let w = open_scene(app)
+    let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
+    input(mut w, mut app, .Activate { id: bar.child("provider").index(1) })
+    assert app.threads[0].provider == .Codex
+    input(mut w, mut app, .Activate { id: bar.child("provider").index(0) })
+    assert app.threads[0].provider == .Claude
+}
+
+test "Cmd+N makes a thread and Cmd+1 to Cmd+9 select one, also from the composer" {
+    let app = demo()
+    let w = open_scene(app)
+    input(mut w, mut app, .Key { key: .Char { ch: '5' }, mods: ui.Mods { cmd: true } })
+    assert app.selected == 4
+    input(mut w, mut app, .Focus { id: composer_id() })
+    input(mut w, mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } })
+    assert app.selected == 1
+    input(mut w, mut app, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } })
+    assert app.threads.len() == 7
+    assert app.selected == 6
+    input(mut w, mut app, .Key { key: .Char { ch: '9' }, mods: ui.Mods { cmd: true } })
+    assert app.selected == 6
+}
+
+test "a long draft shows at most ten lines" {
+    let app = App.new(true, "/work/demo", "/home/me")
+    app.composer_focused = true
+    for i in 0..30u64 {
+        app.composer.insert("line ${i}\n")
+    }
+    let w = open_scene(app)
+    let input_id = composer_id()
+    let .Some(r) = w.rect_of(input_id) else { assert false; return }
+    assert r.h < LEADING_RELAXED * (COMPOSER_MAX_LINES + 2).to_f32()
+    // The line with the caret is one of the lines that show.
+    assert w.rect_of(input_id.index(30)) is .Some(_)
+    assert w.rect_of(input_id.index(0)) is .None
+}
+
+test "the stamp of a message changes with its text, its tools, its open cards and the theme" {
+    let app = demo()
+    let m = app.threads[0].messages[1]
+    let base = message_stamp(app, 1, 1, m)
+    assert message_stamp(app, 1, 1, m) == base
+    assert message_stamp(app, 1, 2, m) != base
+    app.dark = false
+    assert message_stamp(app, 1, 1, m) != base
+    app.dark = true
+    app.open = []
+    assert message_stamp(app, 1, 1, m) != base
+    app.open = demo_open()
+    app.threads[0].apply(.ToolUpdated { id: "demo-1-test", status: .Failed, output: "", diff: "" })
+    assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != base
+}
+
+test "paths show the home folder as a tilde and folders by their last name" {
+    assert show_path("/home/me/code/suture", "/home/me") == "~/code/suture"
+    assert show_path("/home/me", "/home/me") == "~"
+    assert show_path("/home/meow/x", "/home/me") == "/home/meow/x"
+    assert show_path("/opt/x", "") == "/opt/x"
+    assert show_path("", "/home/me") == "No folder"
+    assert folder_name("/home/me/code/suture") == "suture"
+    assert folder_name("~/notes/") == "notes"
+    assert folder_name("plain") == "plain"
+    assert folder_name("/") == "/"
+    assert folder_name("") == "No folder"
+}
+
+test "diff lines are classified by their first characters" {
+    assert diff_kind("+added") == .Add
+    assert diff_kind("-removed") == .Del
+    assert diff_kind("@@ -1,2 +1,3 @@") == .Hunk
+    assert diff_kind("--- a/file") == .File
+    assert diff_kind("+++ b/file") == .File
+    assert diff_kind("diff --git a/x b/x") == .File
+    assert diff_kind(" context") == .Context
+    assert diff_kind("") == .Context
+}
+
+test "both palettes give text enough contrast on the canvas" {
+    for dark in [true, false] {
+        let p = palette(dark)
+        assert p.bg != p.fg
+        assert p.sidebar != p.fg
+        assert p.message != p.fg
+        assert p.primary != p.on_primary
+        assert p.diff_add != p.diff_del
+    }
+}
+
+test "the copy button of a reply asks for its text" {
+    let app = demo()
+    // A tall window, so that the last reply is in view: a row out of view gets no clicks.
+    let w = ui.Scene.open<Msg>(512, WINDOW_W, 2400.0)
+    frame(mut w, app)
+    let button = messages_id(1).child("lane").child("column").index(3).child("copy")
+    input(mut w, mut app, .Activate { id: button })
+    let .Some(text) = app.copy_request else { assert false; return }
+    assert text.starts_with("Yes. The diff lines read")
+}
+
+test "the theme row at the foot of the sidebar changes the theme" {
+    let app = demo()
+    let w = open_scene(app)
+    input(mut w, mut app, .Activate { id: ui.key("root").child("side").child("foot").child("theme") })
+    assert !app.dark
+    input(mut w, mut app, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert app.dark
+}
+
+test "the top bar holds no control, so the title bar of macOS can cover it" {
+    let app = demo()
+    let w = open_scene(app)
+    let .Some(new_row) = w.rect_of(ui.key("root").child("side").child("actions").child("new")) else { assert false; return }
+    assert new_row.y >= TOPBAR_H
+    let .Some(name) = w.rect_of(ui.key("root").child("side").child("top").child("name")) else { assert false; return }
+    assert name.x >= TRAFFIC_LIGHTS_W
+}
+
+/// A press and a release of the pointer in the middle of the node `id`.
+priv fn click(mut w: ui.Scene<Msg>, mut app: App, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    input(mut w, mut app, .Move { x, y })
+    input(mut w, mut app, .Down { x, y })
+    input(mut w, mut app, .Up { x, y })
+}
+
+test "pointer clicks reach the rows, the cards and the buttons" {
+    let app = demo()
+    app.open = []
+    let w = open_scene(app)
+    let side = ui.key("root").child("side").child("threads")
+    click(mut w, mut app, side.child("group").index(0).child("thread").index(3))
+    assert app.selected == 2
+    let bar = ui.key("root").child("main").child("composer")
+    click(mut w, mut app, bar.child("approval").child("actions").child("allow"))
+    assert app.threads[2].approval is .None
+    click(mut w, mut app, side.child("group").index(0).child("thread").index(1))
+    assert app.selected == 0
+    click(mut w, mut app, card_head(1, 1, "tool", 2))
+    assert app.is_open(CardKey { thread: 1, msg: 1, part: 2 })
+    click(mut w, mut app, bar.child("card").child("bar").child("provider").index(1))
+    assert app.threads[0].provider == .Codex
+    click(mut w, mut app, composer_id())
+    assert app.composer_focused
+    assert w.focused() == composer_id()
+}

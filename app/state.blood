@@ -1,0 +1,268 @@
+/// The state of the window, the messages that change it, and the `on` function.
+namespace suture
+
+/// Names one part of one message: a tool card or a thinking block.
+@derive(Copy, Eq, Show)
+pub struct CardKey {
+    pub thread: u64
+    pub msg: u64
+    pub part: u64
+}
+
+/// Everything the user or a timer can do to the app.
+@derive(Eq, Show)
+pub enum Msg {
+    NewThread
+    /// Selects the thread at this index of `App.threads`.
+    Select { index: u64 }
+    /// Selects the thread at this place of the sidebar, counted from 1 (Cmd+1 to Cmd+9).
+    SelectNth { n: u64 }
+    /// Opens or closes a project folder in the sidebar.
+    ToggleGroup { cwd: str }
+    /// Opens or closes a tool card or a thinking block.
+    ToggleCard { key: CardKey }
+    Edit { op: EditOp }
+    ComposerFocus { on: bool }
+    /// Asks the loop for the clipboard text. The loop answers with `Edit`.
+    Paste
+    /// Copies the text of one message to the clipboard.
+    CopyMessage { thread: u64, msg: u64 }
+    Send
+    Stop
+    Approve
+    Deny
+    PickProvider { provider: suture.model.Provider }
+    ToggleTheme
+    /// Goes back to the newest message and follows the stream again.
+    JumpToBottom
+    /// The demo timer.
+    Tick
+    /// Closes the window and ends the app.
+    Quit
+}
+
+/// All state of the app. The `Runner` loop owns the one value of this type.
+pub struct App {
+    pub threads: Vec<suture.model.Thread> = []
+    /// Index of the selected thread in `threads`.
+    pub selected: u64 = 0
+    pub composer: Composer = Composer {}
+    pub composer_focused: bool = false
+    /// The theme: dark when true, light when false.
+    pub dark: bool = true
+    /// Tool cards and thinking blocks that are open. All others are closed.
+    pub open: Vec<CardKey> = []
+    /// Working directories of the project folders that are closed in the sidebar.
+    pub collapsed: Vec<str> = []
+    /// Provider of the next new thread.
+    pub provider: suture.model.Provider = .Claude
+    /// Working directory of the next new thread.
+    pub cwd: str = ""
+    /// Home folder of the user, which a path shows as `~`. Empty when it is not known.
+    pub home: str = ""
+    pub next_id: u64 = 1
+    pub turns: Turns = Turns {}
+    /// True while the message list stays at the newest message.
+    pub follow: bool = true
+    /// Counts the changes to the message list. The loop reads it to keep the list at the bottom.
+    pub rev: u64 = 0
+    /// Set by `Msg.Paste`. The loop reads the clipboard and clears it.
+    pub paste_request: bool = false
+    /// Text that `Msg.CopyMessage` wants on the clipboard. The loop writes it and clears it.
+    pub copy_request: Option<str> = .None
+    /// True when the window buttons of macOS sit over the sidebar.
+    pub window_buttons: bool = true
+}
+
+/// An app with one new thread, as it starts with no flags.
+pub fn App.new(dark: bool, cwd: str, home: str) -> App {
+    let app = App { dark, cwd: cwd.clone(), home: home.clone() }
+    app.new_thread()
+    app
+}
+
+/// Adds an empty thread and selects it.
+pub fn App.new_thread(mut app: App) {
+    let t = suture.model.Thread.new(app.next_id, NEW_THREAD_TITLE, app.provider)
+    t.cwd = app.cwd.clone()
+    app.next_id += 1
+    app.threads.push(move t)
+    app.selected = app.threads.len() - 1
+    app.follow = true
+    app.rev += 1
+}
+
+/// Title of a thread before its first prompt.
+pub const NEW_THREAD_TITLE: str = "New thread"
+
+/// True when the app has a selected thread.
+pub fn App.has_thread(app: App) -> bool { app.selected < app.threads.len() }
+
+/// True when the card or thinking block with `key` is open.
+pub fn App.is_open(app: App, key: CardKey) -> bool { app.open.contains(key) }
+
+/// True when the selected thread has a turn that the user can stop.
+pub fn App.busy(app: App) -> bool {
+    if !app.has_thread() { return false }
+    let s = app.threads[app.selected].status
+    s == .Running || s == .WaitingApproval
+}
+
+/// The project folders of the sidebar, in the order of their first thread.
+pub fn App.groups(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in app.threads {
+        if !out.contains(t.cwd) { out.push(t.cwd.clone()) }
+    }
+    out
+}
+
+/// Thread indexes in the order of the sidebar: folder by folder. Closed folders stay in.
+pub fn App.sidebar_order(app: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for cwd in app.groups() {
+        for i in 0..app.threads.len() {
+            if app.threads[i].cwd == cwd { out.push(i) }
+        }
+    }
+    out
+}
+
+priv fn App.select(mut app: App, index: u64) {
+    if index >= app.threads.len() || index == app.selected { return }
+    app.selected = index
+    app.follow = true
+    app.rev += 1
+}
+
+/// Removes the item at `i`. Does nothing when `i` is past the end.
+pub fn drop_at<T>(mut items: Vec<T>, i: u64) {
+    let at: u64 = 0
+    items.retain { _ =>
+        let keep = at != i
+        at += 1
+        keep
+    }
+}
+
+priv fn toggle<T: std.Eq>(mut items: Vec<T>, move item: T) {
+    for i in 0..items.len() {
+        if items[i] == item {
+            drop_at(mut items, i)
+            return
+        }
+    }
+    items.push(move item)
+}
+
+/// Sends the composer text as the prompt of the selected thread and starts a turn.
+priv fn App.send(mut app: App) {
+    if !app.has_thread() || app.busy() || app.composer.is_blank() { return }
+    let prompt = app.composer.text.trim()
+    let i = app.selected
+    if app.threads[i].messages.is_empty() { app.threads[i].title = first_line(prompt, 48) }
+    app.threads[i].push_user(prompt)
+    app.turns.start(app.threads[i], prompt)
+    app.composer.apply(.Clear)
+    app.follow = true
+    app.rev += 1
+}
+
+/// Changes the state for one message. This is the only function that handles a `Msg`.
+pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .NewThread => {
+            app.new_thread()
+            cmds.focus(composer_id())
+        }
+        .Select { index } => app.select(index)
+        .SelectNth { n } => {
+            let order = app.sidebar_order()
+            if n >= 1 && n <= order.len() { app.select(order[n - 1]) }
+        }
+        .ToggleGroup { cwd } => toggle(mut app.collapsed, move cwd)
+        .ToggleCard { key } => toggle(mut app.open, key)
+        .Edit { op } => app.composer.apply(move op)
+        .ComposerFocus { on } => app.composer_focused = on
+        .Paste => app.paste_request = true
+        .CopyMessage { thread, msg: index } => {
+            if thread_index(app.threads, thread) is .Some(i) {
+                if index < app.threads[i].messages.len() {
+                    app.copy_request = .Some(message_text(app.threads[i].messages[index]))
+                }
+            }
+        }
+        .Send => app.send()
+        .Stop => {
+            if app.busy() {
+                app.turns.stop(mut app.threads[app.selected])
+                app.rev += 1
+            }
+        }
+        .Approve => app.answer(true)
+        .Deny => app.answer(false)
+        .PickProvider { provider } => {
+            app.provider = provider
+            if app.has_thread() && !app.busy() {
+                let i = app.selected
+                if app.threads[i].provider != provider {
+                    app.threads[i].provider = provider
+                    // The model and the session belong to the old provider.
+                    app.threads[i].model = ""
+                    app.threads[i].session_id = ""
+                }
+            }
+        }
+        .ToggleTheme => app.dark = !app.dark
+        .JumpToBottom => {
+            app.follow = true
+            app.rev += 1
+        }
+        .Tick => {
+            if app.turns.tick(mut app.threads) { app.rev += 1 }
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn App.answer(mut app: App, allow: bool) {
+    if !app.has_thread() { return }
+    let i = app.selected
+    if app.threads[i].approval is .None { return }
+    app.turns.answer(mut app.threads[i], allow)
+    app.rev += 1
+}
+
+/// The text parts of a message, with an empty line between two parts.
+pub fn message_text(m: suture.model.Message) -> str {
+    let out = ""
+    for part in m.parts {
+        if part is .Text { md } {
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(md)
+        }
+    }
+    out
+}
+
+/// Where the message list is: its scroll offset and the largest offset it can have.
+@derive(Copy, Eq, Show)
+pub struct ScrollPos {
+    pub at: f32
+    pub most: f32
+}
+
+/// Distance from the bottom, in points, at which the list still counts as "at the bottom".
+priv const FOLLOW_SLACK: f32 = 24.0
+
+/// Decides if the message list stays at the bottom. `was` and `now` are the positions
+/// before and after the last frames. The list stops following when the user scrolls up,
+/// and follows again when the user comes back to the bottom.
+pub fn follow_next(follow: bool, was: ScrollPos, now: ScrollPos) -> bool {
+    if now.most <= 0.0 { return true }
+    if follow {
+        // A smaller offset with no smaller list means that the user scrolled up.
+        return !(now.at < was.at - 0.5 && now.most >= was.most)
+    }
+    now.at >= now.most - FOLLOW_SLACK
+}

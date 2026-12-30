@@ -1,0 +1,13 @@
+/// The one place that draws message text.
+namespace suture
+
+/// Draws the text of a message under `key`, in the color `ink`.
+///
+/// For now this draws plain wrapped text: a line break in `text` starts a new line and
+/// Markdown marks stay as they are. The `suture.mdview` package replaces the body of this
+/// function later. Every caller goes through here, so no other file needs a change then.
+pub fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, p: Palette, ink: ui.Color) {
+    let _ = p
+    let body = v.style(ui.Style { color: .Some(ink), font: font_body() })
+    v.text_box(key, text, .Hug, .Hug, body)
+}
