@@ -1,0 +1,9 @@
+/// The thread and turn rules of Suture, ported from T3 Code. Pure Blood, no host access.
+/// See RULES.md for the rules and NOTICE.md for the source and its license.
+Package {
+    name: "suture.turns"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "suture.model" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

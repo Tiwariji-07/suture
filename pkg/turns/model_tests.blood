@@ -1,0 +1,423 @@
+/// The rules that hold in every state, checked in two ways. The model check walks every
+/// state that a thread can reach with a small number of prompts and approval requests. The
+/// property test runs long random sequences with random driver capabilities.
+///
+/// Both use one harness: a thread, its turn state, and a record of what the window would
+/// have done with the effects.
+namespace suture.turns
+
+// Bits of `World.broken`: a rule that an effect list broke.
+priv const TWO_TURNS: u8 = 1
+priv const RAN_TWICE: u8 = 2
+priv const ANSWERED_TWICE: u8 = 4
+priv const NO_DRIVER: u8 = 8
+priv const REFUSAL_CHANGED: u8 = 16
+priv const STALE_EVENT: u8 = 32
+priv const WRONG_SESSION: u8 = 64
+
+/// A thread with its turn state, and what the window did with the effects so far.
+@derive(Eq)
+pub struct World {
+    thread: suture.model.Thread
+    state: State
+    /// The window holds a driver.
+    driver: bool = false
+    /// The driver came from the last step, so its start can still fail.
+    fresh: bool = false
+    /// Count of prompts that the user sent. Prompt `n` has the text `token(n)`.
+    sent: u8 = 0
+    /// Bit `n`: prompt `n` went to a driver.
+    started: u8 = 0
+    /// Bit `n`: the user removed prompt `n`, stopped it before its start, or it was refused.
+    dropped: u8 = 0
+    /// Count of approval requests that the agent made. Request `k` has the id `r<k>`.
+    asked: u8 = 0
+    /// Bit `k`: the driver got an answer for request `k`.
+    answered: u8 = 0
+    broken: u8 = 0
+}
+
+impl std.Hash for World {
+    fn hash(w: Self) -> u64 {
+        let key = std.json.encode(w.thread)
+        key.push(std.json.encode(w.state))
+        let bits: u64 = w.sent.to_u64() | (w.started.to_u64() << 8) | (w.dropped.to_u64() << 16)
+            | (w.asked.to_u64() << 24) | (w.answered.to_u64() << 32) | (w.broken.to_u64() << 40)
+            | (if w.driver { 1u64 << 48 } else { 0u64 }) | (if w.fresh { 1u64 << 49 } else { 0u64 })
+        std.hash.mix64(std.hash.fnv1a(std.bytes.of_str(key)) ^ bits)
+    }
+}
+
+/// One thing that the user, the agent or the window does.
+@derive(Copy, Eq)
+pub enum Act {
+    Send { delivery: Delivery },
+    Stop,
+    StopUnconfirmed,
+    Resume,
+    Close,
+    /// The app stops and starts again: the drivers are gone and the store loads the thread.
+    AppRestart,
+    Answer { request: u8 },
+    StartQueued { id: u64 },
+    Promote { id: u64 },
+    Cancel { id: u64 },
+    MoveFirst { id: u64 },
+    MoveLast { id: u64 },
+    /// The user picks the other provider.
+    OtherProvider,
+    /// The user picks another model of the same provider.
+    OtherModel,
+    SessionStarted,
+    Text,
+    Approval,
+    Completed,
+    Failed,
+    StartFailed,
+    DriverEnded,
+}
+
+/// The text of prompt `n`. Prompt 2 is a slash command.
+priv fn token(n: u8) -> str {
+    if n == 2 { return "/c2" }
+    "p$n"
+}
+
+/// The bits of the prompts in `text`, which can be several prompts with an empty line
+/// between them.
+priv fn token_bits(text: str) -> u8 {
+    let bits: u8 = 0
+    for part in text.split("\n\n") {
+        if part.len() == 0 { continue }
+        let n = part.byte(part.len() - 1) - 48
+        bits = bits | (1u8 << n)
+    }
+    bits
+}
+
+priv fn session_of(provider: suture.model.Provider) -> str {
+    match provider {
+        .Claude => "s-claude"
+        .Codex => "s-codex"
+    }
+}
+
+priv fn other(provider: suture.model.Provider) -> suture.model.Provider {
+    match provider {
+        .Claude => .Codex
+        .Codex => .Claude
+    }
+}
+
+priv fn world() -> World {
+    World { thread: suture.model.Thread.new(1, "New thread", .Claude), state: State {} }
+}
+
+/// Every action that can happen in `w`. `sends` and `requests` limit the prompts and the
+/// approval requests of one walk. `content` adds the events that only grow the transcript.
+priv fn world_actions(w: World, sends: u8, requests: u8, content: bool, mut out: Vec<Act>) {
+    if w.sent < sends {
+        out.push(.Send { delivery: .Auto })
+        out.push(.Send { delivery: .Queue })
+        out.push(.Send { delivery: .Steer })
+        out.push(.Send { delivery: .Restart })
+    }
+    out.push(.Stop)
+    out.push(.StopUnconfirmed)
+    out.push(.Resume)
+    out.push(.Close)
+    out.push(.AppRestart)
+    out.push(.OtherProvider)
+    out.push(.OtherModel)
+    for k in 1..=w.asked { out.push(.Answer { request: k }) }
+    for q in w.state.queue {
+        out.push(.StartQueued { id: q.id })
+        out.push(.Promote { id: q.id })
+        out.push(.Cancel { id: q.id })
+        out.push(.MoveFirst { id: q.id })
+        out.push(.MoveLast { id: q.id })
+    }
+    // The events of a driver. A late one can arrive when the turn is over.
+    out.push(.Completed)
+    out.push(.Failed)
+    out.push(.DriverEnded)
+    out.push(.SessionStarted)
+    if content { out.push(.Text) }
+    if w.asked < requests { out.push(.Approval) }
+    if w.fresh { out.push(.StartFailed) }
+}
+
+/// `w` after `a`, with the effects run as the window runs them.
+priv fn world_step(w: World, a: Act, caps: Capabilities) -> World {
+    let n = w.clone()
+    let thread_before = w.thread.clone()
+    let state_before = w.state.clone()
+    let had_driver = w.driver
+    let restart_bits: u8 = 0
+    if w.state.run is .Restarting { prompt } { restart_bits = token_bits(prompt) }
+    let from_agent = false
+    let is_send = false
+    n.fresh = false
+    let fx: Vec<Effect> = []
+    match a {
+        .Send { delivery } => {
+            n.sent += 1
+            is_send = true
+            fx = step_with(mut n.thread, mut n.state, .Send { text: token(n.sent), delivery }, caps)
+        }
+        .Stop => {
+            n.dropped = n.dropped | restart_bits
+            fx = step_with(mut n.thread, mut n.state, .Stop, caps)
+        }
+        .StopUnconfirmed => fx = step_with(mut n.thread, mut n.state, .StopUnconfirmed, caps)
+        .Resume => fx = step_with(mut n.thread, mut n.state, .ResumeQueue, caps)
+        .Close => {
+            n.dropped = n.dropped | restart_bits
+            fx = step_with(mut n.thread, mut n.state, .Close, caps)
+        }
+        .AppRestart => {
+            n.dropped = n.dropped | restart_bits
+            n.driver = false
+            fx = recover(mut n.thread, mut n.state)
+        }
+        .Answer { request } => {
+            fx = step_with(mut n.thread, mut n.state, .AnswerApproval { request_id: "r$request", allow: true }, caps)
+        }
+        .StartQueued { id } => fx = step_with(mut n.thread, mut n.state, .StartQueued { id }, caps)
+        .Promote { id } => fx = step_with(mut n.thread, mut n.state, .PromoteQueued { id }, caps)
+        .Cancel { id } => {
+            if w.state.find(id) is .Some(i) { n.dropped = n.dropped | token_bits(w.state.queue[i].text) }
+            fx = step_with(mut n.thread, mut n.state, .CancelQueued { id }, caps)
+        }
+        .MoveFirst { id } => {
+            let first = w.state.queue[0].id
+            fx = step_with(mut n.thread, mut n.state, .MoveQueued { id, before: .Some(first) }, caps)
+        }
+        .MoveLast { id } => fx = step_with(mut n.thread, mut n.state, .MoveQueued { id, before: .None }, caps)
+        .OtherProvider => {
+            fx = step_with(mut n.thread, mut n.state, .Select { provider: other(w.thread.provider), model: w.thread.model.clone() }, caps)
+        }
+        .OtherModel => {
+            let model = if w.thread.model == "" { "m2" } else { "" }
+            fx = step_with(mut n.thread, mut n.state, .Select { provider: w.thread.provider, model }, caps)
+        }
+        .SessionStarted => {
+            from_agent = true
+            fx = step_with(mut n.thread, mut n.state, .Agent { event: .SessionStarted { session_id: session_of(w.thread.provider) } }, caps)
+        }
+        .Text => {
+            from_agent = true
+            fx = step_with(mut n.thread, mut n.state, .Agent { event: .TextDelta { text: "x" } }, caps)
+        }
+        .Approval => {
+            from_agent = true
+            n.asked += 1
+            let approval = suture.model.Approval { request_id: "r${n.asked}", tool_id: "t", title: "Run" }
+            fx = step_with(mut n.thread, mut n.state, .Agent { event: .ApprovalRequested { approval } }, caps)
+        }
+        .Completed => {
+            from_agent = true
+            fx = step_with(mut n.thread, mut n.state, .Agent { event: .TurnCompleted }, caps)
+        }
+        .Failed => {
+            from_agent = true
+            fx = step_with(mut n.thread, mut n.state, .Agent { event: .Failed { message: "boom" } }, caps)
+        }
+        .StartFailed => {
+            // The start failed, so the window has no driver.
+            n.driver = false
+            fx = step_with(mut n.thread, mut n.state, .StartFailed { message: "no binary" }, caps)
+        }
+        .DriverEnded => {
+            from_agent = true
+            fx = step_with(mut n.thread, mut n.state, .DriverEnded, caps)
+        }
+    }
+    let refused = false
+    for e in fx {
+        match e {
+            .StartTurn { provider, model, session_id, prompt } => {
+                if n.driver { n.broken = n.broken | TWO_TURNS }
+                n.driver = true
+                n.fresh = true
+                if provider != n.thread.provider || session_id != n.thread.session_id || model != n.thread.model {
+                    n.broken = n.broken | WRONG_SESSION
+                }
+                let bits = token_bits(prompt)
+                if (n.started & bits) != 0 { n.broken = n.broken | RAN_TWICE }
+                n.started = n.started | bits
+            }
+            .Answer { request_id, allow: _ } => {
+                if !n.driver { n.broken = n.broken | NO_DRIVER }
+                let bit = token_bits(request_id)
+                if (n.answered & bit) != 0 { n.broken = n.broken | ANSWERED_TWICE }
+                n.answered = n.answered | bit
+            }
+            .Interrupt => {
+                if !n.driver { n.broken = n.broken | NO_DRIVER }
+            }
+            .CloseDriver => {
+                if !n.driver { n.broken = n.broken | NO_DRIVER }
+                n.driver = false
+                n.fresh = false
+            }
+            .SaveThread => {}
+            .Refused { refusal: _ } => refused = true
+        }
+    }
+    let unchanged = n.thread == thread_before && n.state == state_before
+    // A refused command changes nothing and has no other effect.
+    if refused && (fx.len() != 1 || !unchanged) { n.broken = n.broken | REFUSAL_CHANGED }
+    if refused && is_send { n.dropped = n.dropped | (1u8 << n.sent) }
+    // An event of a driver that the window no longer holds changes nothing.
+    if from_agent && !had_driver && (fx.len() != 0 || !unchanged) { n.broken = n.broken | STALE_EVENT }
+    n
+}
+
+/// The names of the rules that `w` breaks. Empty when it breaks none.
+priv fn world_faults(w: World) -> Vec<str> {
+    let faults: Vec<str> = []
+    if (w.broken & TWO_TURNS) != 0 { faults.push("a turn started while another turn ran") }
+    if (w.broken & RAN_TWICE) != 0 { faults.push("a prompt ran twice") }
+    if (w.broken & ANSWERED_TWICE) != 0 { faults.push("an approval was answered twice") }
+    if (w.broken & NO_DRIVER) != 0 { faults.push("an effect needs a driver that does not exist") }
+    if (w.broken & REFUSAL_CHANGED) != 0 { faults.push("a refused command changed the thread") }
+    if (w.broken & STALE_EVENT) != 0 { faults.push("a late driver event changed the thread") }
+    if (w.broken & WRONG_SESSION) != 0 { faults.push("a turn started with a provider, model or session that is not the thread's") }
+    let t = w.thread
+    let s = w.state
+    if w.driver != s.has_driver() { faults.push("the window's driver and the run state differ") }
+    // A free thread starts the first prompt that is not held, so none stays behind.
+    if s.run is .Idle && s.next_queued().is_some() { faults.push("a free thread keeps a prompt that is not held") }
+    let status_ok = match s.run {
+        .Idle => t.status == .Idle || t.status == .Failed
+        .Running => t.status == .Running || t.status == .WaitingApproval
+        .Stopping { reason: _ } => t.status == .Running
+        .Restarting { prompt: _ } => t.status == .Running
+    }
+    if !status_ok { faults.push("the thread status and the run state differ") }
+    if t.approval.is_some() != (t.status == .WaitingApproval) { faults.push("an approval is open and the thread does not wait for it") }
+    if (t.status == .Failed) != (s.outcome is .Failed { message: _ }) { faults.push("the thread status and the outcome differ") }
+    if (t.status == .Failed) != (t.error.len() > 0) { faults.push("the error text and the thread status differ") }
+    // Each prompt is in one place: started, in the queue, in the prompt of a restart, or dropped.
+    let queued: u8 = 0
+    let twice = false
+    let ids: Vec<u64> = []
+    for q in s.queue {
+        let bits = token_bits(q.text)
+        if (queued & bits) != 0 { twice = true }
+        queued = queued | bits
+        if ids.contains(q.id) || q.id >= s.next_id { faults.push("two queued prompts have one id") }
+        ids.push(q.id)
+    }
+    let pending: u8 = 0
+    if s.run is .Restarting { prompt } { pending = token_bits(prompt) }
+    for n in 1..=w.sent {
+        let bit = 1u8 << n
+        let places: u8 = 0
+        if (w.started & bit) != 0 { places += 1 }
+        if (queued & bit) != 0 { places += 1 }
+        if (pending & bit) != 0 { places += 1 }
+        if (w.dropped & bit) != 0 { places += 1 }
+        if places == 0 { faults.push("a prompt was lost") }
+        if places > 1 || twice { faults.push("a prompt is in two places") }
+    }
+    // The transcript shows a prompt one time, and only after it reached the agent.
+    let shown: u8 = 0
+    for m in t.messages {
+        if m.role != .User { continue }
+        for part in m.parts {
+            if part is .Text { md } {
+                let bits = token_bits(md)
+                if (shown & bits) != 0 { faults.push("the transcript shows a prompt twice") }
+                shown = shown | bits
+            }
+        }
+    }
+    if (shown & queued) != 0 { faults.push("the transcript shows a prompt that waits in the queue") }
+    if (w.started & ~shown) != 0 { faults.push("a started prompt is not in the transcript") }
+    if t.session_id != "" && t.session_id != session_of(t.provider) { faults.push("the thread has the session of the other provider") }
+    if s.parked_session != "" && s.parked_session != session_of(other(t.provider)) { faults.push("the parked session is not the other provider's") }
+    faults
+}
+
+/// The model for the checker: every prompt, command and driver event in every order.
+@derive(Copy)
+pub struct TurnModel {
+    pub sends: u8
+    pub requests: u8
+    /// A planted defect: this window does not run `CloseDriver`.
+    pub ignores_close: bool = false
+}
+
+impl verify.Model<World, Act> for TurnModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(world())
+    }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        world_actions(s, m.sends, m.requests, false, mut out)
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let legal: Vec<Act> = []
+        world_actions(s, m.sends, m.requests, false, mut legal)
+        if !legal.contains(a) { return .None }
+        let n = world_step(s, a, Capabilities {})
+        if m.ignores_close && !n.driver && s.driver && !(a is .StartFailed) && !(a is .AppRestart) { n.driver = true }
+        .Some(n)
+    }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        for fault in move world_faults(s) {
+            broken.push(verify.FailureId.invariant("turns", .Custom(fault)))
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "model: every state a thread can reach with 4 prompts and 2 approval requests keeps the rules" {
+    let sp = verify.spec<TurnModel, World, Act>(TurnModel { sends: 4, requests: 2 })
+    let space = sp.explore(.{ name: "turns" })
+    assert space.is_exhausted()
+    // The count is in the test output with `--show-output`.
+    assert dbg(space.states_len()) > 300000
+}
+
+test "model: the check finds a window that does not close its driver" {
+    let sp = verify.spec<TurnModel, World, Act>(TurnModel { sends: 2, requests: 0, ignores_close: true })
+    let found = sp.try_explore(.{ name: "turns-broken" })
+    assert found.verdict is .Violated { .. }
+}
+
+test "property: random long sequences with random driver capabilities keep the rules" {
+    verify.property(seed: 4242, trials: 400) { mut t =>
+        let caps = Capabilities {
+            active_steering: t.bool(), queued_messages: t.bool(), interrupt: t.bool(), restart_steering: t.bool(),
+        }
+        let w = world()
+        let ok = true
+        let acts: Vec<Act> = []
+        for _ in 0..60 {
+            acts.clear()
+            world_actions(w, 7, 6, true, mut acts)
+            let a = acts[t.pick(acts.len())]
+            w = world_step(w, a, caps)
+            if world_faults(w).len() > 0 { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: the state survives a save and a load" {
+    verify.property(seed: 7, trials: 200) { mut t =>
+        let w = world()
+        let acts: Vec<Act> = []
+        let ok = true
+        for _ in 0..25 {
+            acts.clear()
+            world_actions(w, 6, 3, false, mut acts)
+            w = world_step(w, acts[t.pick(acts.len())], Capabilities {})
+            let loaded = try { std.json.decode<State>(std.json.encode(w.state))? } catch { std.json.Bad { .. } => State { next_id: 0 } }
+            if loaded != w.state { ok = false }
+        }
+        ok
+    }
+}

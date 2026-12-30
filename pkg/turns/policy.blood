@@ -1,0 +1,161 @@
+/// How a new message joins a thread: start now, wait in the queue, or redirect the turn
+/// that runs. Port of `CommandPolicy.ts` in T3 Code.
+namespace suture.turns
+
+/// What the user asked for with a prompt. T3 Code: the composer's `dispatchMode` option in
+/// `packages/client-runtime/src/operations/commands.ts` (`sendThreadMessage`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Delivery {
+    /// The composer default. The rules pick from what the driver can do.
+    Auto,
+    /// Run as a separate turn after the active one.
+    Queue,
+    /// Give the message to the turn that runs now.
+    Steer,
+    /// Stop the turn that runs now and continue with this message.
+    Restart,
+}
+
+/// What a driver can do with a turn that runs.
+/// T3 Code: `OrchestrationV2ProviderCapabilities.turns`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Capabilities {
+    /// The driver can put a message into a running turn. No Suture driver can.
+    pub active_steering: bool = false
+    /// The app can keep messages and start them one at a time.
+    pub queued_messages: bool = true
+    /// The driver can stop a turn.
+    pub interrupt: bool = true
+    /// A stopped turn can continue in the same session with new input.
+    pub restart_steering: bool = true
+}
+
+/// What the drivers of `suture.agent` can do. Each one has `interrupt()` and starts every
+/// turn with a session id, and none has a call that steers a running turn.
+pub fn capabilities(_provider: suture.model.Provider) -> Capabilities {
+    Capabilities {}
+}
+
+/// The mode of a `message.dispatch` command. T3 Code: `dispatchMode.type`.
+@derive(Copy, Eq, Show)
+pub enum Dispatch {
+    /// `start_immediately`
+    Start,
+    /// `queue_after_active`
+    Queue,
+    /// `steer_active`
+    Steer,
+    /// `restart_active`
+    Restart,
+}
+
+/// T3 Code: the optional `deliveryIntent` of a `message.dispatch` command.
+@derive(Copy, Eq, Show)
+pub enum Intent { Unset, Auto, Steer, Restart }
+
+/// What the thread does when a message arrives.
+@derive(Copy, Eq, Show)
+pub enum Activity {
+    /// No run owns the thread.
+    Idle,
+    /// A run owns the thread, and its agent turn has not started or has ended.
+    Between,
+    /// The agent turn runs.
+    Streaming,
+}
+
+/// The command that the T3 Code client sends for each composer option.
+/// T3 Code: `sendThreadMessage` in `commands.ts`.
+pub fn Delivery.request(d: Delivery) -> (Dispatch, Intent) {
+    match d {
+        .Auto => (.Start, .Auto)
+        .Queue => (.Queue, .Unset)
+        .Steer => (.Start, .Steer)
+        .Restart => (.Start, .Restart)
+    }
+}
+
+/// True for a message that only calls a slash command, such as `/context all`, and false
+/// for a path such as `/src/a.ts`. T3 Code: `isSlashCommand` in
+/// `packages/shared/src/composerTrigger.ts`, the pattern `^\/[\w:-]+(?:\s|$)` on the
+/// trimmed text.
+pub fn is_slash_command(text: str) -> bool {
+    let t = text.trim()
+    if t.len() < 2 || t.byte(0) != 47 { return false }
+    for i in 1..t.len() {
+        let b = t.byte(i)
+        if b == 32 || (b >= 9 && b <= 13) { return i > 1 }
+        let word = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !word && b != 58 && b != 45 { return false }
+    }
+    true
+}
+
+/// T3 Code: `providerSwitchWaitsForTurn` in `CommandPolicy.ts`. A driver that cannot restart
+/// its turn for new input takes the input after the turn.
+pub fn provider_switch_waits_for_turn(caps: Capabilities) -> bool {
+    caps.queued_messages && !(caps.interrupt && caps.restart_steering)
+}
+
+/// T3 Code: `resolveDeliveryIntent` in `CommandPolicy.ts`.
+priv fn resolve_delivery_intent(activity: Activity, requested: Dispatch, intent: Intent, caps: Capabilities) -> Dispatch {
+    if intent == .Unset { return requested }
+    if activity == .Idle { return .Start }
+    if intent == .Steer { return .Steer }
+    if intent == .Restart { return .Restart }
+    // A run can be active before its agent turn starts or after it ends. Automatic input
+    // waits in those gaps, so that a steer cannot refuse the message.
+    if activity == .Between { return .Queue }
+    if caps.active_steering { return .Steer }
+    if caps.queued_messages { return .Queue }
+    if caps.restart_steering { return .Restart }
+    .Queue
+}
+
+/// How a message joins active work when it is free to steer.
+/// T3 Code: `resolveMessageDispatchIntent` in `CommandPolicy.ts`. `target_active` is true
+/// when the run that a steer names is active. The branch for a turn that compacts or signs
+/// out is not ported, because Suture has neither.
+pub fn resolve_dispatch_intent(
+    activity: Activity, requested: Dispatch, intent: Intent, target_active: bool, caps: Capabilities,
+) -> Dispatch {
+    let mode = resolve_delivery_intent(activity, requested, intent, caps)
+    if mode != .Steer { return mode }
+    // A driver that can neither steer nor restart its turn takes the message after the turn.
+    if target_active && !caps.active_steering && provider_switch_waits_for_turn(caps) { return .Queue }
+    mode
+}
+
+/// T3 Code: `resolveMessageDispatch` in `CommandPolicy.ts`. An agent runs a steered command
+/// in place of the task of the turn, so a command waits for its own turn.
+pub fn resolve_dispatch(
+    activity: Activity, requested: Dispatch, intent: Intent, target_active: bool, text: str, caps: Capabilities,
+) -> Dispatch {
+    let mode = resolve_dispatch_intent(activity, requested, intent, target_active, caps)
+    if mode == .Steer && is_slash_command(text) { return .Queue }
+    mode
+}
+
+/// How a steer reaches the agent. T3 Code: `SteeringExecutionPolicyV2`.
+@derive(Copy, Eq, Show)
+pub enum Steering {
+    /// `active_steering`: the driver puts the message into the running turn.
+    Active,
+    /// `interrupt_restart`: stop the turn, then start it again with the message.
+    InterruptRestart,
+    /// The driver can do neither. The value names the missing capability.
+    Unsupported { missing: Capability },
+}
+
+/// The capability that a refused command needed.
+/// T3 Code: `CommandPolicyCapability`, the members that Suture can reach.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Capability { QueuedMessages, ActiveSteering, Interrupt, InterruptRestartSteering }
+
+/// T3 Code: `decideSteeringExecution` in `CommandPolicy.ts`.
+pub fn decide_steering_execution(caps: Capabilities, force_restart: bool) -> Steering {
+    if !force_restart && caps.active_steering { return .Active }
+    if caps.interrupt && caps.restart_steering { return .InterruptRestart }
+    if force_restart || caps.interrupt { return .Unsupported { missing: .InterruptRestartSteering } }
+    .Unsupported { missing: .ActiveSteering }
+}

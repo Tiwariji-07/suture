@@ -1,0 +1,161 @@
+/// Test cases of `CommandPolicy.test.ts` in T3 Code, and of the helpers in `texts.blood`.
+namespace suture.turns
+
+/// `CodexProviderCapabilities` in T3 Code: a driver that steers a running turn.
+priv fn base() -> Capabilities { Capabilities { active_steering: true } }
+
+// T3 Code: CommandPolicy.test.ts, "resolves automatic message delivery from authoritative
+// provider capabilities".
+test "policy: automatic delivery follows the driver capabilities" {
+    assert resolve_dispatch_intent(.Idle, .Start, .Auto, false, base()) == .Start
+    assert resolve_dispatch_intent(.Streaming, .Start, .Auto, true, base()) == .Steer
+    let queue = Capabilities { active_steering: false, queued_messages: true, restart_steering: true }
+    assert resolve_dispatch_intent(.Streaming, .Start, .Auto, true, queue) == .Queue
+    let restart = Capabilities { active_steering: false, queued_messages: false, restart_steering: true }
+    assert resolve_dispatch_intent(.Streaming, .Start, .Auto, true, restart) == .Restart
+}
+
+// T3 Code: CommandPolicy.test.ts, "queues an automatic message while the handoff run is
+// preparing".
+test "policy: an automatic message waits while the run has no agent turn yet" {
+    assert resolve_dispatch_intent(.Between, .Start, .Auto, true, base()) == .Queue
+}
+
+// T3 Code: CommandPolicy.test.ts, "queues only automatic delivery when the active run's
+// provider turn has completed" and "belongs to a previous attempt".
+test "policy: only automatic delivery waits when the agent turn of the run ended" {
+    assert resolve_dispatch_intent(.Between, .Start, .Auto, true, base()) == .Queue
+    assert resolve_dispatch_intent(.Between, .Start, .Steer, true, base()) == .Steer
+    assert resolve_dispatch_intent(.Between, .Start, .Restart, true, base()) == .Restart
+}
+
+// T3 Code: CommandPolicy.test.ts, "queues a steer for a provider that cannot steer either
+// way" (regression #26695).
+test "policy: a steer waits on a driver that can neither steer nor restart" {
+    let caps = Capabilities { active_steering: false, restart_steering: false, queued_messages: true }
+    assert resolve_dispatch_intent(.Streaming, .Start, .Auto, true, caps) == .Queue
+    assert resolve_dispatch_intent(.Streaming, .Start, .Steer, true, caps) == .Queue
+    assert resolve_dispatch_intent(.Streaming, .Steer, .Unset, true, caps) == .Queue
+    assert resolve_dispatch_intent(.Streaming, .Start, .Restart, true, caps) == .Restart
+    // A steer that names a run which does not exist keeps its mode.
+    assert resolve_dispatch_intent(.Streaming, .Steer, .Unset, false, caps) == .Steer
+}
+
+// T3 Code: CommandPolicy.test.ts, "steers %j only when it is not a slash command"
+// (regression #32606).
+test "policy: a slash command waits and a path steers" {
+    assert resolve_dispatch(.Streaming, .Start, .Auto, true, "/compact", base()) == .Queue
+    assert resolve_dispatch(.Streaming, .Start, .Steer, true, "/compact", base()) == .Queue
+    assert resolve_dispatch(.Streaming, .Start, .Auto, true, "/home/me/x.ts fails", base()) == .Steer
+    assert resolve_dispatch(.Streaming, .Start, .Steer, true, "/home/me/x.ts fails", base()) == .Steer
+}
+
+// T3 Code: `isSlashCommand` in composerTrigger.ts.
+test "policy: slash command pattern" {
+    assert is_slash_command("/context all")
+    assert is_slash_command("  /help  ")
+    assert is_slash_command("/mcp:tool-name")
+    assert !is_slash_command("/src/a.ts")
+    assert !is_slash_command("/")
+    assert !is_slash_command("fix /compact")
+    assert !is_slash_command("")
+}
+
+// T3 Code: `decideSteeringExecution` in CommandPolicy.ts.
+test "policy: steering uses the driver's steer call, or stops and restarts the turn" {
+    assert decide_steering_execution(base(), false) == .Active
+    assert decide_steering_execution(base(), true) == .InterruptRestart
+    assert decide_steering_execution(Capabilities {}, false) == .InterruptRestart
+    let stop_only = Capabilities { restart_steering: false }
+    assert decide_steering_execution(stop_only, false) == .Unsupported { missing: .InterruptRestartSteering }
+    let nothing = Capabilities { interrupt: false, restart_steering: false }
+    assert decide_steering_execution(nothing, false) == .Unsupported { missing: .ActiveSteering }
+    assert decide_steering_execution(nothing, true) == .Unsupported { missing: .InterruptRestartSteering }
+}
+
+// T3 Code: `providerSwitchWaitsForTurn` in CommandPolicy.ts.
+test "policy: a driver that cannot restart a turn takes input after the turn" {
+    assert !provider_switch_waits_for_turn(Capabilities {})
+    assert provider_switch_waits_for_turn(Capabilities { restart_steering: false })
+    assert provider_switch_waits_for_turn(Capabilities { interrupt: false })
+    assert !provider_switch_waits_for_turn(Capabilities { queued_messages: false, restart_steering: false })
+}
+
+// T3 Code: ProviderSessionTransitionPolicy.test.ts, "reuses compatible sessions and treats
+// interaction mode as turn-scoped".
+test "policy: a session is reused when provider and model stay" {
+    let t = suture.model.Thread.new(1, "t", .Codex)
+    t.model = "gpt-5.1-codex"
+    assert decide_session_transition(t, .Codex, "gpt-5.1-codex") == .Reuse
+    assert decide_session_transition(t, .Codex, "other-model") == .SwitchModel
+    assert decide_session_transition(t, .Claude, "gpt-5.1-codex") == .OtherSession
+    assert decide_session_transition(t, .Claude, "opus") == .OtherSession
+}
+
+// T3 Code: `CAPABILITY_REJECTION_MESSAGES` in UserFacingErrors.ts.
+test "texts: a refusal names the provider and what it cannot do" {
+    assert Refusal.Unsupported { provider: .Codex, missing: .QueuedMessages }.text() == "Codex cannot queue messages behind an active run."
+    assert Refusal.Unsupported { provider: .Claude, missing: .ActiveSteering }.text() == "Claude cannot redirect an active run. Stop it first, then send the message."
+    assert Refusal.Unsupported { provider: .Claude, missing: .InterruptRestartSteering }.text() == "Claude cannot redirect an active run. Stop it first, then send the message."
+    assert Refusal.Unsupported { provider: .Codex, missing: .Interrupt }.text() == "Codex cannot stop a run once it has started."
+}
+
+// T3 Code: the texts of the refusals in Orchestrator.ts.
+test "texts: each refusal has the words of T3 Code" {
+    assert Refusal.MessageTooLong { chars: 120001 }.text() == "Message exceeds 120,000 characters (it has 120,001). Shorten it and try again."
+    assert Refusal.SelectionBusy { thread_id: 7 }.text() == "Thread 7 has an active turn. Wait for it to finish, then retry the provider selection change."
+    assert Refusal.RequestNotFound { request_id: "r1" }.text() == "Runtime request r1 was not found."
+    assert Refusal.RequestClosed { request_id: "r1", status: .Expired }.text() == "Runtime request r1 is expired."
+    assert Refusal.RequestClosed { request_id: "r1", status: .Resolved }.text() == "Runtime request r1 is resolved."
+    assert Refusal.RequestClosed { request_id: "r1", status: .Cancelled }.text() == "Runtime request r1 is cancelled."
+    assert Refusal.NotQueued { id: 3 }.text() == "Run 3 is not queued."
+    assert Refusal.PromotedNotQueued { id: 3 }.text() == "Queued run 3 is not queued."
+    assert Refusal.QueueTargetNotQueued { id: 4 }.text() == "Queue target 4 is not queued."
+    assert Refusal.StartNeedsStoppedThread.text() == "A queued user message can only be sent now while the thread is stopped."
+    assert Refusal.CommandRunsNext.text() == "Commands can't be sent into a running turn; it will run next."
+    assert Refusal.TurnIsStopping.text() == "The turn is stopping and cannot be steered."
+    assert Refusal.AnswerNotDelivered.text() == "Suture could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again."
+}
+
+// T3 Code: `PROVIDER_FAILURE_CATEGORIES` and `DEFAULT_PROVIDER_FAILURE_MESSAGE` in failure.ts.
+test "texts: a failure says what failed and what to do" {
+    assert start_failed_text("") == "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup."
+    assert start_failed_text("claude: command not found") == "The provider could not start this turn: claude: command not found. Retry the turn; if it keeps failing, check the provider setup."
+    assert start_failed_text("Not signed in.") == "The provider could not start this turn: Not signed in. Retry the turn; if it keeps failing, check the provider setup."
+    assert stream_closed_text() == "The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider."
+    assert turn_failed_text("  ") == "Provider turn failed."
+    assert turn_failed_text("HTTP 502") == "HTTP 502"
+}
+
+// T3 Code: placeholderThreadTitle.ts.
+test "texts: placeholder thread titles" {
+    assert placeholder_thread_title("Parser", 0) == "Parser thread 1"
+    assert placeholder_thread_title("Parser", 11) == "Parser thread 12"
+    assert is_placeholder_thread_title("Parser thread 1")
+    assert is_placeholder_thread_title("Parser thread 12")
+    assert !is_placeholder_thread_title("Parser thread")
+    assert !is_placeholder_thread_title("Parser thread 1b")
+    assert !is_placeholder_thread_title("thread 1")
+    assert !is_placeholder_thread_title("12")
+}
+
+// T3 Code: `truncate` in String.ts and `deriveThreadTitleSeed` in threadTitle.ts.
+test "texts: the first message names the thread in at most 50 characters" {
+    assert title_seed("  Fix the parser  ") == "Fix the parser"
+    assert title_seed("") == "New thread"
+    let long = "0123456789012345678901234567890123456789012345678 and more"
+    assert title_seed(long) == "0123456789012345678901234567890123456789012345678..."
+    assert char_count(title_seed("ééééééééééééééééééééééééééééééééééééééééééééééééééééééé")) == 53
+    assert group_thousands(999) == "999"
+    assert group_thousands(1000) == "1,000"
+    assert group_thousands(1234567) == "1,234,567"
+}
+
+// T3 Code: `hasTitleSetBeforeFirstMessage` in Orchestrator.ts.
+test "texts: a chosen title stays and an empty or placeholder title does not" {
+    assert !has_title_set_before_first_message("", "Fix it")
+    assert !has_title_set_before_first_message("New thread", "Fix it")
+    assert !has_title_set_before_first_message("Parser thread 2", "Fix it")
+    assert !has_title_set_before_first_message("Fix it", "Fix it")
+    assert has_title_set_before_first_message("Issue 41", "Fix it")
+}

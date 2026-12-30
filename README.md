@@ -27,4 +27,4 @@ To talk to an agent, install and sign in to [Claude Code](https://claude.com/cla
 
 ## License
 
-MIT
+MIT. The thread and turn rules in `pkg/turns` are a port of logic from T3 Code, which is also MIT licensed. [pkg/turns/NOTICE.md](pkg/turns/NOTICE.md) names the source and holds its license text.

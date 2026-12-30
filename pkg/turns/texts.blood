@@ -1,0 +1,236 @@
+/// The text that the user sees: refusals, failures, stop reasons and thread titles.
+/// Port of `UserFacingErrors.ts`, `placeholderThreadTitle.ts` and the texts that
+/// `Orchestrator.ts` attaches to a refused command. Where T3 Code names itself or its
+/// server, the text names Suture.
+namespace suture.turns
+
+/// A message can have this many characters. T3 Code: `PROVIDER_SEND_TURN_MAX_INPUT_CHARS`
+/// in `packages/contracts/src/chatAttachment.ts`.
+pub const MAX_INPUT_CHARS: u64 = 120000
+
+/// Milliseconds that the window waits for a stopped turn to end before it sends
+/// `Input.StopUnconfirmed`. T3 Code: `INTERRUPT_CONFIRMATION_TIMEOUT` in
+/// `ProviderTurnControlService.ts`.
+pub const STOP_CONFIRM_MS: u64 = 2000
+
+/// T3 Code: `RUN_STOPPED_BY_USER_REASON` in `packages/contracts/src/orchestrationV2.ts`.
+pub const STOPPED_BY_USER: str = "Stopped by user"
+/// T3 Code: `FORCE_STOP_REASON` in `ThreadManagementService.ts`.
+pub const FORCE_STOPPED_BY_USER: str = "Force stopped by user"
+/// T3 Code: the reason of the restart branch in `Orchestrator.dispatchMessage`.
+pub const STOPPED_FOR_NEW_MESSAGE: str = "Stopped to send a new message"
+/// T3 Code: `detail` in `ProviderRuntimeRecoveryService.ts`, with "the server" as the subject.
+pub const CANCELLED_BY_RESTART: str = "Cancelled because Suture restarted before the provider work completed."
+/// T3 Code: `DEFAULT_PROVIDER_FAILURE_MESSAGE` in `packages/provider-core/src/server/failure.ts`.
+pub const PROVIDER_TURN_FAILED: str = "Provider turn failed."
+/// T3 Code: `RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE` in `Orchestrator.ts`.
+pub const ANSWER_NOT_DELIVERED: str = "Suture could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again."
+/// The title of a thread with no message. T3 Code: `deriveThreadTitleSeed` in
+/// `packages/client-runtime/src/operations/threadTitle.ts`.
+pub const NEW_THREAD_TITLE: str = "New thread"
+/// A title seed has at most this many characters. T3 Code: the default of `truncate` in
+/// `packages/shared/src/String.ts`.
+pub const TITLE_SEED_CHARS: u64 = 50
+
+/// Why a command changed nothing. `Refusal.text` gives the words for the user.
+@derive(Eq, Show, std.Json)
+pub enum Refusal {
+    /// T3 Code: `ensureWithinTurnInputLimit` in `Orchestrator.ts`.
+    MessageTooLong { chars: u64 },
+    /// T3 Code: `CommandPolicyCapabilityUnsupportedError`.
+    Unsupported { provider: suture.model.Provider, missing: Capability },
+    /// T3 Code: `dispatchSteerIntoRun`, "is stopping and cannot be steered".
+    TurnIsStopping,
+    /// T3 Code: `OrchestratorProviderSelectionBusyError`.
+    SelectionBusy { thread_id: u64 },
+    /// T3 Code: `dispatchRuntimeRequestRespond`, "was not found".
+    RequestNotFound { request_id: str },
+    /// T3 Code: `dispatchRuntimeRequestRespond`, "is resolved", "is cancelled" or "is expired".
+    RequestClosed { request_id: str, status: RequestStatus },
+    /// T3 Code: `dispatchRuntimeRequestDeliveryFail`.
+    AnswerNotDelivered,
+    /// T3 Code: `dispatchQueuedRunReorder`, `dispatchQueuedRunCancel` and `dispatchQueuedRunEdit`.
+    NotQueued { id: u64 },
+    /// T3 Code: `dispatchQueuedMessagePromoteToSteer`.
+    PromotedNotQueued { id: u64 },
+    /// T3 Code: `dispatchQueuedRunReorder`.
+    QueueTargetNotQueued { id: u64 },
+    /// T3 Code: the `queued-run.start` case of `Orchestrator.dispatchOnce`.
+    StartNeedsStoppedThread,
+    /// T3 Code: `dispatchQueuedMessagePromoteToSteer`.
+    CommandRunsNext,
+}
+
+/// The name of a provider in a sentence. T3 Code: `PROVIDER_DISPLAY_NAMES` in
+/// `packages/contracts/src/model.ts`.
+pub fn provider_display_name(provider: suture.model.Provider) -> str {
+    match provider {
+        .Claude => "Claude"
+        .Codex => "Codex"
+    }
+}
+
+/// T3 Code: `CAPABILITY_REJECTION_MESSAGES` in `UserFacingErrors.ts`.
+priv fn capability_text(provider: suture.model.Provider, missing: Capability) -> str {
+    let p = provider_display_name(provider)
+    match missing {
+        .QueuedMessages => "$p cannot queue messages behind an active run."
+        .ActiveSteering => "$p cannot redirect an active run. Stop it first, then send the message."
+        .InterruptRestartSteering => "$p cannot redirect an active run. Stop it first, then send the message."
+        .Interrupt => "$p cannot stop a run once it has started."
+    }
+}
+
+/// The word that T3 Code uses for the state of a closed request.
+/// T3 Code: `OrchestrationV2RuntimeRequest.status`.
+pub fn RequestStatus.word(s: RequestStatus) -> str {
+    match s {
+        .Resolved => "resolved"
+        .Cancelled => "cancelled"
+        .Expired => "expired"
+    }
+}
+
+/// The words that the user sees for a refused command.
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .MessageTooLong { chars } => {
+            let max = group_thousands(MAX_INPUT_CHARS)
+            let has = group_thousands(chars)
+            "Message exceeds $max characters (it has $has). Shorten it and try again."
+        }
+        .Unsupported { provider, missing } => capability_text(provider, missing)
+        .TurnIsStopping => "The turn is stopping and cannot be steered."
+        .SelectionBusy { thread_id } => "Thread $thread_id has an active turn. Wait for it to finish, then retry the provider selection change."
+        .RequestNotFound { request_id } => "Runtime request $request_id was not found."
+        .RequestClosed { request_id, status } => {
+            let word = status.word()
+            "Runtime request $request_id is $word."
+        }
+        .AnswerNotDelivered => ANSWER_NOT_DELIVERED.clone()
+        .NotQueued { id } => "Run $id is not queued."
+        .PromotedNotQueued { id } => "Queued run $id is not queued."
+        .QueueTargetNotQueued { id } => "Queue target $id is not queued."
+        .StartNeedsStoppedThread => "A queued user message can only be sent now while the thread is stopped."
+        .CommandRunsNext => "Commands can't be sent into a running turn; it will run next."
+    }
+}
+
+/// The words for a stop reason. They stay with the thread after the turn ends.
+pub fn StopReason.text(r: StopReason) -> str {
+    match r {
+        .User => STOPPED_BY_USER.clone()
+        .NewMessage => STOPPED_FOR_NEW_MESSAGE.clone()
+    }
+}
+
+/// `n` in decimal with a comma after each three digits, as `toLocaleString("en-US")` writes it.
+pub fn group_thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// Count of characters in `text`. T3 Code counts UTF-16 units, Suture counts code points.
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if !is_continuation(text.byte(i)) { n += 1 }
+    }
+    n
+}
+
+priv fn is_continuation(b: u8) -> bool { b >= 128 && b < 192 }
+
+/// Byte offset behind the first `n` characters of `text`, or the length of `text`.
+priv fn char_prefix_end(text: str, n: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if !is_continuation(text.byte(i)) {
+            if seen == n { return i }
+            seen += 1
+        }
+    }
+    text.len()
+}
+
+/// A category text of a provider failure with an optional reason.
+/// T3 Code: `categoryMessage` in `packages/provider-core/src/server/failure.ts`.
+priv fn category_text(summary: str, reason: str, guidance: str) -> str {
+    let r = reason.trim()
+    if r.len() == 0 { return "$summary. $guidance" }
+    if r.ends_with(".") { return "$summary: $r $guidance" }
+    "$summary: $r. $guidance"
+}
+
+/// The error of a turn that the driver could not start. T3 Code: the category
+/// `ProviderAdapterTurnStartError` in `failure.ts`. `reason` is what the driver said.
+pub fn start_failed_text(reason: str) -> str {
+    category_text(
+        "The provider could not start this turn", reason,
+        "Retry the turn; if it keeps failing, check the provider setup.",
+    )
+}
+
+/// The error of a turn whose driver process ended with no result. T3 Code: the category
+/// `ProviderAdapterEventStreamError` in `failure.ts`.
+pub fn stream_closed_text() -> str {
+    category_text(
+        "The provider event stream closed unexpectedly", "",
+        "Retry the turn; if it keeps failing, check the provider.",
+    )
+}
+
+/// The error of a turn that the agent reported as failed. T3 Code: `makeProviderFailure`
+/// in `failure.ts` uses `DEFAULT_PROVIDER_FAILURE_MESSAGE` when the agent gave no text.
+pub fn turn_failed_text(message: str) -> str {
+    let m = message.trim()
+    if m.len() == 0 { return PROVIDER_TURN_FAILED.clone() }
+    m
+}
+
+/// The name of a thread that an agent made with no title and no prompt.
+/// T3 Code: `placeholderThreadTitle` in `placeholderThreadTitle.ts`.
+pub fn placeholder_thread_title(parent_title: str, index: u64) -> str {
+    let n = index + 1
+    "$parent_title thread $n"
+}
+
+/// T3 Code: `isPlaceholderThreadTitle`, the pattern ` thread \d+$`.
+pub fn is_placeholder_thread_title(title: str) -> bool {
+    let end = title.len()
+    let i = end
+    while i > 0 && title.byte(i - 1) >= 48 && title.byte(i - 1) <= 57 { i -= 1 }
+    if i == end || i < 8 { return false }
+    title[i - 8..i] == " thread "
+}
+
+/// `text` cut to `max` characters with `...` behind a cut.
+/// T3 Code: `truncate` in `packages/shared/src/String.ts`. T3 Code does not cut inside a
+/// grapheme cluster. Suture cuts between code points.
+pub fn truncate(text: str, max: u64) -> str {
+    let t = text.trim()
+    if char_count(t) <= max { return t }
+    let head = t[0..char_prefix_end(t, max)].trim()
+    "$head..."
+}
+
+/// The title that the first message gives to a thread.
+/// T3 Code: `deriveThreadTitleSeed` in `threadTitle.ts`, the branch for a message with text.
+pub fn title_seed(text: str) -> str {
+    let t = truncate(text, TITLE_SEED_CHARS)
+    if t.len() == 0 { return NEW_THREAD_TITLE.clone() }
+    t
+}
+
+/// True when someone chose the title of a thread before its first message. Such a title
+/// stays. T3 Code: `hasTitleSetBeforeFirstMessage` in `Orchestrator.ts`.
+pub fn has_title_set_before_first_message(title: str, seed: str) -> bool {
+    let t = title.trim()
+    t.len() > 0 && t != NEW_THREAD_TITLE && !is_placeholder_thread_title(t) && t != seed.trim()
+}
