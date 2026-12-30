@@ -24,8 +24,8 @@ priv fn approval(id: str) -> Input {
 }
 
 /// `Story.runningTurn`: a thread whose first turn runs with `text`.
-priv fn running_turn(mut t: suture.model.Thread, mut s: State, text: str) {
-    let fx = step(mut t, mut s, say(text))
+priv fn running_turn(mut t: suture.model.Thread, text: str) {
+    let fx = step(mut t, say(text))
     assert started(fx) == text
 }
 
@@ -52,9 +52,9 @@ priv fn refusal(fx: Vec<Effect>) -> Option<Refusal> {
 }
 
 /// The queue as T3 Code's `Story.runs` shows it: the text, with `:held` for a held prompt.
-priv fn queued(s: State) -> Vec<str> {
+priv fn queued(t: suture.model.Thread) -> Vec<str> {
     let out: Vec<str> = []
-    for q in s.queue {
+    for q in t.turn.queue {
         if q.held {
             let text = q.text
             out.push("$text:held")
@@ -78,8 +78,8 @@ priv fn prompts(t: suture.model.Thread) -> Vec<str> {
     out
 }
 
-priv fn id_of(s: State, text: str) -> u64 {
-    for q in s.queue {
+priv fn id_of(t: suture.model.Thread, text: str) -> u64 {
+    for q in t.turn.queue {
         if q.text == text { return q.id }
     }
     assert false
@@ -91,23 +91,22 @@ priv fn id_of(s: State, text: str) -> u64 {
 // T3 Code: "drains queued messages in FIFO order after each turn completes".
 test "story: queued prompts start in the order they were sent, one for each turn end" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    assert step(mut t, mut s, say_queue("second")) == [Effect.SaveThread]
-    assert step(mut t, mut s, say_queue("third")) == [Effect.SaveThread]
-    assert s.run == .Running
-    assert queued(s) == ["second", "third"]
+    running_turn(mut t, "first")
+    assert step(mut t, say_queue("second")) == [Effect.SaveThread]
+    assert step(mut t, say_queue("third")) == [Effect.SaveThread]
+    assert t.turn.run == .Running
+    assert queued(t) == ["second", "third"]
 
-    let fx = step(mut t, mut s, completed())
+    let fx = step(mut t, completed())
     assert fx[0] == .CloseDriver
     assert started(fx) == "second"
-    assert s.run == .Running
-    assert queued(s) == ["third"]
+    assert t.turn.run == .Running
+    assert queued(t) == ["third"]
 
-    assert started(step(mut t, mut s, completed())) == "third"
-    assert started(step(mut t, mut s, completed())) == ""
-    assert s.run == .Idle
-    assert s.outcome == .Completed
+    assert started(step(mut t, completed())) == "third"
+    assert started(step(mut t, completed())) == ""
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Completed
     assert t.status == .Idle
     assert prompts(t) == ["first", "second", "third"]
 }
@@ -115,38 +114,36 @@ test "story: queued prompts start in the order they were sent, one for each turn
 // T3 Code: "keeps a start_immediately send queued when it races an already-running turn".
 test "story: a plain send while a turn runs waits behind it" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    assert started(step(mut t, mut s, say("raced-second"))) == ""
-    assert queued(s) == ["raced-second"]
+    running_turn(mut t, "first")
+    assert started(step(mut t, say("raced-second"))) == ""
+    assert queued(t) == ["raced-second"]
     assert prompts(t) == ["first"]
-    assert started(step(mut t, mut s, completed())) == "raced-second"
-    assert s.run == .Running
-    assert queued(s).len() == 0
+    assert started(step(mut t, completed())) == "raced-second"
+    assert t.turn.run == .Running
+    assert queued(t).len() == 0
 }
 
 // T3 Code: "restarts the active turn when native steering is unsupported but
 // interrupt-restart is".
 test "story: a steer stops the turn and starts it again with the message" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
+    running_turn(mut t, "first")
     t.apply(.SessionStarted { session_id: "sess-1" })
 
-    assert step(mut t, mut s, say_steer("redirect")) == [Effect.Interrupt, Effect.SaveThread]
-    assert s.run == .Restarting { prompt: "redirect" }
+    assert step(mut t, say_steer("redirect")) == [Effect.Interrupt, Effect.SaveThread]
+    assert t.turn.run == .Restarting { prompt: "redirect" }
     assert prompts(t) == ["first", "redirect"]
     assert t.status == .Running
 
-    let fx = step(mut t, mut s, interrupted())
+    let fx = step(mut t, interrupted())
     assert fx == [
         Effect.CloseDriver,
         Effect.StartTurn { provider: .Codex, model: "", session_id: "sess-1", prompt: "redirect" },
         Effect.SaveThread,
     ]
     // One run: the steer continues it, and nothing waits.
-    assert s.run == .Running
-    assert queued(s).len() == 0
+    assert t.turn.run == .Running
+    assert queued(t).len() == 0
     assert t.status == .Running
     assert t.error == ""
 }
@@ -155,72 +152,68 @@ test "story: a steer stops the turn and starts it again with the message" {
 // nor interrupt-restart".
 test "story: a steer waits when the driver can neither steer nor restart" {
     let t = thread()
-    let s = State {}
     let caps = Capabilities { active_steering: false, restart_steering: false }
-    running_turn(mut t, mut s, "first")
+    running_turn(mut t, "first")
     // No interrupt goes to the driver. The message waits behind the active turn.
-    assert step_with(mut t, mut s, say_steer("queued-instead"), caps) == [Effect.SaveThread]
-    assert s.run == .Running
-    assert queued(s) == ["queued-instead"]
-    assert started(step_with(mut t, mut s, completed(), caps)) == "queued-instead"
-    assert s.run == .Running
+    assert step_with(mut t, say_steer("queued-instead"), caps) == [Effect.SaveThread]
+    assert t.turn.run == .Running
+    assert queued(t) == ["queued-instead"]
+    assert started(step_with(mut t, completed(), caps)) == "queued-instead"
+    assert t.turn.run == .Running
 }
 
 // T3 Code: "starts a selected held message once and preserves the remaining queue order".
 test "story: starting one held prompt releases the others behind it" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("second"))
-    let _ = step(mut t, mut s, say_queue("third"))
-    assert step(mut t, mut s, .Stop) == [Effect.Interrupt, Effect.SaveThread]
-    assert started(step(mut t, mut s, interrupted())) == ""
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
-    assert queued(s) == ["second:held", "third:held"]
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("second"))
+    let _ = step(mut t, say_queue("third"))
+    assert step(mut t, .Stop) == [Effect.Interrupt, Effect.SaveThread]
+    assert started(step(mut t, interrupted())) == ""
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
+    assert queued(t) == ["second:held", "third:held"]
 
-    assert started(step(mut t, mut s, .StartQueued { id: id_of(s, "third") })) == "third"
-    assert queued(s) == ["second"]
-    assert started(step(mut t, mut s, completed())) == "second"
-    assert s.run == .Running
-    assert queued(s).len() == 0
+    assert started(step(mut t, .StartQueued { id: id_of(t, "third") })) == "third"
+    assert queued(t) == ["second"]
+    assert started(step(mut t, completed())) == "second"
+    assert t.turn.run == .Running
+    assert queued(t).len() == 0
 }
 
 // T3 Code: "moves a promoted message that needs its own turn to the front instead of
 // steering".
 test "story: a promoted command moves to the front and does not steer" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("ordinary"))
-    let _ = step(mut t, mut s, say_queue("/review changes"))
-    assert queued(s) == ["ordinary", "/review changes"]
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("ordinary"))
+    let _ = step(mut t, say_queue("/review changes"))
+    assert queued(t) == ["ordinary", "/review changes"]
 
     // No interrupt: the command only moves in front of "ordinary".
-    assert step(mut t, mut s, .PromoteQueued { id: id_of(s, "/review changes") }) == [Effect.SaveThread]
-    assert s.run == .Running
-    assert queued(s) == ["/review changes", "ordinary"]
+    assert step(mut t, .PromoteQueued { id: id_of(t, "/review changes") }) == [Effect.SaveThread]
+    assert t.turn.run == .Running
+    assert queued(t) == ["/review changes", "ordinary"]
 
-    assert started(step(mut t, mut s, completed())) == "/review changes"
-    assert started(step(mut t, mut s, completed())) == "ordinary"
+    assert started(step(mut t, completed())) == "/review changes"
+    assert started(step(mut t, completed())) == "ordinary"
 }
 
 // T3 Code: "delivers approval decline with feedback to the provider and rejects responses
 // to expired requests". Suture has no feedback text on an answer.
 test "story: a decline reaches the driver, and an answer after the driver ended is refused" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "run command")
-    let _ = step(mut t, mut s, approval("req-decline"))
-    assert step(mut t, mut s, .AnswerApproval { request_id: "req-decline", allow: false }) == [
+    running_turn(mut t, "run command")
+    let _ = step(mut t, approval("req-decline"))
+    assert step(mut t, .AnswerApproval { request_id: "req-decline", allow: false }) == [
         Effect.Answer { request_id: "req-decline", allow: false },
         Effect.SaveThread,
     ]
     assert t.status == .Running
 
     // A request that is open when the driver process ends expires.
-    let _ = step(mut t, mut s, approval("req-expired"))
-    let _ = step(mut t, mut s, .DriverEnded)
-    let fx = step(mut t, mut s, .AnswerApproval { request_id: "req-expired", allow: false })
+    let _ = step(mut t, approval("req-expired"))
+    let _ = step(mut t, .DriverEnded)
+    let fx = step(mut t, .AnswerApproval { request_id: "req-expired", allow: false })
     assert refusal(fx) == .Some(Refusal.RequestClosed { request_id: "req-expired", status: .Expired })
     assert fx.len() == 1
 }
@@ -231,96 +224,90 @@ test "story: a decline reaches the driver, and an answer after the driver ended 
 // Suture has no pull request watch.
 test "story: Stop interrupts the turn and holds the queue" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("second"))
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("second"))
 
-    assert step(mut t, mut s, .Stop) == [Effect.Interrupt, Effect.SaveThread]
-    assert s.run == .Stopping { reason: .User }
-    assert queued(s) == ["second:held"]
-    assert step(mut t, mut s, interrupted()) == [Effect.CloseDriver, Effect.SaveThread]
-    assert s.run == .Idle
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
+    assert step(mut t, .Stop) == [Effect.Interrupt, Effect.SaveThread]
+    assert t.turn.run == .Stopping { reason: .User }
+    assert queued(t) == ["second:held"]
+    assert step(mut t, interrupted()) == [Effect.CloseDriver, Effect.SaveThread]
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
     assert t.status == .Idle
     assert t.error == ""
-    assert queued(s) == ["second:held"]
+    assert queued(t) == ["second:held"]
 }
 
 // T3 Code: "settles an unconfirmed stop after the 2s bound and holds a provider wake that
 // raced it". The wake of the story is an agent message, which Suture does not have.
 test "story: a stop that the driver does not confirm ends the turn after the wait" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "start dev server")
-    let _ = step(mut t, mut s, say_queue("follow-up"))
-    let _ = step(mut t, mut s, .Stop)
-    assert s.run == .Stopping { reason: .User }
+    running_turn(mut t, "start dev server")
+    let _ = step(mut t, say_queue("follow-up"))
+    let _ = step(mut t, .Stop)
+    assert t.turn.run == .Stopping { reason: .User }
     assert STOP_CONFIRM_MS == 2000
 
-    assert step(mut t, mut s, .StopUnconfirmed) == [Effect.CloseDriver, Effect.SaveThread]
-    assert s.run == .Idle
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
-    assert queued(s) == ["follow-up:held"]
+    assert step(mut t, .StopUnconfirmed) == [Effect.CloseDriver, Effect.SaveThread]
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
+    assert queued(t) == ["follow-up:held"]
 
     // A new send must still reach the agent.
-    assert started(step(mut t, mut s, say("resume"))) == "resume"
+    assert started(step(mut t, say("resume"))) == "resume"
 }
 
 // T3 Code: "a user message releases a held queue after Stop, while an agent message keeps
 // it held". Suture has no agent messages.
 test "story: a send after Stop runs first and releases the held prompts behind it" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("held-item"))
-    let _ = step(mut t, mut s, .Stop)
-    let _ = step(mut t, mut s, interrupted())
-    assert queued(s) == ["held-item:held"]
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("held-item"))
+    let _ = step(mut t, .Stop)
+    let _ = step(mut t, interrupted())
+    assert queued(t) == ["held-item:held"]
 
-    assert started(step(mut t, mut s, say("user-resume"))) == "user-resume"
-    assert queued(s) == ["held-item"]
-    assert started(step(mut t, mut s, completed())) == "held-item"
-    assert s.run == .Running
+    assert started(step(mut t, say("user-resume"))) == "user-resume"
+    assert queued(t) == ["held-item"]
+    assert started(step(mut t, completed())) == "held-item"
+    assert t.turn.run == .Running
 }
 
 // T3 Code: "reaches the provider with Stop even while a steer on the same turn is still in
 // flight".
 test "story: Stop wins over a steer that has not started yet" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_steer("slow steer"))
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_steer("slow steer"))
     // The driver already has an interrupt from the steer.
-    assert step(mut t, mut s, .Stop) == [Effect.SaveThread]
-    assert s.run == .Stopping { reason: .User }
-    assert started(step(mut t, mut s, interrupted())) == ""
-    assert s.run == .Idle
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
+    assert step(mut t, .Stop) == [Effect.SaveThread]
+    assert t.turn.run == .Stopping { reason: .User }
+    assert started(step(mut t, interrupted())) == ""
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
 }
 
 // T3 Code: "[#65727] Stop interrupts earlier background work during a steering restart".
 test "story: a send during a stopped restart starts when the interrupt finishes" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "start background work")
-    let _ = step(mut t, mut s, say_restart("change direction"))
-    let _ = step(mut t, mut s, .Stop)
-    assert s.run == .Stopping { reason: .User }
+    running_turn(mut t, "start background work")
+    let _ = step(mut t, say_restart("change direction"))
+    let _ = step(mut t, .Stop)
+    assert t.turn.run == .Stopping { reason: .User }
     // A send can claim the thread before the interrupt finishes.
-    assert started(step(mut t, mut s, say("follow-up"))) == ""
-    assert queued(s) == ["follow-up"]
-    assert started(step(mut t, mut s, interrupted())) == "follow-up"
-    assert s.run == .Running
+    assert started(step(mut t, say("follow-up"))) == ""
+    assert queued(t) == ["follow-up"]
+    assert started(step(mut t, interrupted())) == "follow-up"
+    assert t.turn.run == .Running
 }
 
 // T3 Code: "settles a stopped run when the adapter has already lost the native turn".
 test "story: a stopped turn whose driver is gone ends as interrupted" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "work")
-    let _ = step(mut t, mut s, .Stop)
-    assert step(mut t, mut s, .DriverEnded) == [Effect.CloseDriver, Effect.SaveThread]
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
+    running_turn(mut t, "work")
+    let _ = step(mut t, .Stop)
+    assert step(mut t, .DriverEnded) == [Effect.CloseDriver, Effect.SaveThread]
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
     assert t.status == .Idle
 }
 
@@ -331,48 +318,45 @@ test "story: a stopped turn whose driver is gone ends as interrupted" {
 // prompt.
 test "story: after Stop a composer steer waits, and a queued prompt cannot steer" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("waiting"))
-    let _ = step(mut t, mut s, .Stop)
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("waiting"))
+    let _ = step(mut t, .Stop)
 
-    let fx = step(mut t, mut s, .PromoteQueued { id: id_of(s, "waiting") })
+    let fx = step(mut t, .PromoteQueued { id: id_of(t, "waiting") })
     assert refusal(fx) == .Some(Refusal.TurnIsStopping)
 
     // A steer from the composer in the same window waits, and does not fail.
-    assert step(mut t, mut s, say_steer("follow up after stop")) == [Effect.SaveThread]
-    assert s.run == .Stopping { reason: .User }
-    assert queued(s) == ["waiting", "follow up after stop"]
-    assert started(step(mut t, mut s, interrupted())) == "waiting"
+    assert step(mut t, say_steer("follow up after stop")) == [Effect.SaveThread]
+    assert t.turn.run == .Stopping { reason: .User }
+    assert queued(t) == ["waiting", "follow up after stop"]
+    assert started(step(mut t, interrupted())) == "waiting"
 }
 
 // T3 Code: "[#32891] starts a restart_active as a fresh run when the target turn finishes
 // before interrupt".
 test "story: a restart that arrives after the turn ended starts a new turn" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, completed())
-    let fx = step(mut t, mut s, say_restart("fresh replacement"))
+    running_turn(mut t, "first")
+    let _ = step(mut t, completed())
+    let fx = step(mut t, say_restart("fresh replacement"))
     assert started(fx) == "fresh replacement"
     assert !fx.contains(Effect.Interrupt)
-    assert s.run == .Running
+    assert t.turn.run == .Running
 }
 
 // T3 Code: "[PR #16926] queues a plain send behind a stopped queue and releases the hold
 // without dropping items".
 test "story: a plain send after Stop keeps every held prompt" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("held-first"))
-    let _ = step(mut t, mut s, .Stop)
-    let _ = step(mut t, mut s, interrupted())
-    assert queued(s) == ["held-first:held"]
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("held-first"))
+    let _ = step(mut t, .Stop)
+    let _ = step(mut t, interrupted())
+    assert queued(t) == ["held-first:held"]
 
-    assert started(step(mut t, mut s, say("second-after-stop"))) == "second-after-stop"
-    assert queued(s) == ["held-first"]
-    assert started(step(mut t, mut s, completed())) == "held-first"
+    assert started(step(mut t, say("second-after-stop"))) == "second-after-stop"
+    assert queued(t) == ["held-first"]
+    assert started(step(mut t, completed())) == "held-first"
     assert prompts(t) == ["first", "second-after-stop", "held-first"]
 }
 
@@ -380,12 +364,11 @@ test "story: a plain send after Stop keeps every held prompt" {
 // stream ends". Suture has no unread steer.
 test "story: the queue is held in order when the driver process ends" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, say_queue("before"))
-    let _ = step(mut t, mut s, say_queue("after"))
-    assert started(step(mut t, mut s, .DriverEnded)) == ""
-    assert queued(s) == ["before:held", "after:held"]
+    running_turn(mut t, "first")
+    let _ = step(mut t, say_queue("before"))
+    let _ = step(mut t, say_queue("after"))
+    assert started(step(mut t, .DriverEnded)) == ""
+    assert queued(t) == ["before:held", "after:held"]
     assert t.status == .Failed
 }
 
@@ -395,40 +378,38 @@ test "story: the queue is held in order when the driver process ends" {
 // passes".
 test "story: a failed turn holds the queue until the user resumes it" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("queued"))
-    assert step(mut t, mut s, failed("Provider failed")) == [Effect.CloseDriver, Effect.SaveThread]
-    assert s.run == .Idle
-    assert s.outcome == .Failed { message: "Provider failed" }
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("queued"))
+    assert step(mut t, failed("Provider failed")) == [Effect.CloseDriver, Effect.SaveThread]
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Failed { message: "Provider failed" }
     assert t.status == .Failed
     assert t.error == "Provider failed"
-    assert queued(s) == ["queued:held"]
+    assert queued(t) == ["queued:held"]
 
-    assert started(step(mut t, mut s, .ResumeQueue)) == "queued"
+    assert started(step(mut t, .ResumeQueue)) == "queued"
     assert t.status == .Running
     assert t.error == ""
-    let _ = step(mut t, mut s, completed())
-    assert s.outcome == .Completed
-    assert queued(s).len() == 0
+    let _ = step(mut t, completed())
+    assert t.turn.outcome == .Completed
+    assert queued(t).len() == 0
 }
 
 // T3 Code: "places held queued messages after a continuation that started first".
 test "story: held prompts follow a send that started before them" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("first-queued"))
-    let _ = step(mut t, mut s, say_queue("second-queued"))
-    let _ = step(mut t, mut s, .Stop)
-    let _ = step(mut t, mut s, interrupted())
-    assert queued(s) == ["first-queued:held", "second-queued:held"]
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("first-queued"))
+    let _ = step(mut t, say_queue("second-queued"))
+    let _ = step(mut t, .Stop)
+    let _ = step(mut t, interrupted())
+    assert queued(t) == ["first-queued:held", "second-queued:held"]
 
-    assert started(step(mut t, mut s, say("continue"))) == "continue"
-    assert started(step(mut t, mut s, .ResumeQueue)) == ""
-    assert started(step(mut t, mut s, completed())) == "first-queued"
-    assert started(step(mut t, mut s, completed())) == "second-queued"
-    let _ = step(mut t, mut s, completed())
+    assert started(step(mut t, say("continue"))) == "continue"
+    assert started(step(mut t, .ResumeQueue)) == ""
+    assert started(step(mut t, completed())) == "first-queued"
+    assert started(step(mut t, completed())) == "second-queued"
+    let _ = step(mut t, completed())
     assert prompts(t) == ["active", "continue", "first-queued", "second-queued"]
 }
 
@@ -436,17 +417,16 @@ test "story: held prompts follow a send that started before them" {
 // Suture has no model of its own, so the story's change of model is not in this test.
 test "story: a queued prompt can be edited and removed" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("original"))
-    let _ = step(mut t, mut s, say_queue("to-remove"))
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("original"))
+    let _ = step(mut t, say_queue("to-remove"))
 
-    assert step(mut t, mut s, .EditQueued { id: id_of(s, "original"), text: "edited prompt" }) == [Effect.SaveThread]
-    assert step(mut t, mut s, .CancelQueued { id: id_of(s, "to-remove") }) == [Effect.SaveThread]
-    assert queued(s) == ["edited prompt"]
+    assert step(mut t, .EditQueued { id: id_of(t, "original"), text: "edited prompt" }) == [Effect.SaveThread]
+    assert step(mut t, .CancelQueued { id: id_of(t, "to-remove") }) == [Effect.SaveThread]
+    assert queued(t) == ["edited prompt"]
 
-    assert started(step(mut t, mut s, completed())) == "edited prompt"
-    let _ = step(mut t, mut s, completed())
+    assert started(step(mut t, completed())) == "edited prompt"
+    let _ = step(mut t, completed())
     // The removed prompt never shows in the transcript.
     assert prompts(t) == ["active", "edited prompt"]
 }
@@ -454,39 +434,37 @@ test "story: a queued prompt can be edited and removed" {
 // T3 Code: "Send now starts only the held message whose target turn just ended".
 test "story: send now on a held prompt starts that prompt and keeps the others held" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("follow-up"))
-    let _ = step(mut t, mut s, say_queue("still held"))
-    let _ = step(mut t, mut s, failed("HTTP 502"))
-    assert queued(s) == ["follow-up:held", "still held:held"]
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("follow-up"))
+    let _ = step(mut t, say_queue("still held"))
+    let _ = step(mut t, failed("HTTP 502"))
+    assert queued(t) == ["follow-up:held", "still held:held"]
 
-    assert started(step(mut t, mut s, .PromoteQueued { id: id_of(s, "follow-up") })) == "follow-up"
-    assert queued(s) == ["still held:held"]
-    assert started(step(mut t, mut s, completed())) == ""
-    assert s.run == .Idle
-    assert queued(s) == ["still held:held"]
+    assert started(step(mut t, .PromoteQueued { id: id_of(t, "follow-up") })) == "follow-up"
+    assert queued(t) == ["still held:held"]
+    assert started(step(mut t, completed())) == ""
+    assert t.turn.run == .Idle
+    assert queued(t) == ["still held:held"]
 }
 
 // T3 Code: "Send now releases a held command to run after an agent's turn". In the story
 // an agent message runs while the queue is held. In Suture a promoted prompt does.
 test "story: send now on a held command lets it run after the active turn" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("work"))
-    let _ = step(mut t, mut s, say_queue("/compact"))
-    let _ = step(mut t, mut s, say_queue("still held"))
-    let _ = step(mut t, mut s, failed("HTTP 502"))
-    assert started(step(mut t, mut s, .PromoteQueued { id: id_of(s, "work") })) == "work"
-    assert queued(s) == ["/compact:held", "still held:held"]
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("work"))
+    let _ = step(mut t, say_queue("/compact"))
+    let _ = step(mut t, say_queue("still held"))
+    let _ = step(mut t, failed("HTTP 502"))
+    assert started(step(mut t, .PromoteQueued { id: id_of(t, "work") })) == "work"
+    assert queued(t) == ["/compact:held", "still held:held"]
 
-    assert step(mut t, mut s, .PromoteQueued { id: id_of(s, "/compact") }) == [Effect.SaveThread]
-    assert s.run == .Running
-    assert queued(s) == ["/compact", "still held:held"]
-    assert started(step(mut t, mut s, completed())) == "/compact"
-    assert started(step(mut t, mut s, completed())) == ""
-    assert queued(s) == ["still held:held"]
+    assert step(mut t, .PromoteQueued { id: id_of(t, "/compact") }) == [Effect.SaveThread]
+    assert t.turn.run == .Running
+    assert queued(t) == ["/compact", "still held:held"]
+    assert started(step(mut t, completed())) == "/compact"
+    assert started(step(mut t, completed())) == ""
+    assert queued(t) == ["still held:held"]
 }
 
 // ---- RunExecution.story.ts --------------------------------------------------------------
@@ -494,24 +472,23 @@ test "story: send now on a held command lets it run after the active turn" {
 // T3 Code: "completes a turn with an approval request round-trip".
 test "story: an approval request is answered and the turn completes" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "run tests")
-    assert step(mut t, mut s, approval("req-1")) == [Effect.SaveThread]
+    running_turn(mut t, "run tests")
+    assert step(mut t, approval("req-1")) == [Effect.SaveThread]
     assert t.status == .WaitingApproval
     assert t.approval.is_some()
 
-    assert step(mut t, mut s, .AnswerApproval { request_id: "req-1", allow: true }) == [
+    assert step(mut t, .AnswerApproval { request_id: "req-1", allow: true }) == [
         Effect.Answer { request_id: "req-1", allow: true },
         Effect.SaveThread,
     ]
     assert t.status == .Running
     assert t.approval.is_none()
-    assert s.last_request == .Some(ClosedRequest { id: "req-1", status: .Resolved })
+    assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "req-1", status: .Resolved })
 
-    let _ = step(mut t, mut s, .Agent { event: .TextDelta { text: "All tests passed." } })
-    let _ = step(mut t, mut s, completed())
-    assert s.outcome == .Completed
-    assert s.last_request == .Some(ClosedRequest { id: "req-1", status: .Resolved })
+    let _ = step(mut t, .Agent { event: .TextDelta { text: "All tests passed." } })
+    let _ = step(mut t, completed())
+    assert t.turn.outcome == .Completed
+    assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "req-1", status: .Resolved })
     assert t.messages[1].parts == [suture.model.Part.Text { md: "All tests passed." }]
 }
 
@@ -519,24 +496,22 @@ test "story: an approval request is answered and the turn completes" {
 // interrupt is in flight".
 test "story: a turn that completes after Stop still ends as interrupted" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, .Stop)
-    let _ = step(mut t, mut s, completed())
-    assert s.run == .Idle
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
+    running_turn(mut t, "first")
+    let _ = step(mut t, .Stop)
+    let _ = step(mut t, completed())
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
 }
 
 // T3 Code: "[#23019] records a provider's input rejection at turn start as the run's
 // failure".
 test "story: a refused start is the failure of the turn" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "set a long goal")
+    running_turn(mut t, "set a long goal")
     let rejection = "goal objective must be at most 4000 characters"
     // No driver exists, so the window gets no `CloseDriver`.
-    assert step(mut t, mut s, .StartFailed { message: rejection.clone() }) == [Effect.SaveThread]
-    assert s.run == .Idle
+    assert step(mut t, .StartFailed { message: rejection.clone() }) == [Effect.SaveThread]
+    assert t.turn.run == .Idle
     assert t.status == .Failed
     assert t.error.contains(rejection)
     assert t.error.starts_with("The provider could not start this turn")
@@ -546,11 +521,10 @@ test "story: a refused start is the failure of the turn" {
 // exits".
 test "story: a driver process that exits fails the turn and ends its running tool" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "run the tests")
+    running_turn(mut t, "run the tests")
     let call = suture.model.ToolCall { id: "cmd:tests", name: "Bash", title: "vp test", status: .Running }
-    let _ = step(mut t, mut s, .Agent { event: .ToolStarted { call } })
-    assert step(mut t, mut s, .DriverEnded) == [Effect.CloseDriver, Effect.SaveThread]
+    let _ = step(mut t, .Agent { event: .ToolStarted { call } })
+    assert step(mut t, .DriverEnded) == [Effect.CloseDriver, Effect.SaveThread]
     assert t.status == .Failed
     assert t.error.contains("provider event stream closed unexpectedly")
     assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Failed
@@ -559,12 +533,11 @@ test "story: a driver process that exits fails the turn and ends its running too
 // T3 Code: "[#19127] fails the run when its event stream ends without a terminal".
 test "story: a stream that ends with no result fails the turn and keeps its text" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "work")
-    let _ = step(mut t, mut s, .Agent { event: .TextDelta { text: "Shown." } })
-    let _ = step(mut t, mut s, .DriverEnded)
-    assert s.run == .Idle
-    assert s.outcome == .Failed { message: stream_closed_text() }
+    running_turn(mut t, "work")
+    let _ = step(mut t, .Agent { event: .TextDelta { text: "Shown." } })
+    let _ = step(mut t, .DriverEnded)
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Failed { message: stream_closed_text() }
     assert t.messages[1].parts == [suture.model.Part.Text { md: "Shown." }]
 }
 
@@ -574,15 +547,14 @@ test "story: a stream that ends with no result fails the turn and keeps its text
 // end and keeps message questions open". Suture has no message questions.
 test "story: an open approval is cancelled when its turn ends" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "ask me things")
-    let _ = step(mut t, mut s, approval("approval"))
-    let _ = step(mut t, mut s, completed())
-    assert s.outcome == .Completed
+    running_turn(mut t, "ask me things")
+    let _ = step(mut t, approval("approval"))
+    let _ = step(mut t, completed())
+    assert t.turn.outcome == .Completed
     assert t.approval.is_none()
     assert t.status == .Idle
-    assert s.last_request == .Some(ClosedRequest { id: "approval", status: .Cancelled })
-    let fx = step(mut t, mut s, .AnswerApproval { request_id: "approval", allow: true })
+    assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "approval", status: .Cancelled })
+    let fx = step(mut t, .AnswerApproval { request_id: "approval", allow: true })
     assert fx == [Effect.Refused { refusal: .RequestClosed { request_id: "approval", status: .Cancelled } }]
 }
 
@@ -590,22 +562,21 @@ test "story: an open approval is cancelled when its turn ends" {
 // start fails".
 test "story: a turn after a failed start continues the same session" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, .Agent { event: .SessionStarted { session_id: "native-1" } })
-    let _ = step(mut t, mut s, completed())
+    running_turn(mut t, "first")
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: "native-1" } })
+    let _ = step(mut t, completed())
 
-    let _ = step(mut t, mut s, say("second"))
-    let _ = step(mut t, mut s, .StartFailed { message: "transient start failure" })
-    assert s.run == .Idle
+    let _ = step(mut t, say("second"))
+    let _ = step(mut t, .StartFailed { message: "transient start failure" })
+    assert t.turn.run == .Idle
     assert t.status == .Failed
 
-    assert step(mut t, mut s, say("third")) == [
+    assert step(mut t, say("third")) == [
         Effect.StartTurn { provider: .Codex, model: "", session_id: "native-1", prompt: "third" },
         Effect.SaveThread,
     ]
-    let _ = step(mut t, mut s, completed())
-    assert s.outcome == .Completed
+    let _ = step(mut t, completed())
+    assert t.turn.outcome == .Completed
     assert t.status == .Idle
 }
 
@@ -613,17 +584,16 @@ test "story: a turn after a failed start continues the same session" {
 // it as Stop does and leaves no active turn on unarchive".
 test "story: closing a thread with a running turn stops it as Stop does" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "keep working")
-    let _ = step(mut t, mut s, say_queue("later"))
-    assert step(mut t, mut s, .Close) == [Effect.CloseDriver, Effect.SaveThread]
-    assert s.run == .Idle
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
+    running_turn(mut t, "keep working")
+    let _ = step(mut t, say_queue("later"))
+    assert step(mut t, .Close) == [Effect.CloseDriver, Effect.SaveThread]
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
     assert t.status == .Idle
-    assert queued(s) == ["later:held"]
+    assert queued(t) == ["later:held"]
     // An event of the closed driver changes nothing.
-    assert step(mut t, mut s, completed()).len() == 0
-    assert s.outcome == .Interrupted { reason: "Stopped by user" }
+    assert step(mut t, completed()).len() == 0
+    assert t.turn.outcome == .Interrupted { reason: "Stopped by user" }
 }
 
 // T3 Code: RestartAndRecovery.story.ts, "cancels in-flight runs, expires live runtime
@@ -631,19 +601,18 @@ test "story: closing a thread with a running turn stops it as Stop does" {
 // interrupted turn without continuing when continuation is disabled".
 test "story: a restart of the app cancels the turn and expires its approval, one time" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "run migration")
-    let _ = step(mut t, mut s, approval("approval-lost"))
+    running_turn(mut t, "run migration")
+    let _ = step(mut t, approval("approval-lost"))
 
-    assert recover(mut t, mut s) == [Effect.SaveThread]
-    assert s.run == .Idle
-    assert s.outcome == .Cancelled { reason: "Cancelled because Suture restarted before the provider work completed." }
+    assert recover(mut t) == [Effect.SaveThread]
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Cancelled { reason: "Cancelled because Suture restarted before the provider work completed." }
     assert t.status == .Idle
     assert t.approval.is_none()
-    assert s.last_request == .Some(ClosedRequest { id: "approval-lost", status: .Expired })
+    assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "approval-lost", status: .Expired })
     // The second time changes nothing and starts nothing.
-    assert recover(mut t, mut s).len() == 0
-    let fx = step(mut t, mut s, .AnswerApproval { request_id: "approval-lost", allow: true })
+    assert recover(mut t).len() == 0
+    let fx = step(mut t, .AnswerApproval { request_id: "approval-lost", allow: true })
     assert refusal(fx) == .Some(Refusal.RequestClosed { request_id: "approval-lost", status: .Expired })
 }
 
@@ -651,39 +620,37 @@ test "story: a restart of the app cancels the turn and expires its approval, one
 // explicitly resumed".
 test "story: a restart of the app holds the queue until the user resumes it" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("queued-after-crash"))
-    let _ = recover(mut t, mut s)
-    assert s.run == .Idle
-    assert queued(s) == ["queued-after-crash:held"]
-    assert started(step(mut t, mut s, .ResumeQueue)) == "queued-after-crash"
-    let _ = step(mut t, mut s, completed())
-    assert s.outcome == .Completed
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("queued-after-crash"))
+    let _ = recover(mut t)
+    assert t.turn.run == .Idle
+    assert queued(t) == ["queued-after-crash:held"]
+    assert started(step(mut t, .ResumeQueue)) == "queued-after-crash"
+    let _ = step(mut t, completed())
+    assert t.turn.outcome == .Completed
 }
 
 // T3 Code: QueuedRunOrder.test.ts, "keeps manual queue order for queued messages when
 // history holds automatic ones", and `moveQueuedRun`.
 test "story: a moved prompt keeps the place that the user gave it" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "delivered")
-    let _ = step(mut t, mut s, say_queue("first"))
-    let _ = step(mut t, mut s, say_queue("moved"))
-    let _ = step(mut t, mut s, say_queue("last"))
-    let first = id_of(s, "first")
-    let moved = id_of(s, "moved")
-    let last = id_of(s, "last")
+    running_turn(mut t, "delivered")
+    let _ = step(mut t, say_queue("first"))
+    let _ = step(mut t, say_queue("moved"))
+    let _ = step(mut t, say_queue("last"))
+    let first = id_of(t, "first")
+    let moved = id_of(t, "moved")
+    let last = id_of(t, "last")
 
-    assert step(mut t, mut s, .MoveQueued { id: moved, before: .Some(first) }) == [Effect.SaveThread]
-    assert queued(s) == ["moved", "first", "last"]
+    assert step(mut t, .MoveQueued { id: moved, before: .Some(first) }) == [Effect.SaveThread]
+    assert queued(t) == ["moved", "first", "last"]
     // To the end.
-    assert step(mut t, mut s, .MoveQueued { id: moved, before: .None }) == [Effect.SaveThread]
-    assert queued(s) == ["first", "last", "moved"]
+    assert step(mut t, .MoveQueued { id: moved, before: .None }) == [Effect.SaveThread]
+    assert queued(t) == ["first", "last", "moved"]
     // A move to the place that the prompt has changes nothing.
-    assert step(mut t, mut s, .MoveQueued { id: moved, before: .None }).len() == 0
-    assert step(mut t, mut s, .MoveQueued { id: first, before: .Some(last) }).len() == 0
-    assert step(mut t, mut s, .MoveQueued { id: last, before: .Some(first) }) == [Effect.SaveThread]
-    assert queued(s) == ["last", "first", "moved"]
-    assert started(step(mut t, mut s, completed())) == "last"
+    assert step(mut t, .MoveQueued { id: moved, before: .None }).len() == 0
+    assert step(mut t, .MoveQueued { id: first, before: .Some(last) }).len() == 0
+    assert step(mut t, .MoveQueued { id: last, before: .Some(first) }) == [Effect.SaveThread]
+    assert queued(t) == ["last", "first", "moved"]
+    assert started(step(mut t, completed())) == "last"
 }

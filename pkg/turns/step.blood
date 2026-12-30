@@ -1,67 +1,67 @@
-/// The rules. `step` takes a thread, its turn state and one input, changes both, and
+/// The rules. `step` applies one input to a thread and
 /// returns the effects for the window. Each rule names the T3 Code function it comes from.
 /// RULES.md has the same rules as one table.
 namespace suture.turns
 
 /// Applies `input` to a thread with the capabilities of its provider's driver.
-pub fn step(mut thread: suture.model.Thread, mut state: State, move input: Input) -> Vec<Effect> {
+pub fn step(mut thread: suture.model.Thread, move input: Input) -> Vec<Effect> {
     let caps = capabilities(thread.provider)
-    step_with(mut thread, mut state, move input, caps)
+    step_with(mut thread, move input, caps)
 }
 
 /// Applies `input` with the given driver capabilities. Suture has no effect that puts a
 /// message into a running turn, so `caps.active_steering` counts as false.
 pub fn step_with(
-    mut thread: suture.model.Thread, mut state: State, move input: Input, caps: Capabilities,
+    mut thread: suture.model.Thread, move input: Input, caps: Capabilities,
 ) -> Vec<Effect> {
     let out: Vec<Effect> = []
     let c = Capabilities { active_steering: false, ..caps }
     match move input {
-        .Send { text, delivery } => send(mut thread, mut state, text, delivery, c, mut out)
-        .Stop => stop(mut thread, mut state, c, mut out)
-        .StopUnconfirmed => stop_unconfirmed(mut thread, mut state, mut out)
-        .AnswerApproval { request_id, allow } => answer(mut thread, mut state, request_id, allow, mut out)
+        .Send { text, delivery } => send(mut thread, text, delivery, c, mut out)
+        .Stop => stop(mut thread, c, mut out)
+        .StopUnconfirmed => stop_unconfirmed(mut thread, mut out)
+        .AnswerApproval { request_id, allow } => answer(mut thread, request_id, allow, mut out)
         // T3 Code: `dispatchRuntimeRequestDeliveryFail`. The answer stays recorded, because a
         // failed delivery cannot tell whether the agent still waits. The user sees the failure.
         .AnswerNotDelivered { request_id: _ } => out.push(.Refused { refusal: .AnswerNotDelivered })
-        .ResumeQueue => resume_queue(mut thread, mut state, mut out)
-        .StartQueued { id } => start_queued(mut thread, mut state, id, mut out)
-        .PromoteQueued { id } => promote_queued(mut thread, mut state, id, c, mut out)
-        .MoveQueued { id, before } => move_queued(mut state, id, before, mut out)
-        .CancelQueued { id } => cancel_queued(mut state, id, mut out)
-        .EditQueued { id, text } => edit_queued(mut state, id, text, mut out)
-        .Select { provider, model } => select(mut thread, mut state, provider, model, mut out)
-        .Close => close(mut thread, mut state, mut out)
-        .Agent { event } => agent(mut thread, mut state, move event, mut out)
+        .ResumeQueue => resume_queue(mut thread, mut out)
+        .StartQueued { id } => start_queued(mut thread, id, mut out)
+        .PromoteQueued { id } => promote_queued(mut thread, id, c, mut out)
+        .MoveQueued { id, before } => move_queued(mut thread.turn, id, before, mut out)
+        .CancelQueued { id } => cancel_queued(mut thread.turn, id, mut out)
+        .EditQueued { id, text } => edit_queued(mut thread.turn, id, text, mut out)
+        .Select { provider, model } => select(mut thread, provider, model, mut out)
+        .Close => close(mut thread, mut out)
+        .Agent { event } => agent(mut thread, move event, mut out)
         .StartFailed { message } => {
             // T3 Code: `ProviderTurnStartService` records a refused start as the failure of
             // the run. Only a turn that `step` just started can fail to start.
-            if state.run is .Running {
-                finish(mut thread, mut state, .Failed { message: start_failed_text(message) }, .Cancelled, false, mut out)
+            if thread.turn.run is .Running {
+                finish(mut thread, .Failed { message: start_failed_text(message) }, .Cancelled, false, mut out)
             }
         }
-        .DriverEnded => driver_ended(mut thread, mut state, mut out)
+        .DriverEnded => driver_ended(mut thread, mut out)
     }
     out
 }
 
-/// Brings a thread and its state back after the app stopped. Call it for each thread that
+/// Brings a thread back after the app stopped. Call it for each thread that
 /// the store loads. T3 Code: `ProviderRuntimeRecoveryService` at startup cancels a run that
 /// was in progress, expires its open requests and holds the queue until the user resumes it.
-pub fn recover(mut thread: suture.model.Thread, mut state: State) -> Vec<Effect> {
+pub fn recover(mut thread: suture.model.Thread) -> Vec<Effect> {
     let out: Vec<Effect> = []
-    let was_active = state.has_driver() || thread.approval.is_some()
+    let was_active = thread.turn.has_driver() || thread.approval.is_some()
         || thread.status == .Running || thread.status == .WaitingApproval
-    let was_free = state.next_queued().is_some()
+    let was_free = thread.turn.next_queued().is_some()
     if !was_active && !was_free { return out }
     if was_active {
-        close_request(mut thread, mut state, .Expired)
+        close_request(mut thread, .Expired)
         settle_tools(mut thread)
         thread.status = .Idle
-        state.run = .Idle
-        state.outcome = .Cancelled { reason: CANCELLED_BY_RESTART.clone() }
+        thread.turn.run = .Idle
+        thread.turn.outcome = .Cancelled { reason: CANCELLED_BY_RESTART.clone() }
     }
-    hold_queue(mut state)
+    hold_queue(mut thread.turn)
     out.push(.SaveThread)
     out
 }
@@ -71,7 +71,7 @@ pub fn recover(mut thread: suture.model.Thread, mut state: State) -> Vec<Effect>
 /// T3 Code: `Orchestrator.dispatchMessage`, without the branches for agents, scheduled
 /// tasks, notifications, goals, worktree setup and model switches.
 priv fn send(
-    mut thread: suture.model.Thread, mut state: State, text: str, delivery: Delivery,
+    mut thread: suture.model.Thread, text: str, delivery: Delivery,
     caps: Capabilities, mut out: Vec<Effect>,
 ) {
     // T3 Code: `ensureWithinTurnInputLimit`.
@@ -80,7 +80,7 @@ priv fn send(
         out.push(.Refused { refusal: .MessageTooLong { chars } })
         return
     }
-    let activity: Activity = match state.run {
+    let activity: Activity = match thread.turn.run {
         .Idle => .Idle
         .Running => .Streaming
         // T3 Code: a run reads as running until its provider stops.
@@ -94,53 +94,53 @@ priv fn send(
     // stops. A plain send, user composer steer or async answer in that window queues", and
     // "An explicit restart that Stop reached has only its start left, so it queues behind
     // the stopping run like any other start."
-    if state.run is .Stopping { reason: _ } && (mode == .Steer || mode == .Restart) { mode = .Queue }
+    if thread.turn.run is .Stopping { reason: _ } && (mode == .Steer || mode == .Restart) { mode = .Queue }
     if mode == .Steer || mode == .Restart {
-        steer(mut thread, mut state, text, mode == .Restart, caps, mut out)
+        steer(mut thread, text, mode == .Restart, caps, mut out)
         return
     }
-    start_or_queue(mut thread, mut state, text, caps, mut out)
+    start_or_queue(mut thread, text, caps, mut out)
 }
 
 /// The end of `dispatchMessage` for the modes `start_immediately` and `queue_after_active`.
 priv fn start_or_queue(
-    mut thread: suture.model.Thread, mut state: State, text: str, caps: Capabilities, mut out: Vec<Effect>,
+    mut thread: suture.model.Thread, text: str, caps: Capabilities, mut out: Vec<Effect>,
 ) {
-    let active = state.has_driver()
+    let active = thread.turn.has_driver()
     // T3 Code: `ensureQueuedMessages` in `CommandPolicy.ts`.
     if active && !caps.queued_messages {
         out.push(.Refused { refusal: .Unsupported { provider: thread.provider, missing: .QueuedMessages } })
         return
     }
     // T3 Code: `heldRunsToRelease`, "A client send resumes a held queue."
-    release_queue(mut state)
+    release_queue(mut thread.turn)
     if active {
         // T3 Code: `shouldQueue`. A send while a turn runs waits behind it, with the
         // position `lastQueuePosition`.
-        enqueue(mut state, text)
+        enqueue(mut thread.turn, text)
     } else {
         // T3 Code: a send to a free thread starts now. Prompts that it released follow it.
-        start_prompt(mut thread, mut state, text, mut out)
+        start_prompt(mut thread, text, mut out)
     }
     out.push(.SaveThread)
 }
 
 /// T3 Code: `dispatchSteerIntoRun`, and the "steer when ready" branch of `dispatchMessage`.
 priv fn steer(
-    mut thread: suture.model.Thread, mut state: State, text: str, force_restart: bool,
+    mut thread: suture.model.Thread, text: str, force_restart: bool,
     caps: Capabilities, mut out: Vec<Effect>,
 ) {
-    if state.run is .Restarting { prompt } {
+    if thread.turn.run is .Restarting { prompt } {
         // T3 Code: a steer for a run with no running provider turn waits with
         // `steerWhenReadyRunId`, and `joinWaitingSteers` in `restartSteerPrompt.ts` adds it
         // to the first prompt of that run.
         if can_join(prompt, text) {
             let joined = "$prompt\n\n$text"
             thread.push_user(text)
-            state.run = .Restarting { prompt: joined }
+            thread.turn.run = .Restarting { prompt: joined }
             out.push(.SaveThread)
         } else {
-            start_or_queue(mut thread, mut state, text, caps, mut out)
+            start_or_queue(mut thread, text, caps, mut out)
         }
         return
     }
@@ -149,9 +149,9 @@ priv fn steer(
         // joins the run now, and the `provider-turn.restart` effect stops the turn and
         // starts it again with the message.
         .Active | .InterruptRestart => {
-            close_request(mut thread, mut state, .Cancelled)
+            close_request(mut thread, .Cancelled)
             thread.push_user(text)
-            state.run = .Restarting { prompt: text.clone() }
+            thread.turn.run = .Restarting { prompt: text.clone() }
             out.push(.Interrupt)
             out.push(.SaveThread)
         }
@@ -160,10 +160,10 @@ priv fn steer(
                 // T3 Code: `dispatchMessage`, "A provider that can stop a turn but not
                 // restart it with new input runs a restart as the next turn: first in the
                 // queue, with the running turn stopped."
-                close_request(mut thread, mut state, .Cancelled)
+                close_request(mut thread, .Cancelled)
                 thread.status = .Running
-                enqueue_first(mut state, text)
-                state.run = .Stopping { reason: .NewMessage }
+                enqueue_first(mut thread.turn, text)
+                thread.turn.run = .Stopping { reason: .NewMessage }
                 out.push(.Interrupt)
                 out.push(.SaveThread)
             } else {
@@ -183,12 +183,12 @@ priv fn can_join(prompt: str, text: str) -> bool {
 
 /// T3 Code: `dispatchThreadStop`, `dispatchRunInterrupt` with `holdQueue` and
 /// `holdStoppedThread`.
-priv fn stop(mut thread: suture.model.Thread, mut state: State, caps: Capabilities, mut out: Vec<Effect>) {
-    match state.run {
+priv fn stop(mut thread: suture.model.Thread, caps: Capabilities, mut out: Vec<Effect>) {
+    match thread.turn.run {
         .Idle => {
             // T3 Code: `dispatchThreadStop` with no run to stop calls `holdStoppedThread`.
-            if state.next_queued().is_some() {
-                hold_queue(mut state)
+            if thread.turn.next_queued().is_some() {
+                hold_queue(mut thread.turn)
                 out.push(.SaveThread)
             }
         }
@@ -199,10 +199,10 @@ priv fn stop(mut thread: suture.model.Thread, mut state: State, caps: Capabiliti
                 return
             }
             // T3 Code: Stop holds the queue when it commits, not when the turn ends.
-            hold_queue(mut state)
-            close_request(mut thread, mut state, .Cancelled)
+            hold_queue(mut thread.turn)
+            close_request(mut thread, .Cancelled)
             thread.status = .Running
-            state.run = .Stopping { reason: .User }
+            thread.turn.run = .Stopping { reason: .User }
             out.push(.Interrupt)
             out.push(.SaveThread)
         }
@@ -210,22 +210,22 @@ priv fn stop(mut thread: suture.model.Thread, mut state: State, caps: Capabiliti
             // T3 Code: story "[#65727] Stop interrupts earlier background work during a
             // steering restart". The run ends as interrupted, and the steer does not start.
             // The driver already has an interrupt.
-            hold_queue(mut state)
-            state.run = .Stopping { reason: .User }
+            hold_queue(mut thread.turn)
+            thread.turn.run = .Stopping { reason: .User }
             out.push(.SaveThread)
         }
         .Stopping { reason } => {
             if reason == .NewMessage {
                 // A Stop from the user replaces the stop for a restart message, and holds
                 // that message with the others.
-                hold_queue(mut state)
-                state.run = .Stopping { reason: .User }
+                hold_queue(mut thread.turn)
+                thread.turn.run = .Stopping { reason: .User }
                 out.push(.SaveThread)
             } else {
                 // T3 Code: `forceStopThread` in `ThreadManagementService.ts`. T3 Code offers
                 // it when the provider did not confirm the stop. In Suture a second Stop
                 // asks for it.
-                finish(mut thread, mut state, .Interrupted { reason: FORCE_STOPPED_BY_USER.clone() }, .Cancelled, true, mut out)
+                finish(mut thread, .Interrupted { reason: FORCE_STOPPED_BY_USER.clone() }, .Cancelled, true, mut out)
             }
         }
     }
@@ -234,10 +234,10 @@ priv fn stop(mut thread: suture.model.Thread, mut state: State, caps: Capabiliti
 /// T3 Code: `interrupt` and `interruptAndAwaitTerminal` in `ProviderTurnControlService.ts`
 /// wait `INTERRUPT_CONFIRMATION_TIMEOUT` for the turn to end. Then `settleInterruptedRun`
 /// ends the run, because "A successful Stop may have no terminal event to ingest".
-priv fn stop_unconfirmed(mut thread: suture.model.Thread, mut state: State, mut out: Vec<Effect>) {
-    match state.run {
-        .Stopping { reason } => finish(mut thread, mut state, .Interrupted { reason: reason.text() }, .Cancelled, true, mut out)
-        .Restarting { prompt } => restart_now(mut thread, mut state, prompt.clone(), mut out)
+priv fn stop_unconfirmed(mut thread: suture.model.Thread, mut out: Vec<Effect>) {
+    match thread.turn.run {
+        .Stopping { reason } => finish(mut thread, .Interrupted { reason: stop_reason_text(reason) }, .Cancelled, true, mut out)
+        .Restarting { prompt } => restart_now(mut thread, prompt.clone(), mut out)
         .Idle => {}
         .Running => {}
     }
@@ -245,40 +245,40 @@ priv fn stop_unconfirmed(mut thread: suture.model.Thread, mut state: State, mut 
 
 /// T3 Code: the `thread.archive` and `thread.delete` cases of `Orchestrator.dispatchOnce`
 /// stop a running turn "as Stop does". Suture does not wait for the driver, because the window lets go of the thread.
-priv fn close(mut thread: suture.model.Thread, mut state: State, mut out: Vec<Effect>) {
-    if state.has_driver() {
-        hold_queue(mut state)
-        finish(mut thread, mut state, .Interrupted { reason: STOPPED_BY_USER.clone() }, .Cancelled, true, mut out)
+priv fn close(mut thread: suture.model.Thread, mut out: Vec<Effect>) {
+    if thread.turn.has_driver() {
+        hold_queue(mut thread.turn)
+        finish(mut thread, .Interrupted { reason: STOPPED_BY_USER.clone() }, .Cancelled, true, mut out)
         return
     }
-    hold_queue(mut state)
+    hold_queue(mut thread.turn)
     out.push(.SaveThread)
 }
 
 // ---- Agent events and the end of a turn ----------------------------------------------
 
 priv fn agent(
-    mut thread: suture.model.Thread, mut state: State, move event: suture.model.AgentEvent, mut out: Vec<Effect>,
+    mut thread: suture.model.Thread, move event: suture.model.AgentEvent, mut out: Vec<Effect>,
 ) {
     // T3 Code: `writeIfRunCurrent` in `RunExecutionService.ts`. An event that arrives when
     // no run is active belongs to a turn that already ended, and changes nothing.
-    if state.run is .Idle { return }
+    if thread.turn.run is .Idle { return }
     if event is .TurnCompleted {
-        turn_ended(mut thread, mut state, .None, mut out)
+        turn_ended(mut thread, .None, mut out)
         return
     }
     if event is .Failed { message } {
-        turn_ended(mut thread, mut state, .Some(turn_failed_text(message)), mut out)
+        turn_ended(mut thread, .Some(turn_failed_text(message)), mut out)
         return
     }
     if event is .ApprovalRequested { approval } {
-        if !(state.run is .Running) {
+        if !(thread.turn.run is .Running) {
             // A request from a turn that is on its way out. Nobody can answer it.
-            state.last_request = .Some(ClosedRequest { id: approval.request_id.clone(), status: .Cancelled })
+            thread.turn.last_request = .Some(suture.model.ClosedRequest { id: approval.request_id.clone(), status: .Cancelled })
             return
         }
         // A request that replaces an open one closes the open one.
-        close_request(mut thread, mut state, .Cancelled)
+        close_request(mut thread, .Cancelled)
         thread.apply(move event)
         out.push(.SaveThread)
         return
@@ -288,45 +288,45 @@ priv fn agent(
 
 /// The driver reported the end of its turn: `failure` is `.None` for `TurnCompleted`.
 priv fn turn_ended(
-    mut thread: suture.model.Thread, mut state: State, move failure: Option<str>, mut out: Vec<Effect>,
+    mut thread: suture.model.Thread, move failure: Option<str>, mut out: Vec<Effect>,
 ) {
-    match state.run {
+    match thread.turn.run {
         .Idle => {}
         .Running => {
             match move failure {
                 // T3 Code: a completed turn completes its run, and the run-end reaction
                 // starts the next queued run (`startNextQueuedRun`).
-                .None => finish(mut thread, mut state, .Completed, .Cancelled, true, mut out)
+                .None => finish(mut thread, .Completed, .Cancelled, true, mut out)
                 // T3 Code: `startNextQueuedRunOnce`, `providerFailed`. A failed run holds
                 // every queued message of the user.
                 .Some(message) => {
-                    hold_queue(mut state)
-                    finish(mut thread, mut state, .Failed { message }, .Cancelled, true, mut out)
+                    hold_queue(mut thread.turn)
+                    finish(mut thread, .Failed { message }, .Cancelled, true, mut out)
                 }
             }
         }
         // T3 Code: stories "[PR #15442] keeps Stop when the provider reports completion
         // while the interrupt is in flight" and "settles a stopped run when the adapter has
         // already lost the native turn". A run that got a stop request ends as interrupted.
-        .Stopping { reason } => finish(mut thread, mut state, .Interrupted { reason: reason.text() }, .Cancelled, true, mut out)
+        .Stopping { reason } => finish(mut thread, .Interrupted { reason: stop_reason_text(reason) }, .Cancelled, true, mut out)
         // T3 Code: `interruptAndAwaitTerminal`, then the start of the new attempt.
-        .Restarting { prompt } => restart_now(mut thread, mut state, prompt.clone(), mut out)
+        .Restarting { prompt } => restart_now(mut thread, prompt.clone(), mut out)
     }
 }
 
 /// T3 Code: `RunExecutionService`, "Provider event stream ended without a root terminal",
 /// and `ProviderSessionManager.ts`, where a session that ends expires its open requests.
-priv fn driver_ended(mut thread: suture.model.Thread, mut state: State, mut out: Vec<Effect>) {
-    match state.run {
+priv fn driver_ended(mut thread: suture.model.Thread, mut out: Vec<Effect>) {
+    match thread.turn.run {
         .Idle => {}
         .Running => {
-            hold_queue(mut state)
-            finish(mut thread, mut state, .Failed { message: stream_closed_text() }, .Expired, true, mut out)
+            hold_queue(mut thread.turn)
+            finish(mut thread, .Failed { message: stream_closed_text() }, .Expired, true, mut out)
         }
-        .Stopping { reason } => finish(mut thread, mut state, .Interrupted { reason: reason.text() }, .Expired, true, mut out)
+        .Stopping { reason } => finish(mut thread, .Interrupted { reason: stop_reason_text(reason) }, .Expired, true, mut out)
         // T3 Code: `interruptAndAwaitTerminal`, "Without a live adapter, no terminal event
         // can arrive; proceed to detach/start without polling."
-        .Restarting { prompt } => restart_now(mut thread, mut state, prompt.clone(), mut out)
+        .Restarting { prompt } => restart_now(mut thread, prompt.clone(), mut out)
     }
 }
 
@@ -334,12 +334,12 @@ priv fn driver_ended(mut thread: suture.model.Thread, mut state: State, mut out:
 /// next prompt that is free. T3 Code: `writeFinalRunEvents` in `RunExecutionService.ts`
 /// and the run-end reaction in `Orchestrator.ts`.
 priv fn finish(
-    mut thread: suture.model.Thread, mut state: State, move outcome: Outcome, request: RequestStatus,
+    mut thread: suture.model.Thread, move outcome: suture.model.TurnOutcome, request: suture.model.RequestStatus,
     driver: bool, mut out: Vec<Effect>,
 ) {
     // T3 Code: `dismissNativeRequests` in `ProviderEventIngestor.ts` cancels the open
     // requests of a turn at its end.
-    close_request(mut thread, mut state, request)
+    close_request(mut thread, request)
     match outcome {
         .Completed => {
             thread.status = .Idle
@@ -359,32 +359,32 @@ priv fn finish(
         }
         .NoTurn => {}
     }
-    state.run = .Idle
-    state.outcome = move outcome
+    thread.turn.run = .Idle
+    thread.turn.outcome = move outcome
     if driver { out.push(.CloseDriver) }
-    start_next(mut thread, mut state, mut out)
+    start_next(mut thread, mut out)
     out.push(.SaveThread)
 }
 
 /// The interrupted attempt ended. The steer starts in the same session.
-priv fn restart_now(mut thread: suture.model.Thread, mut state: State, move prompt: str, mut out: Vec<Effect>) {
-    close_request(mut thread, mut state, .Cancelled)
+priv fn restart_now(mut thread: suture.model.Thread, move prompt: str, mut out: Vec<Effect>) {
+    close_request(mut thread, .Cancelled)
     settle_tools(mut thread)
     out.push(.CloseDriver)
-    begin(mut thread, mut state, move prompt, mut out)
+    begin(mut thread, move prompt, mut out)
     out.push(.SaveThread)
 }
 
 /// T3 Code: `startNextQueuedRunOnce`. Starts the first prompt that is not held.
-priv fn start_next(mut thread: suture.model.Thread, mut state: State, mut out: Vec<Effect>) {
-    if state.has_driver() { return }
-    let .Some(i) = state.next_queued() else { return }
-    let next = take_at(mut state.queue, i)
-    start_prompt(mut thread, mut state, next.text, mut out)
+priv fn start_next(mut thread: suture.model.Thread, mut out: Vec<Effect>) {
+    if thread.turn.has_driver() { return }
+    let .Some(i) = thread.turn.next_queued() else { return }
+    let next = take_at(mut thread.turn.queue, i)
+    start_prompt(mut thread, next.text, mut out)
 }
 
 /// Adds the prompt to the transcript and starts its turn.
-priv fn start_prompt(mut thread: suture.model.Thread, mut state: State, text: str, mut out: Vec<Effect>) {
+priv fn start_prompt(mut thread: suture.model.Thread, text: str, mut out: Vec<Effect>) {
     // T3 Code: `seedsUntitledThread` in `dispatchMessage`. The first message names a thread
     // whose title nobody chose.
     if thread.messages.len() == 0 {
@@ -392,17 +392,17 @@ priv fn start_prompt(mut thread: suture.model.Thread, mut state: State, text: st
         if !has_title_set_before_first_message(thread.title, seed) { thread.title = seed }
     }
     thread.push_user(text)
-    begin(mut thread, mut state, text.clone(), mut out)
+    begin(mut thread, text.clone(), mut out)
 }
 
 /// Starts a turn for a prompt that the transcript already has. The session id of the thread
 /// goes with it, so the agent continues its session. T3 Code: the `provider-turn.start`
 /// effect, and story "resumes a thread natively again after its next turn start fails".
-priv fn begin(mut thread: suture.model.Thread, mut state: State, move prompt: str, mut out: Vec<Effect>) {
+priv fn begin(mut thread: suture.model.Thread, move prompt: str, mut out: Vec<Effect>) {
     thread.status = .Running
     thread.error = ""
-    state.run = .Running
-    state.outcome = .NoTurn
+    thread.turn.run = .Running
+    thread.turn.outcome = .NoTurn
     out.push(.StartTurn {
         provider: thread.provider, model: thread.model.clone(), session_id: thread.session_id.clone(), prompt,
     })
@@ -413,18 +413,18 @@ priv fn begin(mut thread: suture.model.Thread, mut state: State, move prompt: st
 /// T3 Code: `dispatchRuntimeRequestRespond`. A request is answered when it is open, and it
 /// is resolved before the answer goes to the driver.
 priv fn answer(
-    mut thread: suture.model.Thread, mut state: State, request_id: str, allow: bool, mut out: Vec<Effect>,
+    mut thread: suture.model.Thread, request_id: str, allow: bool, mut out: Vec<Effect>,
 ) {
     let open = false
     if thread.approval is .Some(a) { open = a.request_id == request_id }
-    if open && state.run is .Running {
+    if open && thread.turn.run is .Running {
         thread.answer_approval()
-        state.last_request = .Some(ClosedRequest { id: request_id.clone(), status: .Resolved })
+        thread.turn.last_request = .Some(suture.model.ClosedRequest { id: request_id.clone(), status: .Resolved })
         out.push(.Answer { request_id: request_id.clone(), allow })
         out.push(.SaveThread)
         return
     }
-    if state.last_request is .Some(closed) {
+    if thread.turn.last_request is .Some(closed) {
         if closed.id == request_id {
             out.push(.Refused { refusal: .RequestClosed { request_id: request_id.clone(), status: closed.status } })
             return
@@ -434,11 +434,11 @@ priv fn answer(
 }
 
 /// Closes the open approval request of the thread, if it has one.
-priv fn close_request(mut thread: suture.model.Thread, mut state: State, status: RequestStatus) {
+priv fn close_request(mut thread: suture.model.Thread, status: suture.model.RequestStatus) {
     let id = ""
     if thread.approval is .Some(a) { id = a.request_id.clone() } else { return }
     thread.approval = .None
-    state.last_request = .Some(ClosedRequest { id, status })
+    thread.turn.last_request = .Some(suture.model.ClosedRequest { id, status })
 }
 
 /// A tool call that did not finish when its turn ended early becomes failed. T3 Code gives
@@ -461,61 +461,61 @@ priv fn settle_tools(mut thread: suture.model.Thread) {
 
 /// T3 Code: the `queue.resume` case of `Orchestrator.dispatchOnce`. Every hold ends, and the
 /// first prompt starts when the thread is free.
-priv fn resume_queue(mut thread: suture.model.Thread, mut state: State, mut out: Vec<Effect>) {
-    if state.queue.len() == 0 { return }
-    release_queue(mut state)
-    start_next(mut thread, mut state, mut out)
+priv fn resume_queue(mut thread: suture.model.Thread, mut out: Vec<Effect>) {
+    if thread.turn.queue.len() == 0 { return }
+    release_queue(mut thread.turn)
+    start_next(mut thread, mut out)
     out.push(.SaveThread)
 }
 
 /// T3 Code: the `queued-run.start` case of `Orchestrator.dispatchOnce`. The chosen prompt moves
 /// to the front, every hold ends, and the chosen prompt starts.
-priv fn start_queued(mut thread: suture.model.Thread, mut state: State, id: u64, mut out: Vec<Effect>) {
-    let found = state.find(id)
-    if state.has_driver() || found.is_none() {
+priv fn start_queued(mut thread: suture.model.Thread, id: u64, mut out: Vec<Effect>) {
+    let found = thread.turn.find(id)
+    if thread.turn.has_driver() || found.is_none() {
         out.push(.Refused { refusal: .StartNeedsStoppedThread })
         return
     }
     let .Some(i) = found else { return }
-    let chosen = take_at(mut state.queue, i)
-    release_queue(mut state)
-    start_prompt(mut thread, mut state, chosen.text, mut out)
+    let chosen = take_at(mut thread.turn.queue, i)
+    release_queue(mut thread.turn)
+    start_prompt(mut thread, chosen.text, mut out)
     out.push(.SaveThread)
 }
 
 /// T3 Code: `dispatchQueuedMessagePromoteToSteer`.
 priv fn promote_queued(
-    mut thread: suture.model.Thread, mut state: State, id: u64, caps: Capabilities, mut out: Vec<Effect>,
+    mut thread: suture.model.Thread, id: u64, caps: Capabilities, mut out: Vec<Effect>,
 ) {
-    let .Some(i) = state.find(id) else {
+    let .Some(i) = thread.turn.find(id) else {
         out.push(.Refused { refusal: .PromotedNotQueued { id } })
         return
     }
-    if state.run is .Idle {
+    if thread.turn.run is .Idle {
         // T3 Code: `startsReleased`. "The ended turn's reaction already skipped this
         // message, so nothing else would start it." Only this prompt loses its hold.
-        let chosen = take_at(mut state.queue, i)
-        start_prompt(mut thread, mut state, chosen.text, mut out)
+        let chosen = take_at(mut thread.turn.queue, i)
+        start_prompt(mut thread, chosen.text, mut out)
         out.push(.SaveThread)
         return
     }
     // T3 Code: `dispatchSteerIntoRun`, "is stopping and cannot be steered".
-    if state.run is .Stopping { reason: _ } {
+    if thread.turn.run is .Stopping { reason: _ } {
         out.push(.Refused { refusal: .TurnIsStopping })
         return
     }
     let joins = true
-    if state.run is .Restarting { prompt } { joins = can_join(prompt, state.queue[i].text) }
-    if is_slash_command(state.queue[i].text) || !joins {
+    if thread.turn.run is .Restarting { prompt } { joins = can_join(prompt, thread.turn.queue[i].text) }
+    if is_slash_command(thread.turn.queue[i].text) || !joins {
         // T3 Code: "A steered command replaces the turn's task, so promoting one only
         // moves it first." A prompt that cannot join the prompt of a restart does the same.
-        if i == 0 && !state.queue[i].held {
+        if i == 0 && !thread.turn.queue[i].held {
             out.push(.Refused { refusal: .CommandRunsNext })
             return
         }
-        let chosen = take_at(mut state.queue, i)
+        let chosen = take_at(mut thread.turn.queue, i)
         chosen.held = false
-        put_at(mut state.queue, 0, move chosen)
+        put_at(mut thread.turn.queue, 0, move chosen)
         out.push(.SaveThread)
         return
     }
@@ -524,8 +524,8 @@ priv fn promote_queued(
     // (`steerWhenReadyRunId` and `joinWaitingSteers`).
     match decide_steering_execution(caps, false) {
         .Active | .InterruptRestart => {
-            let chosen = take_at(mut state.queue, i)
-            steer(mut thread, mut state, chosen.text, false, caps, mut out)
+            let chosen = take_at(mut thread.turn.queue, i)
+            steer(mut thread, chosen.text, false, caps, mut out)
         }
         .Unsupported { missing } => {
             out.push(.Refused { refusal: .Unsupported { provider: thread.provider, missing } })
@@ -534,7 +534,7 @@ priv fn promote_queued(
 }
 
 /// T3 Code: `dispatchQueuedRunReorder` and `moveQueuedRun` in `QueuedRunOrder.ts`.
-priv fn move_queued(mut state: State, id: u64, before: Option<u64>, mut out: Vec<Effect>) {
+priv fn move_queued(mut state: suture.model.TurnState, id: u64, before: Option<u64>, mut out: Vec<Effect>) {
     let .Some(from) = state.find(id) else {
         out.push(.Refused { refusal: .NotQueued { id } })
         return
@@ -557,7 +557,7 @@ priv fn move_queued(mut state: State, id: u64, before: Option<u64>, mut out: Vec
 }
 
 /// T3 Code: `dispatchQueuedRunCancel`.
-priv fn cancel_queued(mut state: State, id: u64, mut out: Vec<Effect>) {
+priv fn cancel_queued(mut state: suture.model.TurnState, id: u64, mut out: Vec<Effect>) {
     let .Some(i) = state.find(id) else {
         out.push(.Refused { refusal: .NotQueued { id } })
         return
@@ -567,7 +567,7 @@ priv fn cancel_queued(mut state: State, id: u64, mut out: Vec<Effect>) {
 }
 
 /// T3 Code: `dispatchQueuedRunEdit`. The prompt keeps its place and its hold.
-priv fn edit_queued(mut state: State, id: u64, text: str, mut out: Vec<Effect>) {
+priv fn edit_queued(mut state: suture.model.TurnState, id: u64, text: str, mut out: Vec<Effect>) {
     let .Some(i) = state.find(id) else {
         out.push(.Refused { refusal: .NotQueued { id } })
         return
@@ -582,30 +582,30 @@ priv fn edit_queued(mut state: State, id: u64, text: str, mut out: Vec<Effect>) 
 }
 
 /// T3 Code: `lastQueuePosition` in `QueuedRunOrder.ts`. A new prompt goes behind the others.
-priv fn enqueue(mut state: State, text: str) {
-    state.queue.push(Queued { id: state.next_id, text: text.clone() })
+priv fn enqueue(mut state: suture.model.TurnState, text: str) {
+    state.queue.push(suture.model.QueuedPrompt { id: state.next_id, text: text.clone() })
     state.next_id += 1
 }
 
 /// T3 Code: `moveQueuedRun(runs, run, "first")`. The prompt goes in front and has no hold.
-priv fn enqueue_first(mut state: State, text: str) {
-    let first = Queued { id: state.next_id, text: text.clone() }
+priv fn enqueue_first(mut state: suture.model.TurnState, text: str) {
+    let first = suture.model.QueuedPrompt { id: state.next_id, text: text.clone() }
     state.next_id += 1
     put_at(mut state.queue, 0, move first)
 }
 
-priv fn hold_queue(mut state: State) {
+priv fn hold_queue(mut state: suture.model.TurnState) {
     for q in mut state.queue { q.held = true }
 }
 
-priv fn release_queue(mut state: State) {
+priv fn release_queue(mut state: suture.model.TurnState) {
     for q in mut state.queue { q.held = false }
 }
 
 /// Removes and returns the prompt at `i`. `i` is an index of `queue`.
-priv fn take_at(mut queue: Vec<Queued>, i: u64) -> Queued {
-    let rest: Vec<Queued> = []
-    let taken = Queued { id: 0, text: "" }
+priv fn take_at(mut queue: Vec<suture.model.QueuedPrompt>, i: u64) -> suture.model.QueuedPrompt {
+    let rest: Vec<suture.model.QueuedPrompt> = []
+    let taken = suture.model.QueuedPrompt { id: 0, text: "" }
     let at: u64 = 0
     for q in move std.mem.take(mut queue) {
         if at == i { taken = q } else { rest.push(q) }
@@ -616,9 +616,9 @@ priv fn take_at(mut queue: Vec<Queued>, i: u64) -> Queued {
 }
 
 /// Puts `item` at index `i`, or at the end when `i` is past the end.
-priv fn put_at(mut queue: Vec<Queued>, i: u64, move item: Queued) {
-    let all: Vec<Queued> = []
-    let pending: Option<Queued> = .Some(item)
+priv fn put_at(mut queue: Vec<suture.model.QueuedPrompt>, i: u64, move item: suture.model.QueuedPrompt) {
+    let all: Vec<suture.model.QueuedPrompt> = []
+    let pending: Option<suture.model.QueuedPrompt> = .Some(item)
     let at: u64 = 0
     for q in move std.mem.take(mut queue) {
         if at == i {
@@ -660,7 +660,7 @@ pub fn decide_session_transition(
 /// T3 Code: the `thread.model-selection.set` and `provider.switch` cases of
 /// `Orchestrator.dispatchThreadMutation`.
 priv fn select(
-    mut thread: suture.model.Thread, mut state: State, provider: suture.model.Provider, model: str,
+    mut thread: suture.model.Thread, provider: suture.model.Provider, model: str,
     mut out: Vec<Effect>,
 ) {
     match decide_session_transition(thread, provider, model) {
@@ -673,15 +673,15 @@ priv fn select(
         }
         .OtherSession => {
             // T3 Code: `OrchestratorProviderSelectionBusyError`.
-            if state.has_driver() {
+            if thread.turn.has_driver() {
                 out.push(.Refused { refusal: .SelectionBusy { thread_id: thread.id } })
                 return
             }
             // T3 Code keeps one native thread for each provider (`rootProviderThreadsForProvider`)
             // and gives the new provider a summary of the turns it did not see. Suture keeps
             // the session id of each provider and sends no summary.
-            let current = std.mem.replace(mut thread.session_id, state.parked_session.clone())
-            state.parked_session = current
+            let current = std.mem.replace(mut thread.session_id, thread.turn.parked_session.clone())
+            thread.turn.parked_session = current
             thread.provider = provider
             thread.model = model.clone()
             out.push(.SaveThread)

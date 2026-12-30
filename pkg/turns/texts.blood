@@ -46,7 +46,7 @@ pub enum Refusal {
     /// T3 Code: `dispatchRuntimeRequestRespond`, "was not found".
     RequestNotFound { request_id: str },
     /// T3 Code: `dispatchRuntimeRequestRespond`, "is resolved", "is cancelled" or "is expired".
-    RequestClosed { request_id: str, status: RequestStatus },
+    RequestClosed { request_id: str, status: suture.model.RequestStatus },
     /// T3 Code: `dispatchRuntimeRequestDeliveryFail`.
     AnswerNotDelivered,
     /// T3 Code: `dispatchQueuedRunReorder`, `dispatchQueuedRunCancel` and `dispatchQueuedRunEdit`.
@@ -83,7 +83,7 @@ priv fn capability_text(provider: suture.model.Provider, missing: Capability) ->
 
 /// The word that T3 Code uses for the state of a closed request.
 /// T3 Code: `OrchestrationV2RuntimeRequest.status`.
-pub fn RequestStatus.word(s: RequestStatus) -> str {
+pub fn request_status_word(s: suture.model.RequestStatus) -> str {
     match s {
         .Resolved => "resolved"
         .Cancelled => "cancelled"
@@ -104,7 +104,7 @@ pub fn Refusal.text(r: Refusal) -> str {
         .SelectionBusy { thread_id } => "Thread $thread_id has an active turn. Wait for it to finish, then retry the provider selection change."
         .RequestNotFound { request_id } => "Runtime request $request_id was not found."
         .RequestClosed { request_id, status } => {
-            let word = status.word()
+            let word = request_status_word(status)
             "Runtime request $request_id is $word."
         }
         .AnswerNotDelivered => ANSWER_NOT_DELIVERED.clone()
@@ -117,7 +117,7 @@ pub fn Refusal.text(r: Refusal) -> str {
 }
 
 /// The words for a stop reason. They stay with the thread after the turn ends.
-pub fn StopReason.text(r: StopReason) -> str {
+pub fn stop_reason_text(r: suture.model.StopReason) -> str {
     match r {
         .User => STOPPED_BY_USER.clone()
         .NewMessage => STOPPED_FOR_NEW_MESSAGE.clone()

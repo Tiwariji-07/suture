@@ -2,7 +2,7 @@
 
 This file tells you how a thread behaves when the user sends a prompt, stops a turn, answers an approval request or changes the provider, and when the agent reports an event. The rules are a port of T3 Code at commit `edfaf010`. `NOTICE.md` has the source list and the license.
 
-The code is in `step.blood`. `step(thread, state, input)` changes the thread and its turn state, and returns a list of effects for the window to run.
+The code is in `step.blood`. `step(mut thread, move input)` changes the thread and returns a list of effects for the window to run. The store saves the turn state in `thread.turn`. After loading a thread, the window calls `recover(mut thread)` before it accepts input.
 
 ## Words
 
@@ -102,7 +102,7 @@ All source files are in `apps/server/src/orchestration-v2/` of T3 Code, unless t
 | Provider switch | The new provider gets a summary of the turns it did not see (context handoff). | The new provider starts a session with no summary. A switch back continues the old session, which did not see the turns between. | Context handoff is out of scope. |
 | Model of a queued prompt | A queued message can carry its own model and provider. | A queued prompt uses the provider and model that the thread has when the prompt starts. | A Suture prompt has no model of its own. T3 Code does the same for a message that names no model. |
 | Tool call at an early end | The item gets the status `interrupted`. | The tool call gets the status `Failed`. | `suture.model.ToolStatus` has no `Interrupted`. |
-| How a turn ended | A timeline item, for example "Interrupted: Stopped by user". | `State.outcome`. The thread has no error text after a stop. | `suture.model` has no notice part. |
+| How a turn ended | A timeline item, for example "Interrupted: Stopped by user". | `thread.turn.outcome`. The thread has no error text after a stop. | `suture.model` has no notice part. |
 | A turn that the agent stops by itself | The run ends as interrupted, with the reason "Stopped by the provider". | The turn ends as failed, with the text of the driver. | A `suture.agent` driver reports an interrupt as `Failed`, so the rules cannot tell the two apart without a stop request. |
 | Recovery after a crash | A setting lets the server continue a cut turn by itself. | The turn is cancelled, and the user sends again. | The simpler of the two T3 Code behaviors. |
 | Close | Archive waits for the provider to stop, then unloads the session. | `Close` ends the turn and closes the driver in one step. | The window lets go of the thread. |

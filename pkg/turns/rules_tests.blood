@@ -2,22 +2,21 @@
 /// and the T3 Code function that the rule comes from.
 namespace suture.turns
 
-priv fn busy(mut t: suture.model.Thread, mut s: State) {
-    running_turn(mut t, mut s, "first")
-    let _ = step(mut t, mut s, .Agent { event: .SessionStarted { session_id: "sess-1" } })
+priv fn busy(mut t: suture.model.Thread) {
+    running_turn(mut t, "first")
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: "sess-1" } })
 }
 
 // Rule S1. T3 Code: the start path of `Orchestrator.dispatchMessage`.
 test "rule S1: a send to a free thread starts a turn with the thread's provider, model and session" {
     let t = thread()
-    let s = State {}
     t.model = "gpt-test"
     t.session_id = "sess-0"
-    assert step(mut t, mut s, say_queue("hello")) == [
+    assert step(mut t, say_queue("hello")) == [
         Effect.StartTurn { provider: .Codex, model: "gpt-test", session_id: "sess-0", prompt: "hello" },
         Effect.SaveThread,
     ]
-    assert s.run == .Running
+    assert t.turn.run == .Running
     assert t.status == .Running
     assert prompts(t) == ["hello"]
 }
@@ -25,33 +24,29 @@ test "rule S1: a send to a free thread starts a turn with the thread's provider,
 // Rule S2. T3 Code: `seedsUntitledThread` and `hasTitleSetBeforeFirstMessage`.
 test "rule S2: the first message names a thread that has no chosen title" {
     let t = thread()
-    let s = State {}
-    let _ = step(mut t, mut s, say("  Fix the flaky parser test  "))
+    let _ = step(mut t, say("  Fix the flaky parser test  "))
     assert t.title == "Fix the flaky parser test"
-    let _ = step(mut t, mut s, completed())
-    let _ = step(mut t, mut s, say("Another prompt"))
+    let _ = step(mut t, completed())
+    let _ = step(mut t, say("Another prompt"))
     assert t.title == "Fix the flaky parser test"
 
     let named = suture.model.Thread.new(2, "Issue 41", .Claude)
-    let s2 = State {}
-    let _ = step(mut named, mut s2, say("work on this"))
+    let _ = step(mut named, say("work on this"))
     assert named.title == "Issue 41"
 
     let placeholder = suture.model.Thread.new(3, placeholder_thread_title("Parser", 1), .Claude)
-    let s3 = State {}
-    let _ = step(mut placeholder, mut s3, say("work on this"))
+    let _ = step(mut placeholder, say("work on this"))
     assert placeholder.title == "work on this"
 }
 
 // Rule S3. T3 Code: `ensureWithinTurnInputLimit`.
 test "rule S3: a message over 120,000 characters is refused" {
     let t = thread()
-    let s = State {}
     let big = ""
     for _ in 0..12001 { big.push("0123456789") }
-    let fx = step(mut t, mut s, say(big))
+    let fx = step(mut t, say(big))
     assert fx == [Effect.Refused { refusal: .MessageTooLong { chars: 120010 } }]
-    assert s == State {}
+    assert t.turn == suture.model.TurnState {}
     assert t.messages.len() == 0
 }
 
@@ -59,74 +54,69 @@ test "rule S3: a message over 120,000 characters is refused" {
 // closes the approval request of the turn that it stops.
 test "rule S5: a steer keeps the held queue held and cancels the open approval" {
     let t = thread()
-    let s = State {}
-    running_turn(mut t, mut s, "active")
-    let _ = step(mut t, mut s, say_queue("held"))
-    let _ = step(mut t, mut s, say_queue("go"))
-    let _ = step(mut t, mut s, failed("HTTP 502"))
+    running_turn(mut t, "active")
+    let _ = step(mut t, say_queue("held"))
+    let _ = step(mut t, say_queue("go"))
+    let _ = step(mut t, failed("HTTP 502"))
     // A turn runs again, and one prompt is still held.
-    let _ = step(mut t, mut s, .PromoteQueued { id: id_of(s, "go") })
-    assert queued(s) == ["held:held"]
-    let _ = step(mut t, mut s, approval("r1"))
-    assert step(mut t, mut s, say_steer("change course")) == [Effect.Interrupt, Effect.SaveThread]
-    assert queued(s) == ["held:held"]
+    let _ = step(mut t, .PromoteQueued { id: id_of(t, "go") })
+    assert queued(t) == ["held:held"]
+    let _ = step(mut t, approval("r1"))
+    assert step(mut t, say_steer("change course")) == [Effect.Interrupt, Effect.SaveThread]
+    assert queued(t) == ["held:held"]
     assert t.approval.is_none()
-    assert s.last_request == .Some(ClosedRequest { id: "r1", status: .Cancelled })
+    assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "r1", status: .Cancelled })
 }
 
 // Rule S6. T3 Code: `resolveMessageDispatch`.
 test "rule S6: a steered slash command waits for its own turn" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    assert step(mut t, mut s, say_steer("/review changes")) == [Effect.SaveThread]
-    assert s.run == .Running
-    assert queued(s) == ["/review changes"]
+    busy(mut t)
+    assert step(mut t, say_steer("/review changes")) == [Effect.SaveThread]
+    assert t.turn.run == .Running
+    assert queued(t) == ["/review changes"]
 }
 
 // Rule S7. T3 Code: `dispatchSteerIntoRun`, "An explicit restart already gives up the turn,
 // so only steering holds commands back."
 test "rule S7: a restart stops the turn also for a slash command" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    assert step(mut t, mut s, say_restart("/review changes")) == [Effect.Interrupt, Effect.SaveThread]
-    assert s.run == .Restarting { prompt: "/review changes" }
-    assert started(step(mut t, mut s, interrupted())) == "/review changes"
+    busy(mut t)
+    assert step(mut t, say_restart("/review changes")) == [Effect.Interrupt, Effect.SaveThread]
+    assert t.turn.run == .Restarting { prompt: "/review changes" }
+    assert started(step(mut t, interrupted())) == "/review changes"
 }
 
 // Rule S8. T3 Code: `dispatchMessage`, the "Stop leaves the run reading as running" branch.
 test "rule S8: every kind of send during a stop waits and releases the held prompts" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("old"))
-    let _ = step(mut t, mut s, .Stop)
-    assert queued(s) == ["old:held"]
-    assert step(mut t, mut s, say_restart("new")) == [Effect.SaveThread]
-    assert s.run == .Stopping { reason: .User }
-    assert queued(s) == ["old", "new"]
-    assert started(step(mut t, mut s, interrupted())) == "old"
+    busy(mut t)
+    let _ = step(mut t, say_queue("old"))
+    let _ = step(mut t, .Stop)
+    assert queued(t) == ["old:held"]
+    assert step(mut t, say_restart("new")) == [Effect.SaveThread]
+    assert t.turn.run == .Stopping { reason: .User }
+    assert queued(t) == ["old", "new"]
+    assert started(step(mut t, interrupted())) == "old"
 }
 
 // Rules S9 and S10. T3 Code: `joinWaitingSteers` in restartSteerPrompt.ts, and the gap
 // branch of `resolveDeliveryIntent`.
 test "rule S9 and S10: during a restart a steer joins its prompt and a plain send waits" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_steer("one"))
-    assert step(mut t, mut s, say_steer("two")) == [Effect.SaveThread]
-    assert s.run == .Restarting { prompt: "one\n\ntwo" }
+    busy(mut t)
+    let _ = step(mut t, say_steer("one"))
+    assert step(mut t, say_steer("two")) == [Effect.SaveThread]
+    assert t.turn.run == .Restarting { prompt: "one\n\ntwo" }
     assert prompts(t) == ["first", "one", "two"]
 
-    assert step(mut t, mut s, say("later")) == [Effect.SaveThread]
-    assert queued(s) == ["later"]
+    assert step(mut t, say("later")) == [Effect.SaveThread]
+    assert queued(t) == ["later"]
     // A command cannot join a prompt, so it waits for its own turn.
-    assert step(mut t, mut s, say_steer("/help")) == [Effect.SaveThread]
-    assert queued(s) == ["later", "/help"]
+    assert step(mut t, say_steer("/help")) == [Effect.SaveThread]
+    assert queued(t) == ["later", "/help"]
 
-    let fx = step(mut t, mut s, interrupted())
+    let fx = step(mut t, interrupted())
     assert started(fx) == "one\n\ntwo"
     assert fx[0] == .CloseDriver
 }
@@ -136,60 +126,56 @@ test "rule S9 and S10: during a restart a steer joins its prompt and a plain sen
 // stopped."
 test "rule S12: a restart on a driver that can only stop runs as the next turn" {
     let t = thread()
-    let s = State {}
     let caps = Capabilities { restart_steering: false }
-    busy(mut t, mut s)
-    let _ = step_with(mut t, mut s, say_queue("waiting"), caps)
-    assert step_with(mut t, mut s, say_restart("replacement"), caps) == [Effect.Interrupt, Effect.SaveThread]
-    assert s.run == .Stopping { reason: .NewMessage }
-    assert queued(s) == ["replacement", "waiting"]
-    let fx = step_with(mut t, mut s, interrupted(), caps)
+    busy(mut t)
+    let _ = step_with(mut t, say_queue("waiting"), caps)
+    assert step_with(mut t, say_restart("replacement"), caps) == [Effect.Interrupt, Effect.SaveThread]
+    assert t.turn.run == .Stopping { reason: .NewMessage }
+    assert queued(t) == ["replacement", "waiting"]
+    let fx = step_with(mut t, interrupted(), caps)
     assert started(fx) == "replacement"
-    assert queued(s) == ["waiting"]
+    assert queued(t) == ["waiting"]
 }
 
 // Rule S13. T3 Code: `ensureQueuedMessages` and `decideSteeringExecution` in CommandPolicy.ts.
 test "rule S13: a driver that cannot queue or redirect refuses the message" {
     let t = thread()
-    let s = State {}
     let caps = Capabilities { queued_messages: false, interrupt: false, restart_steering: false }
-    busy(mut t, mut s)
-    let before = s.clone()
-    assert step_with(mut t, mut s, say("later"), caps) == [
+    busy(mut t)
+    let before = t.turn.clone()
+    assert step_with(mut t, say("later"), caps) == [
         Effect.Refused { refusal: .Unsupported { provider: .Codex, missing: .QueuedMessages } },
     ]
-    assert step_with(mut t, mut s, say_steer("now"), caps) == [
+    assert step_with(mut t, say_steer("now"), caps) == [
         Effect.Refused { refusal: .Unsupported { provider: .Codex, missing: .ActiveSteering } },
     ]
-    assert step_with(mut t, mut s, say_restart("now"), caps) == [
+    assert step_with(mut t, say_restart("now"), caps) == [
         Effect.Refused { refusal: .Unsupported { provider: .Codex, missing: .InterruptRestartSteering } },
     ]
-    assert s == before
+    assert t.turn == before
     assert prompts(t) == ["first"]
 }
 
 // Rule T1. T3 Code: `dispatchRunInterrupt` with `holdQueue`.
 test "rule T1: Stop cancels the open approval of the turn" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, approval("r1"))
-    assert step(mut t, mut s, .Stop) == [Effect.Interrupt, Effect.SaveThread]
+    busy(mut t)
+    let _ = step(mut t, approval("r1"))
+    assert step(mut t, .Stop) == [Effect.Interrupt, Effect.SaveThread]
     assert t.approval.is_none()
     assert t.status == .Running
-    let fx = step(mut t, mut s, .AnswerApproval { request_id: "r1", allow: true })
+    let fx = step(mut t, .AnswerApproval { request_id: "r1", allow: true })
     assert fx == [Effect.Refused { refusal: .RequestClosed { request_id: "r1", status: .Cancelled } }]
 }
 
 // Rule T2. T3 Code: `writeFinalRunEvents`. A tool that did not finish ends with the turn.
 test "rule T2: a stopped turn ends its unfinished tool and leaves no error" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
+    busy(mut t)
     let call = suture.model.ToolCall { id: "cmd:dev", name: "Bash", title: "vp dev", status: .Running }
-    let _ = step(mut t, mut s, .Agent { event: .ToolStarted { call } })
-    let _ = step(mut t, mut s, .Stop)
-    let _ = step(mut t, mut s, interrupted())
+    let _ = step(mut t, .Agent { event: .ToolStarted { call } })
+    let _ = step(mut t, .Stop)
+    let _ = step(mut t, interrupted())
     assert t.status == .Idle
     assert t.error == ""
     assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Failed
@@ -198,117 +184,108 @@ test "rule T2: a stopped turn ends its unfinished tool and leaves no error" {
 // Rule T4. T3 Code: `forceStopThread` in ThreadManagementService.ts.
 test "rule T4: a second Stop closes the driver at once" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, .Stop)
-    assert step(mut t, mut s, .Stop) == [Effect.CloseDriver, Effect.SaveThread]
-    assert s.run == .Idle
-    assert s.outcome == .Interrupted { reason: "Force stopped by user" }
+    busy(mut t)
+    let _ = step(mut t, .Stop)
+    assert step(mut t, .Stop) == [Effect.CloseDriver, Effect.SaveThread]
+    assert t.turn.run == .Idle
+    assert t.turn.outcome == .Interrupted { reason: "Force stopped by user" }
     // The event of the closed driver changes nothing.
-    assert step(mut t, mut s, interrupted()).len() == 0
+    assert step(mut t, interrupted()).len() == 0
 }
 
 // Rule T6. T3 Code: `dispatchThreadStop` with no run to stop, and `holdStoppedThread`.
 test "rule T6: Stop on a free thread changes nothing" {
     let t = thread()
-    let s = State {}
-    assert step(mut t, mut s, .Stop).len() == 0
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, failed("x"))
-    assert step(mut t, mut s, .Stop).len() == 0
-    assert queued(s) == ["a:held"]
+    assert step(mut t, .Stop).len() == 0
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, failed("x"))
+    assert step(mut t, .Stop).len() == 0
+    assert queued(t) == ["a:held"]
     assert t.status == .Failed
 }
 
 // Rule T7. T3 Code: `ensureInterrupt` in CommandPolicy.ts.
 test "rule T7: Stop is refused on a driver that cannot stop a turn" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let fx = step_with(mut t, mut s, .Stop, Capabilities { interrupt: false })
+    busy(mut t)
+    let fx = step_with(mut t, .Stop, Capabilities { interrupt: false })
     assert fx == [Effect.Refused { refusal: .Unsupported { provider: .Codex, missing: .Interrupt } }]
-    assert s.run == .Running
+    assert t.turn.run == .Running
 }
 
 // Rule E2. T3 Code: `makeProviderFailure` in failure.ts.
 test "rule E2: a failure with no text gets the default text" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, failed(""))
+    busy(mut t)
+    let _ = step(mut t, failed(""))
     assert t.error == "Provider turn failed."
-    assert s.outcome == .Failed { message: "Provider turn failed." }
+    assert t.turn.outcome == .Failed { message: "Provider turn failed." }
 }
 
 // Rule E5. T3 Code: `interruptAndAwaitTerminal` in ProviderTurnControlService.ts.
 test "rule E5: a restart starts when its old turn ends in any way" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_steer("a"))
-    assert started(step(mut t, mut s, completed())) == "a"
-    let _ = step(mut t, mut s, say_steer("b"))
-    assert started(step(mut t, mut s, .DriverEnded)) == "b"
-    let _ = step(mut t, mut s, say_steer("c"))
-    assert step(mut t, mut s, .StopUnconfirmed) == [
+    busy(mut t)
+    let _ = step(mut t, say_steer("a"))
+    assert started(step(mut t, completed())) == "a"
+    let _ = step(mut t, say_steer("b"))
+    assert started(step(mut t, .DriverEnded)) == "b"
+    let _ = step(mut t, say_steer("c"))
+    assert step(mut t, .StopUnconfirmed) == [
         Effect.CloseDriver,
         Effect.StartTurn { provider: .Codex, model: "", session_id: "sess-1", prompt: "c" },
         Effect.SaveThread,
     ]
-    assert s.run == .Running
+    assert t.turn.run == .Running
 }
 
 // Rule E6. T3 Code: `writeIfRunCurrent` in RunExecutionService.ts.
 test "rule E6: a driver event for a thread with no turn changes nothing" {
     let t = thread()
-    let s = State {}
     let before = t.clone()
-    assert step(mut t, mut s, .Agent { event: .SessionStarted { session_id: "late" } }).len() == 0
-    assert step(mut t, mut s, .Agent { event: .TextDelta { text: "late" } }).len() == 0
-    assert step(mut t, mut s, approval("late")).len() == 0
-    assert step(mut t, mut s, failed("late")).len() == 0
-    assert step(mut t, mut s, completed()).len() == 0
-    assert step(mut t, mut s, .DriverEnded).len() == 0
-    assert step(mut t, mut s, .StartFailed { message: "late" }).len() == 0
-    assert step(mut t, mut s, .StopUnconfirmed).len() == 0
+    assert step(mut t, .Agent { event: .SessionStarted { session_id: "late" } }).len() == 0
+    assert step(mut t, .Agent { event: .TextDelta { text: "late" } }).len() == 0
+    assert step(mut t, approval("late")).len() == 0
+    assert step(mut t, failed("late")).len() == 0
+    assert step(mut t, completed()).len() == 0
+    assert step(mut t, .DriverEnded).len() == 0
+    assert step(mut t, .StartFailed { message: "late" }).len() == 0
+    assert step(mut t, .StopUnconfirmed).len() == 0
     assert t == before
-    assert s == State {}
+    assert t.turn == suture.model.TurnState {}
 }
 
 // Rule E7. The event contract of docs/ARCHITECTURE.md: `Thread.apply` takes each event.
 test "rule E7: a content event of the running turn goes to the transcript with no effect" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
+    busy(mut t)
     assert t.session_id == "sess-1"
-    assert step(mut t, mut s, .Agent { event: .ThinkingDelta { text: "hm" } }).len() == 0
-    assert step(mut t, mut s, .Agent { event: .TextDelta { text: "Hi" } }).len() == 0
+    assert step(mut t, .Agent { event: .ThinkingDelta { text: "hm" } }).len() == 0
+    assert step(mut t, .Agent { event: .TextDelta { text: "Hi" } }).len() == 0
     assert t.messages[1].parts.len() == 2
 }
 
 // Rule A1. T3 Code: a new request of a turn that already has one. Suture shows one request.
 test "rule A1: a second approval request replaces the open one" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, approval("r1"))
-    let _ = step(mut t, mut s, approval("r2"))
-    assert s.last_request == .Some(ClosedRequest { id: "r1", status: .Cancelled })
-    assert step(mut t, mut s, .AnswerApproval { request_id: "r2", allow: true })[0] == .Answer { request_id: "r2", allow: true }
+    busy(mut t)
+    let _ = step(mut t, approval("r1"))
+    let _ = step(mut t, approval("r2"))
+    assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "r1", status: .Cancelled })
+    assert step(mut t, .AnswerApproval { request_id: "r2", allow: true })[0] == .Answer { request_id: "r2", allow: true }
 }
 
 // Rules A3 and A4. T3 Code: `dispatchRuntimeRequestRespond`.
 test "rule A3 and A4: a second answer and an answer to an unknown request are refused" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, approval("r1"))
-    let _ = step(mut t, mut s, .AnswerApproval { request_id: "r1", allow: true })
-    assert step(mut t, mut s, .AnswerApproval { request_id: "r1", allow: false }) == [
+    busy(mut t)
+    let _ = step(mut t, approval("r1"))
+    let _ = step(mut t, .AnswerApproval { request_id: "r1", allow: true })
+    assert step(mut t, .AnswerApproval { request_id: "r1", allow: false }) == [
         Effect.Refused { refusal: .RequestClosed { request_id: "r1", status: .Resolved } },
     ]
-    assert step(mut t, mut s, .AnswerApproval { request_id: "nope", allow: true }) == [
+    assert step(mut t, .AnswerApproval { request_id: "nope", allow: true }) == [
         Effect.Refused { refusal: .RequestNotFound { request_id: "nope" } },
     ]
 }
@@ -316,13 +293,12 @@ test "rule A3 and A4: a second answer and an answer to an unknown request are re
 // Rule A5. T3 Code: `dispatchRuntimeRequestDeliveryFail`.
 test "rule A5: an answer that the driver refused stays recorded and the user sees why" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, approval("r1"))
-    let _ = step(mut t, mut s, .AnswerApproval { request_id: "r1", allow: true })
-    let before = s.clone()
-    assert step(mut t, mut s, .AnswerNotDelivered { request_id: "r1" }) == [Effect.Refused { refusal: .AnswerNotDelivered }]
-    assert s == before
+    busy(mut t)
+    let _ = step(mut t, approval("r1"))
+    let _ = step(mut t, .AnswerApproval { request_id: "r1", allow: true })
+    let before = t.turn.clone()
+    assert step(mut t, .AnswerNotDelivered { request_id: "r1" }) == [Effect.Refused { refusal: .AnswerNotDelivered }]
+    assert t.turn == before
     assert t.status == .Running
 }
 
@@ -330,13 +306,12 @@ test "rule A5: an answer that the driver refused stays recorded and the user see
 // ends (`dismissNativeRequests`).
 test "rule A6: an approval request during a stop is not shown" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, .Stop)
-    assert step(mut t, mut s, approval("r-late")).len() == 0
+    busy(mut t)
+    let _ = step(mut t, .Stop)
+    assert step(mut t, approval("r-late")).len() == 0
     assert t.approval.is_none()
     assert t.status == .Running
-    assert step(mut t, mut s, .AnswerApproval { request_id: "r-late", allow: true }) == [
+    assert step(mut t, .AnswerApproval { request_id: "r-late", allow: true }) == [
         Effect.Refused { refusal: .RequestClosed { request_id: "r-late", status: .Cancelled } },
     ]
 }
@@ -344,123 +319,114 @@ test "rule A6: an approval request during a stop is not shown" {
 // Rule Q1. T3 Code: the `queue.resume` case of `Orchestrator.dispatchOnce`.
 test "rule Q1: resume during a turn only releases, and an empty queue changes nothing" {
     let t = thread()
-    let s = State {}
-    assert step(mut t, mut s, .ResumeQueue).len() == 0
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, say_queue("b"))
-    let _ = step(mut t, mut s, failed("x"))
-    let _ = step(mut t, mut s, .PromoteQueued { id: id_of(s, "a") })
-    assert queued(s) == ["b:held"]
-    assert step(mut t, mut s, .ResumeQueue) == [Effect.SaveThread]
-    assert queued(s) == ["b"]
-    assert s.run == .Running
+    assert step(mut t, .ResumeQueue).len() == 0
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, say_queue("b"))
+    let _ = step(mut t, failed("x"))
+    let _ = step(mut t, .PromoteQueued { id: id_of(t, "a") })
+    assert queued(t) == ["b:held"]
+    assert step(mut t, .ResumeQueue) == [Effect.SaveThread]
+    assert queued(t) == ["b"]
+    assert t.turn.run == .Running
 }
 
 // Rule Q2. T3 Code: the `queued-run.start` case of `Orchestrator.dispatchOnce`.
 test "rule Q2: a queued prompt starts on request only when no turn runs" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    assert step(mut t, mut s, .StartQueued { id: id_of(s, "a") }) == [Effect.Refused { refusal: .StartNeedsStoppedThread }]
-    let _ = step(mut t, mut s, failed("x"))
-    assert step(mut t, mut s, .StartQueued { id: 99 }) == [Effect.Refused { refusal: .StartNeedsStoppedThread }]
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    assert step(mut t, .StartQueued { id: id_of(t, "a") }) == [Effect.Refused { refusal: .StartNeedsStoppedThread }]
+    let _ = step(mut t, failed("x"))
+    assert step(mut t, .StartQueued { id: 99 }) == [Effect.Refused { refusal: .StartNeedsStoppedThread }]
 }
 
 // Rule Q4. T3 Code: `dispatchQueuedMessagePromoteToSteer`, the steer at its end.
 test "rule Q4: send now on a queued prompt steers the running turn with it" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, say_queue("b"))
-    assert step(mut t, mut s, .PromoteQueued { id: id_of(s, "b") }) == [Effect.Interrupt, Effect.SaveThread]
-    assert s.run == .Restarting { prompt: "b" }
-    assert queued(s) == ["a"]
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, say_queue("b"))
+    assert step(mut t, .PromoteQueued { id: id_of(t, "b") }) == [Effect.Interrupt, Effect.SaveThread]
+    assert t.turn.run == .Restarting { prompt: "b" }
+    assert queued(t) == ["a"]
     assert prompts(t) == ["first", "b"]
-    assert started(step(mut t, mut s, interrupted())) == "b"
-    assert step(mut t, mut s, .PromoteQueued { id: 99 }) == [Effect.Refused { refusal: .PromotedNotQueued { id: 99 } }]
+    assert started(step(mut t, interrupted())) == "b"
+    assert step(mut t, .PromoteQueued { id: 99 }) == [Effect.Refused { refusal: .PromotedNotQueued { id: 99 } }]
 }
 
 // Rule Q5. T3 Code: `dispatchQueuedMessagePromoteToSteer`, "Commands can't be sent into a
 // running turn; it will run next."
 test "rule Q5: send now on a command that is already next is refused" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("/help"))
-    assert step(mut t, mut s, .PromoteQueued { id: id_of(s, "/help") }) == [Effect.Refused { refusal: .CommandRunsNext }]
-    assert queued(s) == ["/help"]
+    busy(mut t)
+    let _ = step(mut t, say_queue("/help"))
+    assert step(mut t, .PromoteQueued { id: id_of(t, "/help") }) == [Effect.Refused { refusal: .CommandRunsNext }]
+    assert queued(t) == ["/help"]
 }
 
 // Rule Q7. T3 Code: `steerWhenReadyRunId` and `joinWaitingSteers`.
 test "rule Q7: send now during a restart joins the prompt of the restart" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, say_steer("one"))
-    assert step(mut t, mut s, .PromoteQueued { id: id_of(s, "a") }) == [Effect.SaveThread]
-    assert s.run == .Restarting { prompt: "one\n\na" }
-    assert queued(s).len() == 0
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, say_steer("one"))
+    assert step(mut t, .PromoteQueued { id: id_of(t, "a") }) == [Effect.SaveThread]
+    assert t.turn.run == .Restarting { prompt: "one\n\na" }
+    assert queued(t).len() == 0
 }
 
 // Rules Q8, Q9 and Q10. T3 Code: `dispatchQueuedRunReorder`, `dispatchQueuedRunCancel` and
 // `dispatchQueuedRunEdit`.
 test "rule Q8, Q9 and Q10: a queue command for a prompt that is not queued is refused" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let a = id_of(s, "a")
-    assert step(mut t, mut s, .MoveQueued { id: 99, before: .None }) == [Effect.Refused { refusal: .NotQueued { id: 99 } }]
-    assert step(mut t, mut s, .MoveQueued { id: a, before: .Some(98) }) == [Effect.Refused { refusal: .QueueTargetNotQueued { id: 98 } }]
-    assert step(mut t, mut s, .CancelQueued { id: 99 }) == [Effect.Refused { refusal: .NotQueued { id: 99 } }]
-    assert step(mut t, mut s, .EditQueued { id: 99, text: "x" }) == [Effect.Refused { refusal: .NotQueued { id: 99 } }]
-    assert queued(s) == ["a"]
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let a = id_of(t, "a")
+    assert step(mut t, .MoveQueued { id: 99, before: .None }) == [Effect.Refused { refusal: .NotQueued { id: 99 } }]
+    assert step(mut t, .MoveQueued { id: a, before: .Some(98) }) == [Effect.Refused { refusal: .QueueTargetNotQueued { id: 98 } }]
+    assert step(mut t, .CancelQueued { id: 99 }) == [Effect.Refused { refusal: .NotQueued { id: 99 } }]
+    assert step(mut t, .EditQueued { id: 99, text: "x" }) == [Effect.Refused { refusal: .NotQueued { id: 99 } }]
+    assert queued(t) == ["a"]
 }
 
 // Rule Q10. T3 Code: `dispatchQueuedRunEdit`. The edit keeps the place and the hold.
 test "rule Q10: an edited prompt keeps its place and its hold" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, say_queue("b"))
-    let _ = step(mut t, mut s, failed("x"))
-    let _ = step(mut t, mut s, .EditQueued { id: id_of(s, "a"), text: "a2" })
-    assert queued(s) == ["a2:held", "b:held"]
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, say_queue("b"))
+    let _ = step(mut t, failed("x"))
+    let _ = step(mut t, .EditQueued { id: id_of(t, "a"), text: "a2" })
+    assert queued(t) == ["a2:held", "b:held"]
 }
 
 // Rule Q11. T3 Code: `nextQueuedRun` in Orchestrator.ts skips a held prompt.
 test "rule Q11: the first prompt that is not held starts, and a held one stays" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, say_queue("/b"))
-    let _ = step(mut t, mut s, say_queue("c"))
-    let _ = step(mut t, mut s, failed("x"))
-    let _ = step(mut t, mut s, .PromoteQueued { id: id_of(s, "c") })
-    assert queued(s) == ["a:held", "/b:held"]
-    let _ = step(mut t, mut s, .PromoteQueued { id: id_of(s, "/b") })
-    assert queued(s) == ["/b", "a:held"]
-    assert s.next_queued() == .Some(0)
-    assert started(step(mut t, mut s, completed())) == "/b"
-    assert queued(s) == ["a:held"]
-    assert s.next_queued() == .None
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, say_queue("/b"))
+    let _ = step(mut t, say_queue("c"))
+    let _ = step(mut t, failed("x"))
+    let _ = step(mut t, .PromoteQueued { id: id_of(t, "c") })
+    assert queued(t) == ["a:held", "/b:held"]
+    let _ = step(mut t, .PromoteQueued { id: id_of(t, "/b") })
+    assert queued(t) == ["/b", "a:held"]
+    assert t.turn.next_queued() == .Some(0)
+    assert started(step(mut t, completed())) == "/b"
+    assert queued(t) == ["a:held"]
+    assert t.turn.next_queued() == .None
 }
 
 // Rule P1. T3 Code: `decideProviderSessionTransition`, `switch_model_in_session`.
 test "rule P1: a new model of the same provider applies to the next turn" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    assert step(mut t, mut s, .Select { provider: .Codex, model: "gpt-next" }) == [Effect.SaveThread]
+    busy(mut t)
+    assert step(mut t, .Select { provider: .Codex, model: "gpt-next" }) == [Effect.SaveThread]
     assert t.model == "gpt-next"
-    let _ = step(mut t, mut s, say_queue("later"))
-    let fx = step(mut t, mut s, completed())
+    let _ = step(mut t, say_queue("later"))
+    let fx = step(mut t, completed())
     assert fx.contains(Effect.StartTurn { provider: .Codex, model: "gpt-next", session_id: "sess-1", prompt: "later" })
 }
 
@@ -468,30 +434,28 @@ test "rule P1: a new model of the same provider applies to the next turn" {
 // `rootProviderThreadsForProvider`. Suture sends no summary to the new provider.
 test "rule P2: another provider starts its own session, and a switch back continues the first one" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, completed())
-    assert step(mut t, mut s, .Select { provider: .Claude, model: "opus" }) == [Effect.SaveThread]
+    busy(mut t)
+    let _ = step(mut t, completed())
+    assert step(mut t, .Select { provider: .Claude, model: "opus" }) == [Effect.SaveThread]
     assert t.provider == .Claude
     assert t.session_id == ""
-    assert s.parked_session == "sess-1"
-    assert step(mut t, mut s, say("hello")) == [
+    assert t.turn.parked_session == "sess-1"
+    assert step(mut t, say("hello")) == [
         Effect.StartTurn { provider: .Claude, model: "opus", session_id: "", prompt: "hello" },
         Effect.SaveThread,
     ]
-    let _ = step(mut t, mut s, .Agent { event: .SessionStarted { session_id: "claude-1" } })
-    let _ = step(mut t, mut s, completed())
-    let _ = step(mut t, mut s, .Select { provider: .Codex, model: "" })
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: "claude-1" } })
+    let _ = step(mut t, completed())
+    let _ = step(mut t, .Select { provider: .Codex, model: "" })
     assert t.session_id == "sess-1"
-    assert s.parked_session == "claude-1"
+    assert t.turn.parked_session == "claude-1"
 }
 
 // Rule P3. T3 Code: `OrchestratorProviderSelectionBusyError`.
 test "rule P3: another provider is refused while a turn runs" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    assert step(mut t, mut s, .Select { provider: .Claude, model: "" }) == [
+    busy(mut t)
+    assert step(mut t, .Select { provider: .Claude, model: "" }) == [
         Effect.Refused { refusal: .SelectionBusy { thread_id: 1 } },
     ]
     assert t.provider == .Codex
@@ -501,43 +465,40 @@ test "rule P3: another provider is refused while a turn runs" {
 // Rule P4. T3 Code: `decideProviderSessionTransition`, `reuse`.
 test "rule P4: the same provider and model change nothing" {
     let t = thread()
-    let s = State {}
-    assert step(mut t, mut s, .Select { provider: .Codex, model: "" }).len() == 0
+    assert step(mut t, .Select { provider: .Codex, model: "" }).len() == 0
 }
 
 // Rule T8. T3 Code: the `thread.archive` case with no active run.
 test "rule T8: closing a free thread only saves it" {
     let t = thread()
-    let s = State {}
-    assert step(mut t, mut s, .Close) == [Effect.SaveThread]
-    assert s == State {}
+    assert step(mut t, .Close) == [Effect.SaveThread]
+    assert t.turn == suture.model.TurnState {}
 }
 
 // Rule V2. T3 Code: `ProviderRuntimeRecoveryService` writes nothing for a thread with no
 // run in progress.
 test "rule V2: recovery of a thread with no turn changes nothing" {
     let t = thread()
-    let s = State {}
-    busy(mut t, mut s)
-    let _ = step(mut t, mut s, say_queue("a"))
-    let _ = step(mut t, mut s, failed("x"))
-    let before = s.clone()
-    assert recover(mut t, mut s).len() == 0
-    assert s == before
+    busy(mut t)
+    let _ = step(mut t, say_queue("a"))
+    let _ = step(mut t, failed("x"))
+    let before = t.turn.clone()
+    assert recover(mut t).len() == 0
+    assert t.turn == before
     assert t.status == .Failed
 }
 
-// The store saves `State` as JSON.
+// The store saves the turn state as part of the thread.
 test "state: a state with every part survives JSON" {
-    let s = State {
+    let s = suture.model.TurnState {
         run: .Restarting { prompt: "go\n\non" },
-        queue: [Queued { id: 3, text: "a", held: true }, Queued { id: 4, text: "/b" }],
-        last_request: .Some(ClosedRequest { id: "r1", status: .Expired }),
+        queue: [suture.model.QueuedPrompt { id: 3, text: "a", held: true }, suture.model.QueuedPrompt { id: 4, text: "/b" }],
+        last_request: .Some(suture.model.ClosedRequest { id: "r1", status: .Expired }),
         outcome: .Interrupted { reason: "Stopped by user" },
         next_id: 5,
         parked_session: "claude-1",
     }
-    let loaded = std.json.decode<State>(std.json.encode(s))?
+    let loaded = std.json.decode<suture.model.TurnState>(std.json.encode(s))?
     assert loaded == s
-    assert std.json.decode<State>("{}")? == State {}
+    assert std.json.decode<suture.model.TurnState>("{}")? == suture.model.TurnState {}
 }

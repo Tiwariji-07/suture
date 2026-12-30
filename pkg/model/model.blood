@@ -69,6 +69,8 @@ pub struct Thread {
     pub approval: Option<Approval> = .None,
     /// Last error text. Empty when there is none.
     pub error: str = "",
+    /// Turn state is empty on a new thread and on threads saved before version 2.
+    pub turn: TurnState = TurnState {},
 }
 
 /// What an agent driver reports. Drivers translate each CLI's wire format into these.

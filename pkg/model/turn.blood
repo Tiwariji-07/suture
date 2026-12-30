@@ -1,0 +1,107 @@
+/// Turn data saved with each thread. See pkg/turns/NOTICE.md for the T3 Code sources.
+namespace suture.model
+
+/// A prompt that waits for its own turn. T3 Code: a run with the status `queued`.
+@derive(Eq, Hash, std.Json)
+pub struct QueuedPrompt {
+    /// The number of the prompt in its thread. It names the prompt in a queue command.
+    pub id: u64
+    pub text: str
+    /// A held prompt does not start when the turn before it ends. T3 Code: `queueHeld`.
+    pub held: bool = false
+}
+
+/// Why a turn was told to stop.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StopReason {
+    /// The user pressed Stop, or closed the thread.
+    User,
+    /// A restart message replaced the turn on a driver that cannot continue a stopped turn.
+    NewMessage,
+}
+
+/// What the thread does now. One value, so that a thread cannot run two turns, and cannot
+/// stop a turn that does not exist. T3 Code: the status of the active run, and whether a
+/// stop request or a restart effect is recorded for it.
+@derive(Eq, Hash, std.Json)
+pub enum Run {
+    /// No turn. A driver does not exist.
+    Idle,
+    /// A turn runs. `suture.model.Thread.approval` holds its open approval request, if any.
+    Running,
+    /// The driver got an interrupt, and its turn has not ended.
+    Stopping { reason: StopReason },
+    /// The driver got an interrupt for a steer. When its turn ends, `prompt` starts in the
+    /// same session.
+    Restarting { prompt: str },
+}
+
+/// How an approval request ended. T3 Code: `OrchestrationV2RuntimeRequest.status` without
+/// `pending`. The open request is `suture.model.Thread.approval`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RequestStatus {
+    /// The user answered it.
+    Resolved,
+    /// Its turn ended first.
+    Cancelled,
+    /// Its driver process ended first.
+    Expired,
+}
+
+/// The last approval request that is not open.
+@derive(Eq, Hash, std.Json)
+pub struct ClosedRequest {
+    pub id: str
+    pub status: RequestStatus
+}
+
+/// How the last turn ended. T3 Code: the status of the latest run, with the message of its
+/// `run_interrupt_result` or error item.
+@derive(Eq, Hash, std.Json)
+pub enum TurnOutcome {
+    /// No turn ended since the thread started its last one.
+    NoTurn,
+    Completed,
+    /// The turn stopped on request. `reason` says who asked.
+    Interrupted { reason: str },
+    Failed { message: str },
+    /// The app stopped while the turn ran.
+    Cancelled { reason: str },
+}
+
+/// The current run, waiting prompts and recovery data for one thread.
+@derive(Eq, Hash, std.Json)
+pub struct TurnState {
+    pub run: Run = .Idle
+    /// Prompts that wait, first to start first. T3 Code: `queuedRunsInDeliveryOrder`.
+    pub queue: Vec<QueuedPrompt> = []
+    pub last_request: Option<ClosedRequest> = .None
+    pub outcome: TurnOutcome = .NoTurn
+    /// The id of the next queued prompt.
+    pub next_id: u64 = 1
+    /// The session id of the provider that the thread does not use now. A switch back to
+    /// that provider continues its session.
+    pub parked_session: str = ""
+}
+
+/// The index of the queued prompt with `id`.
+pub fn TurnState.find(s: TurnState, id: u64) -> Option<u64> {
+    for i in 0..s.queue.len() {
+        if s.queue[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the prompt that starts when the thread is free: the first one that is
+/// not held. T3 Code: `nextQueuedRun` in `Orchestrator.ts`.
+pub fn TurnState.next_queued(s: TurnState) -> Option<u64> {
+    for i in 0..s.queue.len() {
+        if !s.queue[i].held { return .Some(i) }
+    }
+    .None
+}
+
+/// True when a driver exists for the thread.
+pub fn TurnState.has_driver(s: TurnState) -> bool {
+    !(s.run is .Idle)
+}

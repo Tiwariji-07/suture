@@ -2,7 +2,7 @@
 /// state that a thread can reach with a small number of prompts and approval requests. The
 /// property test runs long random sequences with random driver capabilities.
 ///
-/// Both use one harness: a thread, its turn state, and a record of what the window would
+/// Both use one harness: a thread and a record of what the window would
 /// have done with the effects.
 namespace suture.turns
 
@@ -15,11 +15,10 @@ priv const REFUSAL_CHANGED: u8 = 16
 priv const STALE_EVENT: u8 = 32
 priv const WRONG_SESSION: u8 = 64
 
-/// A thread with its turn state, and what the window did with the effects so far.
+/// A thread and what the window did with the effects so far.
 @derive(Eq)
 pub struct World {
     thread: suture.model.Thread
-    state: State
     /// The window holds a driver.
     driver: bool = false
     /// The driver came from the last step, so its start can still fail.
@@ -40,7 +39,6 @@ pub struct World {
 impl std.Hash for World {
     fn hash(w: Self) -> u64 {
         let key = std.json.encode(w.thread)
-        key.push(std.json.encode(w.state))
         let bits: u64 = w.sent.to_u64() | (w.started.to_u64() << 8) | (w.dropped.to_u64() << 16)
             | (w.asked.to_u64() << 24) | (w.answered.to_u64() << 32) | (w.broken.to_u64() << 40)
             | (if w.driver { 1u64 << 48 } else { 0u64 }) | (if w.fresh { 1u64 << 49 } else { 0u64 })
@@ -110,7 +108,7 @@ priv fn other(provider: suture.model.Provider) -> suture.model.Provider {
 }
 
 priv fn world() -> World {
-    World { thread: suture.model.Thread.new(1, "New thread", .Claude), state: State {} }
+    World { thread: suture.model.Thread.new(1, "New thread", .Claude) }
 }
 
 /// Every action that can happen in `w`. `sends` and `requests` limit the prompts and the
@@ -130,7 +128,7 @@ priv fn world_actions(w: World, sends: u8, requests: u8, content: bool, mut out:
     out.push(.OtherProvider)
     out.push(.OtherModel)
     for k in 1..=w.asked { out.push(.Answer { request: k }) }
-    for q in w.state.queue {
+    for q in w.thread.turn.queue {
         out.push(.StartQueued { id: q.id })
         out.push(.Promote { id: q.id })
         out.push(.Cancel { id: q.id })
@@ -150,11 +148,9 @@ priv fn world_actions(w: World, sends: u8, requests: u8, content: bool, mut out:
 /// `w` after `a`, with the effects run as the window runs them.
 priv fn world_step(w: World, a: Act, caps: Capabilities) -> World {
     let n = w.clone()
-    let thread_before = w.thread.clone()
-    let state_before = w.state.clone()
     let had_driver = w.driver
     let restart_bits: u8 = 0
-    if w.state.run is .Restarting { prompt } { restart_bits = token_bits(prompt) }
+    if w.thread.turn.run is .Restarting { prompt } { restart_bits = token_bits(prompt) }
     let from_agent = false
     let is_send = false
     n.fresh = false
@@ -163,74 +159,74 @@ priv fn world_step(w: World, a: Act, caps: Capabilities) -> World {
         .Send { delivery } => {
             n.sent += 1
             is_send = true
-            fx = step_with(mut n.thread, mut n.state, .Send { text: token(n.sent), delivery }, caps)
+            fx = step_with(mut n.thread, .Send { text: token(n.sent), delivery }, caps)
         }
         .Stop => {
             n.dropped = n.dropped | restart_bits
-            fx = step_with(mut n.thread, mut n.state, .Stop, caps)
+            fx = step_with(mut n.thread, .Stop, caps)
         }
-        .StopUnconfirmed => fx = step_with(mut n.thread, mut n.state, .StopUnconfirmed, caps)
-        .Resume => fx = step_with(mut n.thread, mut n.state, .ResumeQueue, caps)
+        .StopUnconfirmed => fx = step_with(mut n.thread, .StopUnconfirmed, caps)
+        .Resume => fx = step_with(mut n.thread, .ResumeQueue, caps)
         .Close => {
             n.dropped = n.dropped | restart_bits
-            fx = step_with(mut n.thread, mut n.state, .Close, caps)
+            fx = step_with(mut n.thread, .Close, caps)
         }
         .AppRestart => {
             n.dropped = n.dropped | restart_bits
             n.driver = false
-            fx = recover(mut n.thread, mut n.state)
+            fx = recover(mut n.thread)
         }
         .Answer { request } => {
-            fx = step_with(mut n.thread, mut n.state, .AnswerApproval { request_id: "r$request", allow: true }, caps)
+            fx = step_with(mut n.thread, .AnswerApproval { request_id: "r$request", allow: true }, caps)
         }
-        .StartQueued { id } => fx = step_with(mut n.thread, mut n.state, .StartQueued { id }, caps)
-        .Promote { id } => fx = step_with(mut n.thread, mut n.state, .PromoteQueued { id }, caps)
+        .StartQueued { id } => fx = step_with(mut n.thread, .StartQueued { id }, caps)
+        .Promote { id } => fx = step_with(mut n.thread, .PromoteQueued { id }, caps)
         .Cancel { id } => {
-            if w.state.find(id) is .Some(i) { n.dropped = n.dropped | token_bits(w.state.queue[i].text) }
-            fx = step_with(mut n.thread, mut n.state, .CancelQueued { id }, caps)
+            if w.thread.turn.find(id) is .Some(i) { n.dropped = n.dropped | token_bits(w.thread.turn.queue[i].text) }
+            fx = step_with(mut n.thread, .CancelQueued { id }, caps)
         }
         .MoveFirst { id } => {
-            let first = w.state.queue[0].id
-            fx = step_with(mut n.thread, mut n.state, .MoveQueued { id, before: .Some(first) }, caps)
+            let first = w.thread.turn.queue[0].id
+            fx = step_with(mut n.thread, .MoveQueued { id, before: .Some(first) }, caps)
         }
-        .MoveLast { id } => fx = step_with(mut n.thread, mut n.state, .MoveQueued { id, before: .None }, caps)
+        .MoveLast { id } => fx = step_with(mut n.thread, .MoveQueued { id, before: .None }, caps)
         .OtherProvider => {
-            fx = step_with(mut n.thread, mut n.state, .Select { provider: other(w.thread.provider), model: w.thread.model.clone() }, caps)
+            fx = step_with(mut n.thread, .Select { provider: other(w.thread.provider), model: w.thread.model.clone() }, caps)
         }
         .OtherModel => {
             let model = if w.thread.model == "" { "m2" } else { "" }
-            fx = step_with(mut n.thread, mut n.state, .Select { provider: w.thread.provider, model }, caps)
+            fx = step_with(mut n.thread, .Select { provider: w.thread.provider, model }, caps)
         }
         .SessionStarted => {
             from_agent = true
-            fx = step_with(mut n.thread, mut n.state, .Agent { event: .SessionStarted { session_id: session_of(w.thread.provider) } }, caps)
+            fx = step_with(mut n.thread, .Agent { event: .SessionStarted { session_id: session_of(w.thread.provider) } }, caps)
         }
         .Text => {
             from_agent = true
-            fx = step_with(mut n.thread, mut n.state, .Agent { event: .TextDelta { text: "x" } }, caps)
+            fx = step_with(mut n.thread, .Agent { event: .TextDelta { text: "x" } }, caps)
         }
         .Approval => {
             from_agent = true
             n.asked += 1
             let approval = suture.model.Approval { request_id: "r${n.asked}", tool_id: "t", title: "Run" }
-            fx = step_with(mut n.thread, mut n.state, .Agent { event: .ApprovalRequested { approval } }, caps)
+            fx = step_with(mut n.thread, .Agent { event: .ApprovalRequested { approval } }, caps)
         }
         .Completed => {
             from_agent = true
-            fx = step_with(mut n.thread, mut n.state, .Agent { event: .TurnCompleted }, caps)
+            fx = step_with(mut n.thread, .Agent { event: .TurnCompleted }, caps)
         }
         .Failed => {
             from_agent = true
-            fx = step_with(mut n.thread, mut n.state, .Agent { event: .Failed { message: "boom" } }, caps)
+            fx = step_with(mut n.thread, .Agent { event: .Failed { message: "boom" } }, caps)
         }
         .StartFailed => {
             // The start failed, so the window has no driver.
             n.driver = false
-            fx = step_with(mut n.thread, mut n.state, .StartFailed { message: "no binary" }, caps)
+            fx = step_with(mut n.thread, .StartFailed { message: "no binary" }, caps)
         }
         .DriverEnded => {
             from_agent = true
-            fx = step_with(mut n.thread, mut n.state, .DriverEnded, caps)
+            fx = step_with(mut n.thread, .DriverEnded, caps)
         }
     }
     let refused = false
@@ -265,7 +261,7 @@ priv fn world_step(w: World, a: Act, caps: Capabilities) -> World {
             .Refused { refusal: _ } => refused = true
         }
     }
-    let unchanged = n.thread == thread_before && n.state == state_before
+    let unchanged = n.thread == w.thread
     // A refused command changes nothing and has no other effect.
     if refused && (fx.len() != 1 || !unchanged) { n.broken = n.broken | REFUSAL_CHANGED }
     if refused && is_send { n.dropped = n.dropped | (1u8 << n.sent) }
@@ -285,7 +281,7 @@ priv fn world_faults(w: World) -> Vec<str> {
     if (w.broken & STALE_EVENT) != 0 { faults.push("a late driver event changed the thread") }
     if (w.broken & WRONG_SESSION) != 0 { faults.push("a turn started with a provider, model or session that is not the thread's") }
     let t = w.thread
-    let s = w.state
+    let s = w.thread.turn
     if w.driver != s.has_driver() { faults.push("the window's driver and the run state differ") }
     // A free thread starts the first prompt that is not held, so none stays behind.
     if s.run is .Idle && s.next_queued().is_some() { faults.push("a free thread keeps a prompt that is not held") }
@@ -415,8 +411,10 @@ test "property: the state survives a save and a load" {
             acts.clear()
             world_actions(w, 6, 3, false, mut acts)
             w = world_step(w, acts[t.pick(acts.len())], Capabilities {})
-            let loaded = try { std.json.decode<State>(std.json.encode(w.state))? } catch { std.json.Bad { .. } => State { next_id: 0 } }
-            if loaded != w.state { ok = false }
+            match try std.json.decode<suture.model.Thread>(std.json.encode(w.thread)) {
+                .Ok(loaded) => if loaded != w.thread { ok = false }
+                .Err(_) => ok = false
+            }
         }
         ok
     }

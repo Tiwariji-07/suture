@@ -55,7 +55,7 @@ test "bad JSON, an incorrect ID and a newer format do not hide valid threads" {
         let json = std.sys.Fs.read_text("/data/threads/4.json")?
         std.sys.write_text("/data/threads/1.json", "{")?
         std.sys.write_text("/data/threads/2.json", json)?
-        std.sys.write_text("/data/threads/3.json", std.text.replace(json, "\"version\":1", "\"version\":9"))?
+        std.sys.write_text("/data/threads/3.json", std.text.replace(json, "\"version\":$THREAD_VERSION", "\"version\":9"))?
         let records = list_threads("/data")?
         assert records.threads.len() == 1
         assert records.threads[0] == t
@@ -79,5 +79,38 @@ test "version zero records load without rewriting" {
         assert load_thread("/data", 8)? == t
         assert load_settings("/data")? == settings
         assert std.sys.Fs.read_text("/data/threads/8.json")? == old
+    }
+}
+
+test "a version one thread loads with empty turn state and keeps its messages" {
+    provide { std.sys.MemFs } {
+        // Output from the version 1 writer, before Thread had a turn field.
+        let old = r#"{"version":1,"data":{"id":7,"title":"old","provider":"Claude","model":"","cwd":"","session_id":"","status":"Running","messages":[{"role":"User","parts":[{"Text":{"md":"hello"}}]}],"approval":null,"error":""}}"#
+        std.sys.Fs.make_dir_all("/data/threads")?
+        std.sys.write_text("/data/threads/7.json", old)?
+        let expected = suture.model.Thread.new(7, "old", .Claude)
+        expected.push_user("hello")
+        let loaded = load_thread("/data", 7)?
+        assert loaded.turn == suture.model.TurnState {}
+        assert loaded == expected
+        assert std.sys.Fs.read_text("/data/threads/7.json")? == old
+    }
+}
+
+test "a save and load keep the prompt order, holds and stop in progress" {
+    provide { std.sys.MemFs } {
+        let t = suture.model.Thread.new(3, "queue", .Codex)
+        t.push_user("first")
+        t.turn.run = .Stopping { reason: .User }
+        t.turn.queue = [
+            suture.model.QueuedPrompt { id: 4, text: "next", held: true },
+            suture.model.QueuedPrompt { id: 2, text: "then\nthis", held: true },
+        ]
+        t.turn.next_id = 5
+        save_thread("/data", t)?
+        let json = std.sys.Fs.read_text("/data/threads/3.json")?
+        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 2
+        assert load_thread("/data", 3)? == t
+        assert list_threads("/data")?.threads == [t]
     }
 }
