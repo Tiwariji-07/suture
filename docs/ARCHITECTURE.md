@@ -15,6 +15,8 @@ Suture is one native process with one window. It starts agent CLIs as child proc
 | `pkg/diffview/` | `suture.diffview` | Draws a parsed diff into a `ui.View`. | `suture.gitx` |
 | `pkg/termview/` | `suture.termview` | A terminal panel on `pkg/pty`, `pkg/vt` and `pkg/ui/terminal`. | none of ours |
 
+Small command-line and demo programs live under `tools/`, one workspace member each.
+
 Dependencies point down the table only. The packages under `pkg/` know nothing about `app/`.
 
 ## The event contract

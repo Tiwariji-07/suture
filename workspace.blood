@@ -1,5 +1,5 @@
 /// Suture: a native agent control app written in Blood.
 Workspace {
-    members: ["app", "pkg/*"]
+    members: ["app", "pkg/*", "tools/*"]
     toolchain: "0.0.26"
 }
