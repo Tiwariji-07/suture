@@ -1,0 +1,9 @@
+namespace term_demo
+
+test "the command line" {
+    let .Some(a) = parse(["--cwd", "/tmp", "--cmd", "ls -la", "--screenshot", "a.png", "--light"]) else { assert false; return }
+    assert a.cwd == "/tmp" && a.cmd == "ls -la" && a.shot == "a.png" && a.light
+    assert parse([]) is .Some(_)
+    assert parse(["--cwd"]) is .None
+    assert parse(["--wrong", "x"]) is .None
+}

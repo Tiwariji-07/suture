@@ -1,0 +1,174 @@
+/// Input of the view, translated for the emulator.
+///
+/// `ui.terminal` reads the raw events of a window. A panel gets `ui.InputEvent` values from
+/// `View.on_input`, already in the coordinates of its region. This file writes them back as raw
+/// events, so that the tested translation of `ui.terminal` does the rest: click counts, wheel
+/// steps, key pairs and shortcuts.
+namespace suture.termview
+
+/// What the view does with an event.
+@derive(Copy, Eq, Show)
+priv enum Want {
+    Send
+    /// The event is for the panel, and it changes nothing.
+    Take
+    /// The event is for the window.
+    Pass
+}
+
+/// Decides about an event with no change of the panel. Each `Send` costs a frame of the whole
+/// window, so events that change nothing stop here.
+priv fn want(p: Panel, ev: ui.InputEvent) -> Want {
+    match ev.kind {
+        .Move => {
+            let modes = p.pane.term.modes()
+            let (col, row) = p.pane.metrics.hit_cell(ev.x, ev.y, p.pane.term.size())
+            let here = (col + 1, row + 1)
+            let same = p.spot.replace(here) == here
+            if same && (p.pane.drag is .None) && (modes.mouse_tracking is .None) { .Take } else { .Send }
+        }
+        .Leave => { p.spot.set((0u64, 0u64)); .Send }
+        .Key { key, .. } => if for_window(p, key, ev.mods) { .Pass } else { .Send }
+        // Only the Kitty keyboard protocol reports a key release.
+        .KeyUp => if p.pane.term.kitty_flags().is_empty() { .Take } else { .Send }
+        .Mods => .Pass
+        .Down | .Up | .Cancel | .Wheel | .Text | .Composing | .Focus | .Blur => .Send
+    }
+}
+
+/// Cmd chords belong to the window, except the few that a terminal uses.
+priv fn for_window(p: Panel, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Hotkey { .. } { return true }
+    if !mods.cmd { return false }
+    if mods.ctrl || mods.opt || mods.shift { return true }
+    match key {
+        .Char { ch } => !(ch == 'c' || ch == 'v' || ch == 'f' || ch == 'k' || (ch == 'a' && p.pane.overlay is .Find(_)))
+        .Left | .Right | .Up | .Down | .Backspace => false
+        _ => true
+    }
+}
+
+/// The key code of `pkg/ui` hosts: `ui.engine.mac_key` backwards.
+priv fn code_of(key: ui.KeyIn) -> i32 {
+    match key {
+        .Tab => ui.engine.HOST_KEY_TAB
+        .Enter => ui.engine.HOST_KEY_ENTER
+        .Escape => ui.engine.HOST_KEY_ESCAPE
+        .Backspace => ui.engine.HOST_KEY_BACKSPACE
+        .Space => ui.engine.HOST_KEY_SPACE
+        .Insert => ui.engine.HOST_KEY_INSERT
+        .Delete => ui.engine.HOST_KEY_DELETE
+        .Home => ui.engine.HOST_KEY_HOME
+        .End => ui.engine.HOST_KEY_END
+        .PageUp => ui.engine.HOST_KEY_PAGE_UP
+        .PageDown => ui.engine.HOST_KEY_PAGE_DOWN
+        .Left => ui.engine.HOST_KEY_LEFT
+        .Right => ui.engine.HOST_KEY_RIGHT
+        .Up => ui.engine.HOST_KEY_UP
+        .Down => ui.engine.HOST_KEY_DOWN
+        .F { n } => ui.engine.HOST_KEY_F1 + n.to_i32() - 1
+        .Char { ch } => ch.to_i32()
+        .Hotkey { .. } => 0
+    }
+}
+
+/// Line editing keys of a Mac that T3 Code gives its terminal.
+priv fn edit_bytes(key: ui.KeyIn, mods: ui.Mods) -> str {
+    if mods.shift || mods.ctrl || mods.cmd == mods.opt { return "" }
+    match key {
+        .Left => if mods.cmd { "\u{1}" } else { "\u{1b}b" }
+        .Right => if mods.cmd { "\u{5}" } else { "\u{1b}f" }
+        .Backspace => if mods.cmd { "\u{15}" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn button_bits(button: ui.Button) -> u32 {
+    let n: u32 = match button { .Left => 0, .Right => 1, .Middle => 2 }
+    n << ui.engine.BUTTON_SHIFT
+}
+
+/// Raw positions count in 1/16 point.
+priv fn fixed(v: f32) -> i32 { std.f32.round(v * 16.0).to_i32() }
+
+/// Takes one input event that `Panel.view` sent.
+pub fn Panel.input(mut p: Panel, ev: ui.InputEvent) {
+    p.now_ns = std.num.max(p.now_ns, ev.time_ns)
+    let mods = ui.engine.mac_mod_bits(ev.mods)
+    let raw = ui.engine.HostEvent { kind: 0, mods, a: fixed(ev.x), b: fixed(ev.y), t_ns: p.now_ns }
+    let text = ""
+    match ev.kind {
+        .Down { button, .. } => {
+            raw.kind = ui.engine.EV_DOWN
+            raw.mods = mods | button_bits(button)
+        }
+        .Up { button } => {
+            raw.kind = ui.engine.EV_UP
+            raw.mods = mods | button_bits(button)
+        }
+        .Move => {
+            raw.kind = ui.engine.EV_MOVE
+            p.pointer_in = true
+        }
+        .Leave => {
+            p.pointer_in = false
+            p.pane.hover = .None
+            p.pane.dirty = true
+            return
+        }
+        .Cancel => {
+            p.pane.cancel_pointer()
+            return
+        }
+        .Wheel { dy, precise, .. } => {
+            raw.kind = ui.engine.EV_SCROLL
+            raw.mods = if precise { mods | ui.engine.WHEEL_PRECISE } else { mods }
+            // The view counts down as positive, and the host counts it as negative.
+            raw.b = fixed(-dy)
+        }
+        .Key { key, repeat } => {
+            let bytes = edit_bytes(key, ev.mods)
+            if p.pane.overlay is .None {
+                if !bytes.is_empty() {
+                    write(mut p, bytes)
+                    return
+                }
+                if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 'k' }) {
+                    // The shell draws its prompt again after a form feed.
+                    p.pane.clear_scrollback()
+                    write(mut p, "\u{c}")
+                    return
+                }
+            }
+            raw.kind = ui.engine.EV_KEY
+            raw.a = code_of(key)
+            raw.b = 0
+            if repeat { raw.mods = mods | ui.engine.MOD_REPEAT }
+        }
+        .KeyUp { key } => {
+            raw.kind = ui.engine.EV_KEY_UP
+            raw.a = code_of(key)
+            raw.b = 0
+        }
+        .Text { text: typed } => {
+            raw.kind = ui.engine.EV_COMMIT
+            raw.mods = 0
+            text = typed.clone()
+        }
+        .Composing { text: draft, caret } => {
+            raw.kind = ui.engine.EV_PREEDIT
+            raw.mods = if draft.is_empty() { 0 } else { 1 }
+            raw.b = caret.to_i32()
+            text = draft.clone()
+        }
+        .Focus => { raw.kind = ui.engine.EV_FOCUS }
+        .Blur => { raw.kind = ui.engine.EV_BLUR }
+        _ => return
+    }
+    let context = ui.terminal.InputContext {
+        overlay_open: !(p.pane.overlay is .None)
+        has_selection: p.pane.selection is .Some(_)
+    }
+    let input = ui.terminal.translate_host_event(raw, p.pane.metrics, p.pane.term.size(), ev.x, ev.y, context, text, mut p.keys)
+    if input is .Some(known) { act(mut p, known) }
+}

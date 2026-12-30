@@ -1,0 +1,171 @@
+/// The child process: start, read, write, size and end.
+namespace suture.termview
+
+/// Most output that one `drain` reads. The rest wakes the loop again.
+priv const READ_LIMIT: u64 = 524288
+/// Time between two tries of a write or a wait that is not ready.
+priv const RETRY_NS: u64 = 10_000_000
+/// Time that a child has to exit after its terminal closed.
+priv const EXIT_WAIT_NS: u64 = 500_000_000
+/// Time that `close` gives the shell to save its history.
+priv const HANGUP_TRIES: u64 = 20
+
+/// Starts the login shell of the user in `o.cwd`.
+pub fn open(o: Options, move theme: Theme) -> Panel needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    let shell = if o.shell.is_empty() { std.sys.Env.var("SHELL") ?? "" } else { o.shell.clone() }
+    if shell.is_empty() { shell = "/bin/zsh" }
+    let args: Vec<str> = if o.command.is_empty() { ["-l"] } else { ["-l", "-c", o.command.clone()] }
+    let p = blank(o.rows, o.cols, move theme)
+    p.program_copy = o.program_copy
+    let handle = pty.Pty.spawn(shell, args.view_of(), pty.SpawnOptions {
+        cwd: o.cwd.clone()
+        env: .Overlay {
+            set: [
+                ("TERM", "xterm-256color"), ("COLORTERM", "truecolor")
+                // `/etc/zshrc` restores Terminal.app sessions if this keeps its old value.
+                ("TERM_PROGRAM", "Suture")
+            ]
+            // An agent that starts Suture sets these. They are not for the shell of the user.
+            unset: ["NO_COLOR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TERM_SESSION_ID"]
+        }
+        size: win_size(p.pane.term.size(), .None)
+    })?
+    let fd = handle.wait_handle().as_raw_fd() ?? -1
+    let code: i32 = try { std.os.fcntl_nonblocking(fd, true)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 {
+        let _ = handle.kill_and_close()
+        fail std.sys.io_of(code, shell)
+    }
+    match std.hot.try_box_new<pty.Pty>(move handle) {
+        .Ok(id) => { p.child = id }
+        .Err(back) => {
+            let _ = back.kill_and_close()
+            fail std.sys.io_of(std.os.ENOMEM, shell)
+        }
+    }
+    p.fd = fd
+    p
+}
+
+priv fn win_size(size: vt.GridSize, pixels: Option<vt.PixelSize>) -> pty.WinSize {
+    let cells = pty.WinSize.new(std.num.min(size.rows, 65535).to_u16(), std.num.min(size.cols, 65535).to_u16())
+    if pixels is .Some(px) {
+        cells.xpixel = std.num.min(px.width, 65535).to_u16()
+        cells.ypixel = std.num.min(px.height, 65535).to_u16()
+    }
+    cells
+}
+
+/// The descriptor to watch for output, or -1 if there is none.
+pub fn Panel.fd(p: Panel) -> i32 { p.fd }
+
+/// The next time in ns at which the panel needs a `drain` with no output, on the clock of the
+/// last `drain`.
+pub fn Panel.deadline_ns(p: Panel) -> Option<u64> {
+    let best = p.pane.next_tick_deadline_ns(p.now_ns)
+    if (p.ended_ns is .Some(_)) || (p.fd >= 0 && !p.out.is_empty()) {
+        let retry = p.now_ns + RETRY_NS
+        best = .Some(match best { .Some(at) => std.num.min(at, retry), .None => retry })
+    }
+    best
+}
+
+/// Reads what is ready without blocking, moves the timers of the emulator to `now_ns`, and
+/// writes what waits for the child. `sync` calls this. Call it yourself only with no window.
+pub fn Panel.drain(mut p: Panel, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    p.now_ns = std.num.max(p.now_ns, now_ns)
+    let bytes = std.bytes.Bytes.new()
+    if p.fd >= 0 {
+        let handle = std.hot.box_take<pty.Pty>(p.child)
+        let open = true
+        while open && bytes.len() < READ_LIMIT {
+            let more = try { handle.read_some(mut bytes)? > 0 } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .WouldBlock) { open = false }
+                    break
+                }
+            }
+            if !more { open = false }
+        }
+        std.hot.box_put(p.child, move handle)
+        if !open {
+            p.fd = -1
+            p.ended_ns = .Some(p.now_ns)
+        }
+    }
+    if bytes.len() > 0 { p.feed(bytes.view_of()) }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    p.pane.tick(p.now_ns, mut actions)
+    absorb(mut p, move actions, false)
+    flush(mut p)
+    if p.ended_ns is .Some(since) { reap(mut p, p.now_ns - since >= EXIT_WAIT_NS) }
+}
+
+/// Sends the new size and the waiting input to the child.
+priv fn flush(mut p: Panel) needs { pty.PtySys, std.os.Libc } {
+    if p.fd < 0 {
+        p.resize = .None
+        return
+    }
+    if p.out.is_empty() && p.resize is .None { return }
+    let handle = std.hot.box_take<pty.Pty>(p.child)
+    if p.resize is .Some((size, pixels)) {
+        // A size that the system refuses changes nothing for the child. The next one can work.
+        handle.resize(win_size(size, pixels)) ?? ()
+        p.resize = .None
+    }
+    while !p.out.is_empty() {
+        let sent = handle.write_some(p.out.pending_view()) ?? 0
+        if sent == 0 { break }
+        p.out.consume(sent)
+    }
+    std.hot.box_put(p.child, move handle)
+}
+
+/// Collects the exit status after end of file, and releases the descriptor.
+priv fn reap(mut p: Panel, force: bool) needs { pty.PtySys, std.os.Libc } {
+    let handle = std.hot.box_take<pty.Pty>(p.child)
+    if !force && handle.try_wait() is .None {
+        std.hot.box_put(p.child, move handle)
+        return
+    }
+    std.hot.box_put(p.child, move handle)
+    let status = release(mut p)
+    p.events.push(.Exited { code: status.code(), signal: status.signal() })
+}
+
+priv fn release(mut p: Panel) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let handle = std.hot.box_into_inner<pty.Pty>(p.child)
+    p.child = 0
+    p.fd = -1
+    p.ended_ns = .None
+    p.exited = true
+    p.out = ui.terminal.TxQueue.new()
+    handle.kill_and_close()
+}
+
+/// Ends the child process and all processes of its session, and releases the descriptor.
+/// A second call does nothing. A shell gets a hangup first, so that it saves its history. This
+/// takes some milliseconds, and at most 0.6 seconds for a program that refuses to end.
+pub fn Panel.close(mut p: Panel) needs { pty.PtySys, std.os.Libc } {
+    if p.child == 0 { return }
+    let handle = std.hot.box_take<pty.Pty>(p.child)
+    // A failure means that the child already ended.
+    handle.signal(.Hangup) ?? ()
+    for _ in 0..HANGUP_TRIES {
+        if handle.try_wait() is .Some(_) { break }
+        nap()
+    }
+    std.hot.box_put(p.child, move handle)
+    let _ = release(mut p)
+}
+
+/// Waits 5 ms.
+priv fn nap() needs { std.os.Libc } {
+    let none = std.os.poll_batch(-1, 0)
+    // An interrupted wait is only shorter.
+    let _ = std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), 5) ?? 0
+}
+
+/// Takes the events since the last call. `sync` returns them too.
+pub fn Panel.take_events(mut p: Panel) -> Vec<Event> { std.mem.take(mut p.events) }

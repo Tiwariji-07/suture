@@ -1,0 +1,294 @@
+/// Tests with no window: a real child on a pseudo-terminal, and a scene that draws a panel.
+namespace suture.termview
+
+priv const LONGEST_NS: u64 = 10_000_000_000
+
+@derive(Eq)
+priv enum TestMsg { Input { ev: ui.InputEvent }, Wake }
+
+priv fn sh(command: str) -> Panel needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    open(Options { cwd: "/tmp", shell: "/bin/sh", command: command.clone() }, Theme.dark())?
+}
+
+/// Drains `p` until `done` is true. False after 10 seconds.
+priv fn until(mut p: Panel, done: |Panel| -> bool) -> bool needs { pty.PtySys, std.os.Libc } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < LONGEST_NS {
+        p.drain(std.perf.now_ns())
+        if done(p) { return true }
+        nap()
+    }
+    false
+}
+
+priv fn event(move kind: ui.InputKind, mods: ui.Mods = ui.Mods {}) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 600.0, 400.0), mods, time_ns: 0 }
+}
+
+priv fn event_at(move kind: ui.InputKind, x: f32, y: f32) -> ui.InputEvent {
+    let ev = event(move kind)
+    ev.x = x
+    ev.y = y
+    ev
+}
+
+priv fn press(mut p: Panel, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    p.input(event(.Key { key, repeat: false }, mods))
+}
+
+/// The bytes that wait for the child.
+priv fn waiting(p: Panel) -> str { std.text.from_utf8_lossy(p.out.pending_view()) }
+
+/// A panel that queues its input, with no process behind it.
+priv fn wired() -> Panel {
+    let p = blank(10, 40, Theme.dark())
+    p.child = 1
+    p
+}
+
+priv fn descriptor_open(fd: i32) -> bool needs { std.os.Libc } {
+    try { let _ = std.os.Libc.fcntl(fd, 1i32, 0i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+test "a child runs in the folder, its output reaches the screen, and its exit is an event" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("pwd; printf '\\033[31mred\\033[0m %s %s\\n' \"$$TERM\" \"$$TERM_PROGRAM\"; exit 7")?
+        assert p.running() && p.fd() >= 0
+        assert until(mut p, { p => !p.running() })
+        assert p.text().contains("/tmp") && p.text().contains("red xterm-256color Suture")
+        let events = p.take_events()
+        assert events.len() == 1 && events[0] == Event.Exited { code: .Some(7), signal: .None }
+        assert p.fd() == -1 && p.deadline_ns() is .None
+        assert p.take_events().is_empty()
+        p.close()
+    }
+}
+
+test "close ends the child and releases the descriptor" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("echo ready; exec sleep 60")?
+        assert until(mut p, { p => p.text().contains("ready") })
+        let fd = p.fd()
+        assert descriptor_open(fd)
+        let start = std.perf.now_ns()
+        p.close()
+        assert std.perf.now_ns() - start < 2_000_000_000
+        assert !p.running() && p.fd() == -1 && !descriptor_open(fd)
+        // The caller asked for this end, so it is no event.
+        assert p.take_events().is_empty()
+        p.close()
+    }
+}
+
+test "close ends a child that ignores the hangup" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("trap '' HUP TERM; echo ready; while :; do sleep 1; done")?
+        assert until(mut p, { p => p.text().contains("ready") })
+        let start = std.perf.now_ns()
+        p.close()
+        assert std.perf.now_ns() - start < 3_000_000_000 && !p.running()
+    }
+}
+
+test "a signal that kills the child is in the event" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("kill -9 $$$$")?
+        assert until(mut p, { p => !p.running() })
+        assert p.take_events()[0] == Event.Exited { code: .None, signal: .Some(9) }
+    }
+}
+
+test "a wrong folder and a wrong shell fail" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        assert (try open(Options { cwd: "/no/such/folder", shell: "/bin/sh" }, Theme.dark())) is .Err(_)
+        assert (try open(Options { cwd: "/tmp", shell: "/no/such/shell" }, Theme.dark())) is .Err(_)
+    }
+}
+
+test "a new region size reaches the child" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("stty size; trap 'stty size; exit 0' WINCH; echo ready; while :; do sleep 0.05; done")?
+        assert until(mut p, { p => p.text().contains("24 80") && p.text().contains("ready") })
+        let m = p.pane.metrics
+        follow(mut p, ui.Rect.new(0.0, 0.0, m.cell_w * 50.0 + 2.0 * m.pad_x + 1.0, m.cell_h * 12.0 + 2.0 * m.pad_y + 1.0))
+        assert p.grid() == (12u64, 50u64)
+        assert until(mut p, { p => !p.running() })
+        assert p.text().contains("12 50")
+    }
+}
+
+test "typed text, Ctrl+C and Ctrl+D reach the child" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("trap 'echo stopped' INT; echo ready; while ! read line; do :; done; echo got $$line; cat; echo end")?
+        assert until(mut p, { p => p.text().contains("ready") })
+        press(mut p, .Char { ch: 'c' }, ui.Mods { ctrl: true })
+        assert until(mut p, { p => p.text().contains("stopped") })
+        p.input(event(.Text { text: "héllo" }))
+        press(mut p, .Enter)
+        assert until(mut p, { p => p.text().contains("got héllo") })
+        press(mut p, .Char { ch: 'd' }, ui.Mods { ctrl: true })
+        assert until(mut p, { p => !p.running() })
+        assert p.text().contains("end")
+    }
+}
+
+test "two panels run at the same time" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let a = sh("echo first; exec sleep 60")?
+        let b = sh("echo second; exec sleep 60")?
+        assert a.fd() != b.fd()
+        assert until(mut a, { p => p.text().contains("first") })
+        assert until(mut b, { p => p.text().contains("second") })
+        assert !a.text().contains("second")
+        a.close()
+        assert b.running()
+        b.close()
+    }
+}
+
+test "a large output arrives complete" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv } {
+        let p = sh("seq -f 'line %.0f of the output' 1 20000")?
+        assert until(mut p, { p => !p.running() })
+        assert p.text().contains("line 20000 of the output")
+    }
+}
+
+test "keys become the bytes of a terminal" {
+    let p = wired()
+    press(mut p, .Up)
+    press(mut p, .Tab)
+    press(mut p, .Backspace)
+    press(mut p, .Escape)
+    press(mut p, .Space)
+    assert waiting(p) == "\u{1b}[A\t\u{7f}\u{1b} "
+}
+
+test "the line editing keys of a Mac" {
+    let p = wired()
+    let cmd = ui.Mods { cmd: true }
+    let opt = ui.Mods { opt: true }
+    press(mut p, .Left, cmd)
+    press(mut p, .Right, cmd)
+    press(mut p, .Backspace, cmd)
+    press(mut p, .Left, opt)
+    press(mut p, .Right, opt)
+    assert waiting(p) == "\u{1}\u{5}\u{15}\u{1b}b\u{1b}f"
+}
+
+test "Cmd chords go to the window, except the ones of a terminal" {
+    let p = wired()
+    let cmd = ui.Mods { cmd: true }
+    let window: Vec<u32> = ['n', 'w', 't', 'q', ',']
+    for ch in window {
+        assert want(p, event(.Key { key: .Char { ch }, repeat: false }, cmd)) == Want.Pass
+    }
+    let terminal: Vec<u32> = ['c', 'v', 'f', 'k']
+    for ch in terminal {
+        assert want(p, event(.Key { key: .Char { ch }, repeat: false }, cmd)) == Want.Send
+    }
+    assert want(p, event(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { ctrl: true })) == Want.Send
+}
+
+test "a move inside one cell sends nothing" {
+    let p = wired()
+    assert want(p, event_at(.Move, 30.0, 30.0)) == Want.Send
+    assert want(p, event_at(.Move, 30.5, 30.0)) == Want.Take
+    assert want(p, event_at(.Move, 90.0, 30.0)) == Want.Send
+}
+
+test "Cmd+V asks the window for the clipboard, and paste uses brackets if the program wants them" {
+    let p = wired()
+    press(mut p, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    assert p.wants_paste && waiting(p) == ""
+    p.paste("one")
+    assert waiting(p) == "one"
+    p.feed("\u{1b}[?2004h")
+    p.paste("a\nb")
+    assert waiting(p).starts_with("one\u{1b}[200~a") && waiting(p).ends_with("b\u{1b}[201~")
+}
+
+test "a paste of more than one line waits for the user if the program has no brackets" {
+    let p = wired()
+    p.paste("a\nb")
+    assert waiting(p) == "" && p.pane.overlay is .SafePaste(_)
+    press(mut p, .Escape)
+    assert waiting(p) == "" && p.pane.overlay is .None
+}
+
+test "a drag selects, and Cmd+C copies" {
+    let p = wired()
+    p.feed("hello world")
+    let m = p.pane.metrics
+    let y = m.pad_y + m.cell_h * 0.5
+    p.input(event_at(.Down { button: .Left, clicks: 1 }, m.pad_x + 1.0, y))
+    p.input(event_at(.Move, m.pad_x + m.cell_w * 5.0 - 1.0, y))
+    p.input(event_at(.Up { button: .Left }, m.pad_x + m.cell_w * 5.0 - 1.0, y))
+    press(mut p, .Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert p.copy == .Some("hello")
+}
+
+test "a program cannot write the clipboard unless the caller allows it" {
+    let osc = "\u{1b}]52;c;c2VjcmV0\u{7}"
+    let p = wired()
+    p.feed(osc)
+    assert p.copy is .None
+    p.program_copy = true
+    p.feed(osc)
+    assert p.copy == .Some("secret")
+}
+
+test "the wheel moves through the scrollback, and Cmd+K clears it" {
+    let p = wired()
+    for i in 0..100 { p.feed("row ${i}\r\n") }
+    assert p.text().contains("row 99")
+    p.input(event_at(.Wheel { dx: 0.0, dy: -400.0, precise: true }, 20.0, 20.0))
+    assert p.pane.term.viewport_offset() > 0
+    p.input(event_at(.Wheel { dx: 0.0, dy: 4000.0, precise: true }, 20.0, 20.0))
+    assert p.pane.term.viewport_offset() == 0
+    press(mut p, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert waiting(p) == "\u{c}"
+}
+
+test "title, folder and bell are events" {
+    let p = blank(10, 40, Theme.light())
+    p.feed("\u{1b}]2;build\u{7}\u{7}")
+    assert p.title() == "build"
+    let events = p.take_events()
+    assert events.contains(Event.Title { text: "build" }) && events.contains(Event.Bell)
+}
+
+test "a theme change keeps the screen" {
+    let p = blank(10, 40, Theme.dark())
+    p.feed("text")
+    p.set_theme(Theme.light())
+    assert p.text().contains("text") && p.pane.theme_kind() is .Light
+}
+
+priv fn scene(p: Panel, mut v: ui.View<TestMsg>) { p.view(mut v, "term", { move ev => TestMsg.Input { ev } }) }
+
+test "a scene draws the panel, and focus sends keys to it" {
+    let p = wired()
+    p.feed("hello")
+    let w = ui.Scene.open<TestMsg>(512, 600.0, 400.0)
+    let host = ui.FakeShell {}
+    let _ = w.step_with(p, mut host, ui.OutlineText {}, scene)
+    let .Some(rect) = w.rect_of(p.id()) else { assert false; return }
+    assert rect.w == 600.0 && rect.h == 400.0
+    for input in [ui.Input.Focus { id: p.id() }, ui.Input.Commit { text: "ls" }, ui.Input.Key { key: .Enter }] {
+        w.input_with(mut p, input, scene, { mut p, move m, move c =>
+            if move m is .Input { ev } { p.input(ev) }
+            move c
+        })
+        let _ = w.step_with(p, mut host, ui.OutlineText {}, scene)
+    }
+    assert p.focused() && waiting(p) == "ls\r"
+}
+
+test "text after a scroll arrives complete" {
+    let p = wired()
+    for i in 0..100 { p.feed("row ${i}\r\n") }
+    p.input(event_at(.Wheel { dx: 0.0, dy: -400.0, precise: true }, 20.0, 20.0))
+    for text in ["a", "b", "c"] { p.input(event(.Text { text: text.clone() })) }
+    assert waiting(p) == "abc"
+}

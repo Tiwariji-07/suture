@@ -1,0 +1,71 @@
+/// Colors and font of a panel. The defaults are the terminal colors of T3 Code
+/// (`apps/web/src/components/ThreadTerminalDrawer.tsx` and `index.css`).
+namespace suture.termview
+
+priv const FIRST_FACE: u8 = ui.FACE_USER + 8u8
+
+pub struct Theme {
+    pub dark: bool
+    /// The 16 ANSI colors, text, ground, cursor and selection.
+    pub colors: ui.terminal.Theme
+    /// Font family. Empty uses the system monospace face.
+    pub font: str = ""
+    pub font_size: f32 = 12.0
+    /// Height of one row in points.
+    pub line_height: f32 = 16.0
+    /// Room between the edge of the panel and the grid, in points.
+    pub pad: f32 = 4.0
+    /// A panel binds four font slots of the window, from this one. Every panel of a window can
+    /// use the same four. Change it only if the window binds these slots to other fonts.
+    pub first_face: u8 = FIRST_FACE
+}
+
+priv fn rgb(hex: u32) -> vt.Rgb {
+    vt.Rgb { r: ((hex >> 16u32) & 255u32).to_u8(), g: ((hex >> 8u32) & 255u32).to_u8(), b: (hex & 255u32).to_u8() }
+}
+
+/// The dark terminal of T3 Code: light text on true black.
+pub fn Theme.dark() -> Theme {
+    Theme {
+        dark: true
+        colors: ui.terminal.Theme {
+            fg: rgb(0xf5f5f5)
+            bg: rgb(0x000000)
+            cursor: rgb(0xb4cbff)
+            cursor_text: rgb(0x000000)
+            selection_bg: rgb(0xb4cbff)
+            selection_alpha: 0.25
+            link_color: rgb(0x3b8eea)
+            ansi: [
+                rgb(0x000000), rgb(0xcd3131), rgb(0x0dbc79), rgb(0xe5e510)
+                rgb(0x2472c8), rgb(0xbc3fbc), rgb(0x11a8cd), rgb(0xe5e5e5)
+                rgb(0x666666), rgb(0xf14c4c), rgb(0x23d18b), rgb(0xf5f543)
+                rgb(0x3b8eea), rgb(0xd670d6), rgb(0x29b8db), rgb(0xe5e5e5)
+            ]
+            ..ui.terminal.Theme.dark()
+        }
+    }
+}
+
+/// The light terminal of T3 Code: zinc-900 text on zinc-25.
+pub fn Theme.light() -> Theme {
+    Theme {
+        dark: false
+        colors: ui.terminal.Theme {
+            fg: rgb(0x18181b)
+            bg: rgb(0xfcfcfc)
+            cursor: rgb(0x26384e)
+            cursor_text: rgb(0xfcfcfc)
+            selection_bg: rgb(0x253f63)
+            selection_alpha: 0.2
+            link_color: rgb(0x0451a5)
+            ansi: [
+                rgb(0x000000), rgb(0xcd3131), rgb(0x107c10), rgb(0x949800)
+                rgb(0x0451a5), rgb(0xbc05bc), rgb(0x0598bc), rgb(0x555555)
+                rgb(0x666666), rgb(0xcd3131), rgb(0x14ce14), rgb(0xb5ba00)
+                rgb(0x0451a5), rgb(0xbc05bc), rgb(0x0598bc), rgb(0xa5a5a5)
+            ]
+            ..ui.terminal.Theme.light()
+        }
+    }
+}

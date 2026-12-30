@@ -1,0 +1,187 @@
+/// A terminal that another window embeds as a panel.
+///
+/// The window owns each `Panel` and calls it from its one `ui.app.Runner` loop:
+///
+/// 1. `open` starts the shell of the user.
+/// 2. `Panel.watch` in the shell function declares the descriptor and the next timer.
+/// 3. `Panel.view` in the draw function draws the panel and sends each input as a message.
+/// 4. `Panel.input` in the update function takes that message.
+/// 5. `sync` after each `Runner.next` reads the output, follows the size of the region, does
+///    copy and paste, and returns what happened.
+/// 6. `Panel.close` ends the child process and releases the descriptor.
+///
+/// No worker thread exists. The descriptor does not block, and each read has a limit.
+namespace suture.termview
+
+/// What a panel tells its window.
+@derive(Eq, Show)
+pub enum Event {
+    /// The child ended by itself. `code` is set for a normal exit, `signal` for a kill.
+    /// The panel keeps its last screen until the window drops it.
+    Exited { code: Option<u32>, signal: Option<u32> }
+    /// The program set a new title.
+    Title { text: str }
+    /// The shell reported a new working folder.
+    Folder { path: str }
+    /// The user opened a link with Cmd+click.
+    OpenUrl { url: str }
+    OpenFile { path: str, line: Option<u64>, col: Option<u64> }
+    Bell
+}
+
+pub struct Options {
+    /// Folder of the child process.
+    pub cwd: str
+    /// First size of the grid. The panel follows its region after the first frame.
+    pub rows: u64 = 24
+    pub cols: u64 = 80
+    /// Path of the shell. Empty takes `$SHELL`.
+    pub shell: str = ""
+    /// Empty opens an interactive login shell. Other text runs in that shell, and the child
+    /// ends after it.
+    pub command: str = ""
+    /// True lets a program write the clipboard with OSC 52. The user can always copy.
+    pub program_copy: bool = false
+}
+
+/// One terminal. Call `close` before you drop it.
+pub struct Panel {
+    /// The emulator with its screen, selection and scrollback.
+    priv pane: ui.terminal.PaneState
+    priv theme: Theme
+    /// `std.hot` handle of the `pty.Pty`, or 0. The handle type is linear, and a linear field
+    /// would make all state of the window linear. The box keeps `Panel` a plain value.
+    priv child: u64 = 0
+    /// The descriptor to watch, or -1 after end of file.
+    priv fd: i32 = -1
+    priv out: ui.terminal.TxQueue
+    priv keys: ui.terminal.InputTracker
+    priv events: Vec<Event> = []
+    /// Text that waits for the clipboard of the window.
+    priv copy: Option<str> = .None
+    priv wants_paste: bool = false
+    priv program_copy: bool = false
+    /// Grid size that the child does not know yet.
+    priv resize: Option<(vt.GridSize, Option<vt.PixelSize>)> = .None
+    priv exited: bool = false
+    /// Time of end of file, while the exit status is not known.
+    priv ended_ns: Option<u64> = .None
+    priv now_ns: u64 = 0
+    /// Identity of the node of the last `view`, for `sync` and for focus.
+    priv seat: std.cell.Cell<ui.Id>
+    /// The cell under the pointer, so that a move inside one cell causes no new frame.
+    priv spot: std.cell.Cell<(u64, u64)>
+    priv size: ui.Size = ui.Size.new(0.0, 0.0)
+    /// Handle and scale of the window that measured the font.
+    priv window: u64 = 0
+    priv scale: f32 = 0.0
+    priv pointer_in: bool = false
+    priv cursor: ui.PointerCursor = .Default
+    priv ime: ui.ImeCursor = ui.ImeCursor.inactive()
+    /// Row and column of the last visible cursor.
+    priv caret: (u64, u64)
+}
+
+/// A panel with no child process. `Panel.feed` gives it output. For demos and tests.
+pub fn blank(rows: u64, cols: u64, move theme: Theme) -> Panel {
+    let kind: ui.terminal.ThemeKind = if theme.dark { .Dark } else { .Light }
+    let pane = ui.terminal.PaneState.new(rows, cols, kind)
+    pane.set_custom_theme(theme.colors.clone(), kind)
+    let p = Panel {
+        pane: move pane
+        theme: move theme
+        out: ui.terminal.TxQueue.new()
+        keys: ui.terminal.InputTracker.new()
+        seat: std.cell.Cell.new(ui.Id.none())
+        spot: std.cell.Cell.new((0u64, 0u64))
+        caret: (0u64, 0u64)
+    }
+    // The panel has no focus until the window gives it.
+    act(mut p, .Focus(false))
+    p
+}
+
+/// Shows `bytes` as output of the child.
+pub fn Panel.feed(mut p: Panel, bytes: [u8]) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    p.pane.feed(bytes, p.now_ns, mut actions)
+    absorb(mut p, move actions, false)
+}
+
+/// Changes colors and font of an open panel.
+pub fn Panel.set_theme(mut p: Panel, move theme: Theme) {
+    let kind: ui.terminal.ThemeKind = if theme.dark { .Dark } else { .Light }
+    p.pane.set_custom_theme(theme.colors.clone(), kind)
+    p.theme = move theme
+    p.pane.dirty = true
+    p.window = 0
+}
+
+/// Identity of the panel in the window, for `Cmds.focus`. `Id.none()` before the first `view`.
+pub fn Panel.id(p: Panel) -> ui.Id { p.seat.get() }
+
+pub fn Panel.focused(p: Panel) -> bool { p.pane.focused }
+
+/// True while the child process runs.
+pub fn Panel.running(p: Panel) -> bool { p.child != 0 && !p.exited }
+
+/// The title that the program set, or "".
+pub fn Panel.title(p: Panel) -> str { p.pane.published_title().clone() }
+
+/// The grid as `(rows, cols)`.
+pub fn Panel.grid(p: Panel) -> (u64, u64) {
+    let size = p.pane.term.size()
+    (size.rows, size.cols)
+}
+
+/// The visible rows as plain text.
+pub fn Panel.text(p: Panel) -> str { p.pane.term.format_plain(0) }
+
+/// Inserts `text` at the prompt, as Cmd+V does. The panel asks the user first if the text can
+/// run by itself: it has control bytes, or it has lines and the program has no bracketed paste.
+pub fn Panel.paste(mut p: Panel, text: str) {
+    if text.is_empty() { return }
+    // `ui.terminal` asks about each text with lines. Brackets keep the lines from running.
+    let lines_only = vt.check_paste(text) is .Unsafe { has_control: false, has_bracket_end: false, .. }
+    if lines_only && p.pane.overlay is .None && p.pane.term.modes().bracketed_paste {
+        let bytes = std.bytes.Bytes.new()
+        vt.encode_paste_into(text, true, mut bytes)
+        write(mut p, bytes.view_of())
+        return
+    }
+    act(mut p, .Paste(text.clone()))
+}
+
+/// Gives one input to the emulator and keeps what it asks for.
+priv fn act(mut p: Panel, input: ui.terminal.PaneInput) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    p.pane.handle_input(input, p.now_ns, mut actions)
+    absorb(mut p, move actions, true)
+}
+
+priv fn write(mut p: Panel, bytes: [u8]) {
+    // The queue takes 4 MiB. More than that has no reader, so it goes away.
+    if p.child != 0 && !p.exited { let _ = p.out.enqueue(bytes) }
+}
+
+/// Sorts the requests of the emulator. `user` is false for requests that program output made.
+priv fn absorb(mut p: Panel, move actions: Vec<ui.terminal.PaneAction>, user: bool) {
+    for action in move actions {
+        match move action {
+            .SendBytes(bytes) => write(mut p, bytes.view_of())
+            .ResizePty { size, pixels } => { p.resize = .Some((size, pixels)) }
+            .CopyText(text) => { if user || p.program_copy { p.copy = .Some(move text) } }
+            .RequestPaste => { if user { p.wants_paste = true } }
+            .OpenLink(target) => {
+                match move target {
+                    .Url(url) => p.events.push(.OpenUrl { url })
+                    .File { path, line, col } => p.events.push(.OpenFile { path, line, col })
+                }
+            }
+            .Bell => p.events.push(.Bell)
+            .TitleChanged(text) => p.events.push(.Title { text })
+            .CwdChanged(path) => p.events.push(.Folder { path })
+            .OscExt(_) | .TmuxControl(_) => {}
+        }
+    }
+}

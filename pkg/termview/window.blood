@@ -1,0 +1,146 @@
+/// The panel in a window: draw, wakes, font, size, clipboard and pointer.
+namespace suture.termview
+
+/// The system monospace face has no name that gives its bold and italic faces. Each Mac has
+/// them here.
+priv const TERMINAL_FONTS: str = "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/"
+
+/// Draws the panel so that it fills the open container of `v`. `send` makes a message of the
+/// window from each input event; give that event to `Panel.input`.
+pub fn Panel.view<Msg>(p: Panel, mut v: ui.View<Msg>, key: str, send: |move ui.InputEvent| -> Msg) {
+    p.seat.set(v.scope_id().child(key))
+    v.stack(key, ui.Box.fill()) { mut v => ui.terminal.view_pane(p.pane, mut v) }
+    v.on_input({ move ev =>
+        match want(p, ev) {
+            .Send => .Send(send(move ev))
+            .Take => .Take
+            .Pass => .Pass
+        }
+    })
+}
+
+/// Declares the descriptor and the next timer of the panel for this turn. `msg` only wakes the
+/// loop, and the update function can ignore it: `sync` does the work.
+pub fn Panel.watch<WinId, Msg: std.Clone>(p: Panel, mut sh: ui.app.Shell<WinId, Msg>, name: str, move msg: Msg) {
+    if p.fd >= 0 { sh.fd(p.fd, msg.clone()) }
+    if p.deadline_ns() is .Some(at) { sh.at(name, at, move msg) }
+}
+
+/// Brings the panel and its window together. Call it after each `Runner.next`, for each panel,
+/// also for one that is not visible. It returns what happened since the last call.
+pub fn sync<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, win: WinId, mut p: Panel) -> Vec<Event>
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc }
+{
+    if r.find_slot(win) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            let rect = lw.session.scene.rect_of(p.seat.get())
+            // The frame before this call showed the question about an unsafe paste.
+            p.pane.mark_presented()
+            bind_font(mut p, mut lw.sh)
+            if rect is .Some(at) { follow(mut p, at) }
+            clipboard(mut p, lw.sh)
+            p.drain(r.now_ns())
+            clipboard(mut p, lw.sh)
+            pointer(mut p, mut lw.sh, rect)
+            if p.pane.dirty {
+                p.pane.dirty = false
+                lw.session.invalidate()
+            }
+        }
+    }
+    p.take_events()
+}
+
+/// Fits the grid to the region of the panel.
+priv fn follow(mut p: Panel, at: ui.Rect) {
+    let size = ui.Size.new(at.w, at.h)
+    if size == p.size || at.w <= 0.0 || at.h <= 0.0 { return }
+    let first = p.size == ui.Size.new(0.0, 0.0)
+    p.size = size
+    act(mut p, .Resize { width_pt: at.w, height_pt: at.h })
+    if first {
+        // The emulator waits 50 ms for the end of a resize. The first size is not a drag.
+        let actions: Vec<ui.terminal.PaneAction> = []
+        p.pane.tick(p.now_ns + 50_000_000, mut actions)
+        absorb(mut p, move actions, false)
+    }
+}
+
+priv fn clipboard(mut p: Panel, sh: ui.Window) needs { ui.WindowHost } {
+    if p.copy is .Some(text) { let _ = sh.clipboard_write(text) }
+    p.copy = .None
+    if p.wants_paste {
+        p.wants_paste = false
+        if sh.clipboard_read() is .Some(text) { p.paste(text) }
+    }
+}
+
+/// The pointer shape and the place of the input method window.
+priv fn pointer(mut p: Panel, mut sh: ui.Window, rect: Option<ui.Rect>) needs { ui.WindowHost } {
+    let shape: ui.PointerCursor = if !p.pointer_in || rect is .None { .Default } else if p.pane.hover is .Some(_) { .Pointer } else { .Text }
+    if shape != p.cursor {
+        p.cursor = shape
+        let _ = sh.set_cursor(shape)
+    }
+    let ime = ui.ImeCursor.inactive()
+    if p.pane.focused && rect is .Some(at) {
+        // The input method stays on while the cursor is hidden: after a scroll, and in programs
+        // that hide it. Without it, dead keys and composed text do not arrive.
+        if p.pane.snap.cursor is .Visible { row, col, .. } { p.caret = (row, col) }
+        let (row, col) = p.caret
+        let m = p.pane.metrics
+        ime = ui.ImeCursor.at(ui.Rect.new(at.x + m.pad_x + col.to_f32() * m.cell_w, at.y + m.pad_y + row.to_f32() * m.cell_h, m.cell_w, m.cell_h), 0, 0)
+    }
+    if ime != p.ime {
+        p.ime = ime
+        let _ = sh.set_ime_cursor(ime)
+    }
+}
+
+/// Binds the font of the theme and measures one cell. It runs again for a new window, a new
+/// theme and a display with another scale.
+priv fn bind_font(mut p: Panel, mut sh: ui.Window) needs { ui.WindowHost } {
+    let scale: f32 = match sh.window_display() { .Some(d) => d.scale, .None => 2.0 }
+    if p.window == sh.host_handle() && p.scale == scale { return }
+    p.window = sh.host_handle()
+    p.scale = scale
+    let t = p.theme.clone()
+    let slot = t.first_face
+    let named = !t.font.is_empty() && sh.font(slot, t.font, 0)
+    let regular = if named { slot } else { ui.FACE_MONO }
+    let bold: Vec<str> = ["SFMono-Bold", "${TERMINAL_FONTS}SF-Mono-Bold.otf"]
+    let italic: Vec<str> = ["SFMono-RegularItalic", "${TERMINAL_FONTS}SF-Mono-RegularItalic.otf"]
+    let both: Vec<str> = ["SFMono-BoldItalic", "${TERMINAL_FONTS}SF-Mono-BoldItalic.otf"]
+    if named {
+        let post = t.font.replace(" ", "")
+        bold = [t.font.clone()]
+        italic = ["${post}-Italic", "${post}-RegularItalic"]
+        both = ["${post}-BoldItalic"]
+    }
+    p.pane.mono_face = regular
+    p.pane.bold_face = style(mut sh, slot + 1, bold.view_of(), 3, regular, regular)
+    p.pane.italic_face = style(mut sh, slot + 2, italic.view_of(), 0, regular, regular)
+    p.pane.bold_italic_face = style(mut sh, slot + 3, both.view_of(), 0, regular, p.pane.bold_face)
+    let m = ui.terminal.CellMetrics { pad_x: t.pad, pad_y: t.pad, cell_h: t.line_height, scale_factor: scale, ..ui.terminal.CellMetrics.default_mono() }
+    let ten = sh.measure_text("MMMMMMMMMM", t.font_size, regular, "")
+    if ten > 10.0 { m.cell_w = ten / 10.0 }
+    if sh.font_metrics(t.font_size, regular) is .Some(fm) && fm.valid() {
+        m.ascent = fm.ascent
+        m.descent = fm.descent
+        m.cell_h = std.f32.max(t.line_height, std.f32.ceil(fm.ascent + fm.descent))
+    }
+    p.pane.set_metrics(m, t.font_size)
+    p.size = ui.Size.new(0.0, 0.0)
+}
+
+/// Binds the first of `names` that has the width of `regular`, or returns `other`. A face with
+/// another width moves the text out of its cells.
+priv fn style(mut sh: ui.Window, slot: u8, names: [str], weight: u8, regular: u8, other: u8) -> u8 needs { ui.WindowHost } {
+    let want = sh.measure_text("MMMMMMMMMM", 12.0, regular, "")
+    for name in names {
+        if sh.font(slot, name, weight) && std.f32.abs(sh.measure_text("MMMMMMMMMM", 12.0, slot, "") - want) < 0.5 { return slot }
+    }
+    other
+}

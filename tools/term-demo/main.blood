@@ -1,0 +1,154 @@
+/// A window with one terminal panel that fills it. It shows how a window uses
+/// `suture.termview`, and it writes a screenshot of a command with no window on the screen.
+namespace term_demo
+
+priv const USAGE: str = "usage: term-demo [--cwd DIR] [--cmd COMMAND] [--light] [--screenshot PATH]"
+/// A screenshot waits this long after the last output.
+priv const QUIET_NS: u64 = 700_000_000
+/// A screenshot never waits longer than this.
+priv const LONGEST_NS: u64 = 10_000_000_000
+
+priv struct Args {
+    cwd: str = ""
+    cmd: str = ""
+    shot: str = ""
+    light: bool = false
+}
+
+@derive(Eq)
+priv enum Msg {
+    Input { ev: ui.InputEvent }
+    /// The panel has output or a timer. `sync` reads it after the turn.
+    Wake
+}
+
+/// Parses the command line, or returns `.None` if it is wrong.
+priv fn parse(words: [str]) -> Option<Args> {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        if word == "--light" {
+            a.light = true
+            continue
+        }
+        if i == words.len() { return .None }
+        let value = words[i].clone()
+        i += 1
+        if word == "--cwd" { a.cwd = move value }
+        else if word == "--cmd" { a.cmd = move value }
+        else if word == "--screenshot" { a.shot = move value }
+        else { return .None }
+    }
+    .Some(a)
+}
+
+priv fn shell(p: suture.termview.Panel, mut sh: ui.app.Shell<ui.app.Main, Msg>, light: bool) {
+    sh.window_with(ui.app.MAIN, "term-demo", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(860.0, 520.0), min: .Some(ui.Size.new(240.0, 120.0)) }
+        theme: if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    })
+    p.watch(mut sh, "term", Msg.Wake)
+}
+
+priv fn draw(p: suture.termview.Panel, mut v: ui.View<Msg>, bar: bool) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        // The window has no title bar of its own, so its buttons need this room.
+        if bar { v.spacer("bar", .Fill, .Fixed(28.0)) }
+        p.view(mut v, "term", { move ev => Msg.Input { ev } })
+    }
+}
+
+priv fn on(mut p: suture.termview.Panel, move msg: Msg) {
+    match move msg {
+        .Input { ev } => p.input(ev)
+        .Wake => {}
+    }
+}
+
+/// One turn of the loop. False means that the window closed.
+priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut p: suture.termview.Panel, light: bool, bar: bool) -> bool needs { ui.WindowHost } {
+    r.next(
+        mut p,
+        { p, mut sh => { shell(p, mut sh, light) } },
+        { _w, p, mut v => { draw(p, mut v, bar) } },
+        { mut p, move m, mut _c => { on(mut p, move m) } },
+    )
+}
+
+priv fn run_window(mut p: suture.termview.Panel, light: bool) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let focused = false
+    while turn(mut r, mut p, light, true) {
+        if !r.is_open(ui.app.MAIN) { return 2 }
+        if !focused {
+            focused = true
+            let _ = r.send(mut p, ui.app.MAIN, Msg.Wake, { mut p, move _m, mut c => { c.focus(p.id()) } })
+        }
+        for event in suture.termview.sync(mut r, ui.app.MAIN, mut p) {
+            std.sys.Stdio.eprintln("term-demo: ${event}")
+            if event is .Exited { .. } { return 0 }
+        }
+    }
+    0
+}
+
+/// Runs until the output stops, then writes a PNG.
+priv fn run_shot(mut p: suture.termview.Panel, light: bool, path: str) -> u8
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock }
+{
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    let start = std.sys.Clock.now()
+    let last = start
+    let text = ""
+    let ended = false
+    while !ended && turn(mut r, mut p, light, false) {
+        for event in suture.termview.sync(mut r, ui.app.MAIN, mut p) {
+            if event is .Exited { .. } { ended = true }
+        }
+        let now = std.sys.Clock.now()
+        let next = p.text()
+        if next != text {
+            text = move next
+            last = now
+        }
+        if now - start > LONGEST_NS || (!std.text.trim(text).is_empty() && now - last > QUIET_NS) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    for _ in 0..3 {
+        let _ = turn(mut r, mut p, light, false)
+        let _ = suture.termview.sync(mut r, ui.app.MAIN, mut p)
+    }
+    let ok = false
+    let _ = r.with_window(ui.app.MAIN, |mut sh| { ok = sh.screenshot(path) })
+    if ok { return 0 }
+    std.sys.Stdio.eprintln("term-demo: could not write ${path}")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, pty.PtySys, std.os.Libc } {
+        let .Some(a) = parse(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let theme = if a.light { suture.termview.Theme.light() } else { suture.termview.Theme.dark() }
+        let opened = try suture.termview.open(suture.termview.Options { cwd: a.cwd.clone(), command: a.cmd.clone() }, move theme)
+        match move opened {
+            .Ok(p) => {
+                let code = if a.shot.is_empty() { run_window(mut p, a.light) } else { run_shot(mut p, a.light, a.shot) }
+                p.close()
+                code
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("term-demo: could not start the shell: ${err}")
+                1
+            }
+        }
+    }
+}
