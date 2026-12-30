@@ -172,3 +172,10 @@ fn Thread.assistant_tail(mut t: Thread) -> u64 {
     t.messages.push(Message { role: .Assistant })
     n
 }
+
+/// Records that the user answered the pending approval. The turn continues, and the
+/// result of the tool arrives as a later event.
+pub fn Thread.answer_approval(mut t: Thread) {
+    t.approval = .None
+    t.status = .Running
+}

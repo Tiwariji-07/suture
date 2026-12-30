@@ -46,3 +46,12 @@ test "a thread survives a JSON round trip" {
     let back = std.json.decode<Thread>(std.json.encode(t))?
     assert back == t
 }
+
+test "an answered approval lets the turn continue" {
+    let t = Thread.new(1, "demo", .Claude)
+    t.push_user("delete it")
+    t.apply(AgentEvent.ApprovalRequested { approval: Approval { request_id: "r1", tool_id: "t1", title: "rm -rf build" } })
+    t.answer_approval()
+    assert t.approval is .None
+    assert t.status == .Running
+}
