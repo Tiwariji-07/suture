@@ -1,0 +1,99 @@
+namespace suture.diffview
+
+priv const EDIT: str = "--- a/main.ts\n+++ b/main.ts\n@@ -19,4 +29,4 @@\n-one\n-two\n+const a = 1;\n same\n-three\n+four\n+five\n"
+
+test "unified numbers, counts and extension colors" {
+    let files = suture.gitx.parse_diff(EDIT)
+    let f = prepare(files[0], false, 4)
+    assert f.path == "main.ts"
+    assert f.added == 3 && f.deleted == 3
+    assert f.sections[0].pairs.len() == 7
+    assert f.code[0].old == 19 && f.code[0].new == 0
+    assert f.code[2].old == 0 && f.code[2].new == 29
+    assert f.code[3].old == 21 && f.code[3].new == 30
+    assert f.code[2].spans[0].tone == .Keyword
+}
+
+test "unequal edit runs keep gaps on the correct side of context" {
+    let files = suture.gitx.parse_diff(EDIT)
+    let f = prepare(files[0], true, 4)
+    let rows = f.sections[0].pairs
+    assert rows.len() == 5
+    assert rows[0] == Pair { left: .Some(0), right: .Some(2) }
+    assert rows[1] == Pair { left: .Some(1) }
+    assert rows[2] == Pair { left: .Some(3), right: .Some(3) }
+    assert rows[3] == Pair { left: .Some(4), right: .Some(5) }
+    assert rows[4] == Pair { right: .Some(6) }
+}
+
+test "a long untrusted line is bounded and safe at Unicode boundaries" {
+    assert clean("a\t\u{0}\u{1b}\r\n\u{202e}\u{85}x", 80, 4) == "a    ������x"
+    assert clean("🙂🙂🙂", 5, 4) == "🙂🙂…"
+    let text = std.text.repeat("界", 100000)
+    let files = suture.gitx.parse_diff("--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+$text\n")
+    let s = State.new(files, .Inline, ui.Size.new(260.0, 100.0), Theme.dark())
+    assert s.files[0].code[0].text.len() <= 4102
+    assert s.rows.len() > 20 && s.rows.len() < 4096
+    assert s.list.shown().end <= 6
+    s.apply(.Scroll(500000.0))
+    assert s.list.shown().end == s.rows.len()
+}
+
+test "file selection, collapse, resize and metadata-only rows" {
+    let files = suture.gitx.parse_diff("$EDIT\ndiff --git a/image b/image\nBinary files a/image and b/image differ\ndiff --git a/old b/new\nrename from old\nrename to new\n")
+    let s = State.new(files, .Unified, ui.Size.new(850.0, 88.0), Theme.light())
+    assert s.files.len() == 3
+    assert s.files[1].binary && s.files[2].before == "old" && s.files[2].path == "new"
+    assert s.rows[s.files[1].header + 1].body is .Notice
+    assert s.rows[s.files[2].header + 1].body is .Notice
+    s.apply(.Toggle(0))
+    assert s.files[0].closed && s.files[1].header == 1
+    s.apply(.Select(1))
+    assert s.list.shown().anchor == 1
+    s.apply(.Select(0))
+    assert !s.files[0].closed && s.list.offset() == 0
+    s.resize(ui.Size.new(350.0, 160.0))
+    assert sidebar(s) == 0.0
+    s.apply(.Toggle(99))
+    assert s.selected == 0
+}
+
+priv fn panel(s: State, mut v: ui.View<Event>) {
+    draw(mut v, "test", s) { e => e }
+}
+
+priv fn receive(mut s: State, move e: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    s.apply(e)
+    cmds
+}
+
+test "wheel, sticky header click and file list click route to the caller" {
+    let files = suture.gitx.parse_diff("${EDIT}diff --git a/other b/other\nold mode 100644\nnew mode 100755\n")
+    let s = State.new(files, .Split, ui.Size.new(850.0, 110.0), Theme.dark())
+    let w = ui.Scene.open<Event>(256, 850.0, 110.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, panel)
+    w.input_with(mut s, .Wheel { x: 150.0, y: 66.0, dy: 48.0 }, panel, receive)
+    assert s.list.offset() == ui.engine.units(48.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, panel)
+    w.input_with(mut s, .Down { x: 55.0, y: 12.0 }, panel, receive)
+    w.input_with(mut s, .Up { x: 55.0, y: 12.0 }, panel, receive)
+    assert s.files[0].closed
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, panel)
+    w.input_with(mut s, .Down { x: 710.0, y: 74.0 }, panel, receive)
+    w.input_with(mut s, .Up { x: 710.0, y: 74.0 }, panel, receive)
+    assert s.selected == 1
+}
+
+test "empty patches and an inline card can draw in one parent" {
+    let empty = State.new([], .Unified, ui.Size.new(440.0, 88.0), Theme.dark())
+    let card = State.new(suture.gitx.parse_diff(EDIT), .Inline, ui.Size.new(440.0, 88.0), Theme.light())
+    let v = ui.View.new<Event>(256, 440.0, 176.0)
+    v.col("root", ui.Box {}) { mut v =>
+        draw(mut v, "empty", empty) { e => e }
+        draw(mut v, "card", card) { e => e }
+    }
+    v.finish_build()
+    assert v.node_count() > 10
+}

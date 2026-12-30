@@ -1,0 +1,64 @@
+namespace suture.diffview
+
+/// T3 Code's default palettes, diffTheme.css and styledDiffCodeView.css.
+/// Font sizes and distances are in points. The code face must be monospaced.
+pub struct Theme {
+    bg: ui.Color, fg: ui.Color, muted: ui.Color, divider: ui.Color,
+    sidebar: ui.Color, selected: ui.Color, hover: ui.Color, separator: ui.Color,
+    added: ui.Color, deleted: ui.Color, modified: ui.Color,
+    add_bg: ui.Color, del_bg: ui.Color, add_num: ui.Color, del_num: ui.Color,
+    keyword: ui.Color, literal: ui.Color, number: ui.Color, function: ui.Color,
+    type_name: ui.Color, comment: ui.Color, operator: ui.Color,
+    variable: ui.Color, punctuation: ui.Color, constant: ui.Color, parameter: ui.Color,
+    code: ui.Font = ui.Font.sized(13.0, ui.FACE_MONO),
+    label: ui.Font = ui.Font.sized(12.0, ui.FACE_REGULAR),
+    title: ui.Font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    line_h: f32 = 20.0, header_h: f32 = 32.0, separator_h: f32 = 24.0,
+    item_h: f32 = 28.0, sidebar_w: f32 = 254.0, min_body_w: f32 = 390.0,
+    gutter: f32 = 42.0, marker: f32 = 22.0, pad: f32 = 10.0,
+    gap: f32 = 7.0, rule: f32 = 1.0, icon: f32 = 14.0,
+    tab_spaces: u64 = 4,
+    // Advance as a fraction of the font size. Allow room for fallback faces.
+    mono_em: f32 = 0.63, label_em: f32 = 0.59, title_em: f32 = 0.62,
+    chevron_scale: f32 = 0.7, symbol_scale: f32 = 0.85,
+}
+
+priv fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+
+priv fn palette(light: bool) -> Theme {
+    // StyledDiffCodeView uses the canvas as its code background.
+    let bg = rgb(if light { 0xfcfcfc } else { 0x0a0a0a })
+    let fg = rgb(if light { 0x27272a } else { 0xf5f5f5 })
+    // The light fills are the rendered surfaces in readableSyntaxTheme.test.ts.
+    let add_bg = if light { rgb(0xecf9f4) } else { ui.Color.over_srgb(bg, rgb(0x00bc7d), 0.14) }
+    let del_bg = if light { rgb(0xfef0f0) } else { ui.Color.over_srgb(bg, rgb(0xfb414a), 0.14) }
+    Theme {
+        bg, fg, muted: rgb(if light { 0x71717b } else { 0x999999 }),
+        sidebar: rgb(if light { 0xfafafa } else { 0x000000 }),
+        selected: ui.Color.over_srgb(bg, fg, 0.10),
+        hover: ui.Color.over_srgb(bg, fg, 0.06),
+        divider: ui.Color.over_srgb(bg, fg, 0.12),
+        separator: ui.Color.over_srgb(bg, fg, 0.03),
+        added: rgb(if light { 0x007a55 } else { 0x00d492 }),
+        deleted: rgb(if light { 0xc10007 } else { 0xff6467 }),
+        modified: rgb(if light { 0x1b4ed8 } else { 0x72a1df }),
+        add_bg, del_bg,
+        add_num: ui.Color.over_srgb(add_bg, rgb(0x00bc7d), 0.06),
+        del_num: ui.Color.over_srgb(del_bg, rgb(0xfb414a), 0.06),
+        // Pierre dark and the contrast-adjusted t3-light syntax palette.
+        keyword: rgb(if light { 0xb12251 } else { 0xff678d }),
+        literal: rgb(if light { 0x106a2b } else { 0x5ecc71 }),
+        number: rgb(if light { 0x0b5267 } else { 0x68cdf2 }),
+        function: rgb(if light { 0x693acf } else { 0x9d6afb }),
+        type_name: rgb(if light { 0x912ba7 } else { 0xd568ea }),
+        comment: rgb(if light { 0x5c5c5c } else { 0x919191 }),
+        operator: rgb(if light { 0x0b5267 } else { 0x08c0ef }),
+        variable: rgb(if light { 0x8f4e17 } else { 0xffa359 }),
+        punctuation: rgb(if light { 0x4b4b4b } else { 0x8a8a8a }),
+        constant: rgb(if light { 0x735b02 } else { 0xffd452 }),
+        parameter: rgb(if light { 0x4b4b4b } else { 0xa3a3a3 }),
+    }
+}
+
+pub fn Theme.dark() -> Theme { palette(false) }
+pub fn Theme.light() -> Theme { palette(true) }

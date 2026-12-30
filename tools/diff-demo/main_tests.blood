@@ -1,0 +1,28 @@
+namespace diff_demo
+
+test "demo flags and invalid inputs" {
+    let .Some(a) = parse(["--split", "--repo", "my folder", "--base", "HEAD", "--light", "--screenshot", "out.png"]) else { assert false; return }
+    assert a.repo == "my folder" && a.base == "HEAD" && a.shot == "out.png"
+    assert a.split && a.light && !a.bench
+    assert parse(["--repo", "."]) is .None
+    assert parse(["--screenshot", "--light"]) is .None
+    assert parse(["--bench", "--repo", ".", "--base", "main"]) is .None
+}
+
+test "sample covers every status, mode, binary and end of file" {
+    let f = suture.gitx.parse_diff(SAMPLE)
+    assert f.len() == 6
+    assert f[0].status == .Changed && f[0].hunks.len() == 2
+    assert f[1].status == .Added && f[2].status == .Deleted
+    assert f[2].hunks[0].lines[0].no_newline
+    assert f[3].status == .Renamed && f[4].binary
+    assert f[5].hunks.is_empty() && !f[5].binary
+}
+
+test "benchmark has two hundred files and twenty thousand patch lines" {
+    let files = suture.gitx.parse_diff(stress())
+    assert files.len() == 200
+    for f in files {
+        assert f.hunks.len() == 1 && f.hunks[0].lines.len() == 100
+    }
+}

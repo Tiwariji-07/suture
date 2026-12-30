@@ -1,0 +1,211 @@
+namespace suture.diffview
+
+priv fn tone(t: Theme, kind: syntax.Tone) -> ui.Color {
+    match kind {
+        .Keyword => t.keyword,
+        .Operator => t.operator,
+        .Variable | .Property => t.variable,
+        .Constant => t.constant,
+        .Parameter => t.parameter,
+        .Punctuation => t.punctuation,
+        .StringLit => t.literal,
+        .Comment => t.comment,
+        .Type => t.type_name,
+        .Number | .Info => t.number,
+        .Function => t.function,
+        .Addition => t.added,
+        .Deletion => t.deleted,
+        _ => t.fg,
+    }
+}
+
+priv fn ink<Msg>(mut v: ui.View<Msg>, color: ui.Color, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font })
+}
+
+priv fn rule<Msg>(mut v: ui.View<Msg>, t: Theme) {
+    v.rect("rule", ui.Box { w: .Fixed(t.rule), h: .Fill, style: v.style(ui.Style { bg: .Some(t.divider) }) })
+}
+
+priv fn number<Msg>(mut v: ui.View<Msg>, key: str, n: u64, t: Theme, color: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(color), font: t.code, text_align: .Some(.Right) })
+    v.text_box(key, if n == 0 { "" } else { "$n" }, .Fixed(t.gutter), .Fixed(t.line_h), style)
+}
+
+priv fn code<Msg>(mut v: ui.View<Msg>, line: Code, p: Piece, t: Theme) {
+    for span in line.spans {
+        if span.end <= p.start { continue }
+        if span.start >= p.end { break }
+        let start = std.num.max(span.start, p.start)
+        let end = std.num.min(span.end, p.end)
+        if start < end {
+            v.label_styled(line.text[start..end], ink(mut v, tone(t, span.tone), t.code))
+        }
+    }
+}
+
+priv fn cell<Msg>(mut v: ui.View<Msg>, key: str, f: File, part: Option<Piece>, split: bool, right: bool, t: Theme) {
+    let .Some(p) = part else {
+        v.rect(key, ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.separator) }) })
+        return
+    }
+    let line = f.code[p.index]
+    let (bg, gutter, mark, color) = match line.kind {
+        .Context => (t.bg, t.bg, " ", t.muted),
+        .Added => (t.add_bg, t.add_num, "+", t.added),
+        .Deleted => (t.del_bg, t.del_num, "−", t.deleted),
+    }
+    let fg = if line.kind == .Context { t.muted } else { t.fg }
+    let frame = v.style(ui.Style { bg: .Some(bg), clip_children: true })
+    v.row(key, ui.Box { h: .Fill, align: .Center, style: frame }) { mut v =>
+        let strip = v.style(ui.Style { bg: .Some(gutter) })
+        v.row("numbers", ui.Box { w: .Hug, h: .Fill, align: .Center, style: strip }) { mut v =>
+            if !right { number(mut v, "old", if p.start == 0 { line.old } else { 0 }, t, fg) }
+            if !split || right { number(mut v, "new", if p.start == 0 { line.new } else { 0 }, t, fg) }
+            v.spacer("pad", .Fixed(t.gap), .Fill)
+        }
+        let sign = v.style(ui.Style { color: .Some(color), font: t.code, text_align: .Some(.Center) })
+        v.text_box("sign", if p.start == 0 { mark } else { "" }, .Fixed(t.marker), .Fixed(t.line_h), sign)
+        code(mut v, line, p, t)
+    }
+}
+
+priv fn status(f: File, t: Theme) -> (str, str, ui.Color) {
+    match f.status {
+        .Added => ("Added", "plus.square", t.added),
+        .Deleted => ("Deleted", "minus.square", t.deleted),
+        .Changed => ("Changed", "pencil", t.modified),
+        .Renamed => ("Renamed", "arrow.right", t.modified),
+    }
+}
+
+priv fn counts<Msg>(mut v: ui.View<Msg>, f: File, t: Theme) {
+    v.text("added", "+${f.added}", ink(mut v, t.added, t.title))
+    v.text("deleted", "−${f.deleted}", ink(mut v, t.deleted, t.title))
+}
+
+priv fn heading<Msg>(mut v: ui.View<Msg>, s: State, i: u64, pinned: bool, move msg: Msg) {
+    let f = s.files[i]
+    let t = s.theme
+    let (label, symbol, color) = status(f, t)
+    let style = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.hover), clip_children: true })
+    let box = ui.Box { h: .Fixed(t.header_h), gap: t.gap, align: .Center, style }.with_pad_xy(t.pad, 0.0)
+    v.row_at(if pinned { "pin" } else { "file" }, i, box) { mut v =>
+        v.system_symbol("toggle", if f.closed { "chevron.right" } else { "chevron.down" },
+            t.icon, t.icon * t.chevron_scale, 1, .Color(t.muted))
+        v.system_symbol("status", symbol, t.icon, t.icon * t.symbol_scale, 1, .Color(color))
+        let room = s.size.w - sidebar(s) - t.pad * 2.0 - t.icon * 2.0 - t.gap * 6.0
+        let available = std.num.max(4u64, (room / (t.title.effective_pt() * t.title_em)).to_u64().saturating_sub(18))
+        let path = if f.status == .Renamed {
+            let n = available.saturating_sub(3) / 2
+            "${ui.tokens.fit(f.before, n, .Middle)} → ${ui.tokens.fit(f.path, n, .Middle)}"
+        } else { ui.tokens.fit(f.path, available, .Middle) }
+        v.text("path", path, ink(mut v, t.fg, t.title))
+        v.text("status-name", label, ink(mut v, t.muted, t.label))
+        v.spacer("fill", .Fill, .Fill)
+        counts(mut v, f, t)
+    }
+    v.on_click(move msg)
+}
+
+priv fn detail<Msg>(mut v: ui.View<Msg>, s: State, row: Row, ix: u64) {
+    let f = s.files[row.file]
+    let t = s.theme
+    let split = s.layout == .Split
+    let h = row_height(t, row.body)
+    if row.body is .Line { left, right } {
+        v.row_ix(ix, ui.Box { h: .Fixed(h) }) { mut v =>
+            cell(mut v, "left", f, left, split, false, t)
+            if split {
+                rule(mut v, t)
+                cell(mut v, "right", f, right, split, true, t)
+            }
+        }
+        return
+    }
+    let style = v.style(ui.Style { bg: .Some(t.separator), clip_children: true })
+    v.row_ix(ix, ui.Box { h: .Fixed(h), align: .Center, style }.with_pad_xy(t.pad, 0.0)) { mut v =>
+        let label = match row.body {
+            .Hunk(j) => f.sections[j].title.clone(),
+            .Eof => "No newline at end of file",
+            _ => if f.binary { "Binary file" } else { "No text changes" },
+        }
+        v.text_box("info", label, .Fill, .Fixed(h), ink(mut v, t.muted, t.label))
+    }
+}
+
+priv fn wheel<Msg>(mut v: ui.View<Msg>, list: ui.VList, files: bool, send: Event -> Msg) {
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        if e.kind is .Wheel { dy, .. } {
+            let at = list.offset()
+            if (dy < 0.0 && at > 0) || (dy > 0.0 && at + list.view < list.rows.total()) {
+                .Send(send(if files { .ScrollFiles(dy) } else { .Scroll(dy) }))
+            } else { .Pass }
+        } else { .Pass }
+    }
+}
+
+priv fn explorer<Msg>(mut v: ui.View<Msg>, s: State, send: Event -> Msg) {
+    let t = s.theme
+    let bg = v.style(ui.Style { bg: .Some(t.sidebar), clip_children: true })
+    v.col("files", ui.Box { w: .Fixed(t.sidebar_w - t.rule), h: .Fill, style: bg }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(t.header_h), align: .Center, gap: t.gap }.with_pad_xy(t.pad, 0.0)) { mut v =>
+            v.text("title", "Files changed", ink(mut v, t.fg, t.title))
+            v.text("n", "${s.files.len()}", ink(mut v, t.muted, t.label))
+        }
+        let at = s.tree.shown()
+        v.list("paths", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                let f = s.files[i]
+                let (_, symbol, color) = status(f, t)
+                let style = v.style(ui.Style { hover_bg: .Some(t.hover),
+                    bg: .Some(if s.selected == i { t.selected } else { t.sidebar }) })
+                v.row_ix(i, ui.Box { h: .Fixed(t.item_h), gap: t.gap, align: .Center, style }.with_pad_xy(t.pad, 0.0)) { mut v =>
+                    v.system_symbol("status", symbol, t.icon, t.icon * t.symbol_scale, 1, .Color(color))
+                    let n = ((t.sidebar_w - t.pad * 2.0 - t.icon - t.gap * 3.0) / (t.label.effective_pt() * t.label_em)).to_u64()
+                    v.text_box("path", ui.tokens.fit(f.path, n.saturating_sub(7), .Middle), .Fill, .Hug, ink(mut v, t.fg, t.label))
+                    counts(mut v, f, t)
+                }
+                v.on_click(send(.Select(i)))
+            }
+        }
+        wheel(mut v, s.tree, true, send)
+    }
+}
+
+/// Use a stable key unique within the parent. Map events into the caller's Msg.
+pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, s: State, send: Event -> Msg) {
+    let t = s.theme
+    let frame = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+    let height = if s.layout == .Inline {
+        let content = ui.engine.points(s.list.rows.total())
+        std.num.min(s.size.h, std.num.max(t.header_h, content))
+    } else { s.size.h }
+    v.row(key, ui.Box { h: .Fixed(height), style: frame }) { mut v =>
+        if s.files.is_empty() {
+            v.row("empty", ui.Box { h: .Fixed(t.header_h), align: .Center }.with_pad_xy(t.pad, 0.0)) { mut v =>
+                v.text("message", "No changes", ink(mut v, t.muted, t.label))
+            }
+        } else {
+            let at = s.list.shown()
+            // At the start of a file its real header is already in place.
+            if at.sticky is .Some(pin) && pin.row == at.anchor && at.top == 0.0 { at.sticky = .None }
+            v.list("diff", ui.Box { h: .Fill }, at) { mut v =>
+                for i in at.first..at.end {
+                    let row = s.rows[i]
+                    if row.body is .Header { heading(mut v, s, row.file, false, send(.Toggle(row.file))) }
+                    else { detail(mut v, s, row, i) }
+                }
+                if at.sticky is .Some(pin) {
+                    let file = s.rows[pin.row].file
+                    heading(mut v, s, file, true, send(.Toggle(file)))
+                }
+            }
+            wheel(mut v, s.list, false, send)
+            if sidebar(s) > 0.0 {
+                rule(mut v, t)
+                explorer(mut v, s, send)
+            }
+        }
+    }
+}

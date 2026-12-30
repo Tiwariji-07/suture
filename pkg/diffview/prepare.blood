@@ -1,0 +1,102 @@
+namespace suture.diffview
+
+// Limit work before lexing, shaping or wrapping, without splitting UTF-8.
+priv fn clean(raw: str, limit: u64, tabs: u64) -> str {
+    let out = std.text.with_capacity(std.num.min(raw.len(), limit))
+    for c in raw.chars() {
+        if out.len() >= limit {
+            out.push("…")
+            break
+        }
+        if c == 9 {
+            for _ in 0..std.num.clamp(tabs, 1u64, 16u64) { out.push(" ") }
+        } else if ui.tokens.is_hidden_or_control(c) {
+            out.push("�")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv struct Code {
+    text: str, spans: Vec<syntax.Span>, kind: suture.gitx.LineKind,
+    old: u64, new: u64, eof: bool,
+}
+
+// The indices refer to the file's code vector. A gap differs from a blank line.
+@derive(Copy, Eq)
+priv struct Pair { left: Option<u64> = .None, right: Option<u64> = .None }
+
+priv struct Section { title: str, pairs: Vec<Pair> = [] }
+
+priv struct File {
+    path: str, before: str, status: suture.gitx.Status, binary: bool,
+    added: u64 = 0, deleted: u64 = 0, closed: bool = false,
+    code: Vec<Code> = [], sections: Vec<Section> = [],
+    header: u64 = 0,
+}
+
+// Pair the two ordered sequences within each edit. Never cross context or a hunk.
+priv fn pairs(lines: Vec<suture.gitx.Line>, base: u64, split: bool) -> Vec<Pair> {
+    let result: Vec<Pair> = []
+    let i = 0u64
+    while i < lines.len() {
+        if !split || lines[i].kind == .Context {
+            result.push(Pair { left: .Some(base + i), right: if split { .Some(base + i) } else { .None } })
+            i += 1
+            continue
+        }
+        let start = i
+        while i < lines.len() && lines[i].kind == .Deleted { i += 1 }
+        let middle = i
+        while i < lines.len() && lines[i].kind == .Added { i += 1 }
+        for j in 0..std.num.max(middle - start, i - middle) {
+            result.push(Pair {
+                left: if j < middle - start { .Some(base + start + j) } else { .None },
+                right: if j < i - middle { .Some(base + middle + j) } else { .None },
+            })
+        }
+    }
+    result
+}
+
+priv fn prepare(src: suture.gitx.DiffFile, split: bool, tabs: u64) -> File {
+    let before = clean(src.old_path, 512, tabs)
+    let path = if !src.new_path.is_empty() { clean(src.new_path, 512, tabs) }
+        else if !before.is_empty() { before.clone() } else { "Untitled" }
+    let f = File { before, path, status: src.status, binary: src.binary }
+    if f.binary { return f }
+    let ext = std.path.extension_in(.Posix, f.path) ?? ""
+    let old_ext = std.path.extension_in(.Posix, f.before) ?? ext.clone()
+    for h in src.hunks {
+        if h.lines.is_empty() { continue }
+        f.sections.push(Section { title: clean(h.header, 512, tabs),
+            pairs: pairs(h.lines, f.code.len(), split) })
+        // Context advances both lexers. Removed comments cannot affect added code.
+        let old_lexer = syntax.start(old_ext)
+        let new_lexer = syntax.start(ext)
+        let scratch: Vec<syntax.Span> = []
+        for line in h.lines {
+            let text = clean(line.text, 4096, tabs)
+            let spans: Vec<syntax.Span> = []
+            match line.kind {
+                .Added => {
+                    f.added += 1
+                    syntax.lex_line(mut new_lexer, text, mut spans)
+                }
+                .Deleted => {
+                    f.deleted += 1
+                    syntax.lex_line(mut old_lexer, text, mut spans)
+                }
+                .Context => {
+                    syntax.lex_line(mut old_lexer, text, mut scratch)
+                    syntax.lex_line(mut new_lexer, text, mut spans)
+                }
+            }
+            f.code.push(Code { text, spans, kind: line.kind, old: line.old_line,
+                new: line.new_line, eof: line.no_newline })
+        }
+    }
+    f
+}

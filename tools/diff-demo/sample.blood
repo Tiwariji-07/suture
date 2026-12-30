@@ -1,0 +1,58 @@
+namespace diff_demo
+
+priv const SAMPLE: str = r#"diff --git a/src/retry.ts b/src/retry.ts
+--- a/src/retry.ts
++++ b/src/retry.ts
+@@ -7,6 +7,8 @@ export function delay
+ export function delay(attempt: number) {
+-	const step = 200;
+-	return attempt * step;
++	const step = 250;
++	const maxDelay = 5000;
++	// Cap the wait between attempts.
++	return Math.min(maxDelay, step * 2 ** attempt);
+ }
+ // Retry policy
+ export const retries = 3;
+@@ -32,2 +34,2 @@ export function report
+-	log("Retrying");
++	log("The connection was interrupted. The next attempt will start after the current request has finished and the queue is empty.");
+ }
+diff --git a/tests/test_retry.py b/tests/test_retry.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_retry.py
+@@ -0,0 +1,4 @@
++from client import delay
++
++def test_backoff():
++    assert delay(9) == 5000
+diff --git a/config/timeout.json b/config/timeout.json
+deleted file mode 100644
+--- a/config/timeout.json
++++ /dev/null
+@@ -1 +0,0 @@
+-{"timeout": 200}
+\ No newline at end of file
+diff --git a/docs/timing.md b/docs/retries.md
+similarity index 100%
+rename from docs/timing.md
+rename to docs/retries.md
+diff --git a/assets/diagram.png b/assets/diagram.png
+Binary files a/assets/diagram.png and b/assets/diagram.png differ
+diff --git a/scripts/check.sh b/scripts/check.sh
+old mode 100644
+new mode 100755
+"#
+
+priv fn stress() -> str {
+    let patch = ""
+    for i in 0..200u64 {
+        let path = "src/module_$i.ts"
+        patch.push("diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n@@ -1,75 +1,75 @@\n")
+        for j in 0..25u64 {
+            patch.push(" export function retry_$j() {\n-    return $j;\n+    return $i + $j;\n }\n")
+        }
+    }
+    patch
+}

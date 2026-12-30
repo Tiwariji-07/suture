@@ -1,0 +1,137 @@
+namespace diff_demo
+
+priv const USAGE: str = "Usage: diff-demo [--repo DIR --base REF | --bench] [--split] [--light] [--screenshot PATH]"
+priv struct Args {
+    repo: str = "", base: str = "", shot: str = "",
+    split: bool = false, light: bool = false, bench: bool = false,
+}
+
+priv fn parse(words: Vec<str>) -> Option<Args> {
+    let a = Args {}
+    let i = 0u64
+    while i < words.len() {
+        let key = words[i]
+        i += 1
+        match key {
+            "--light" => a.light = true,
+            "--split" => a.split = true,
+            "--bench" => a.bench = true,
+            "--repo" | "--base" | "--screenshot" => {
+                if i >= words.len() || words[i].is_empty() || words[i].starts_with("--") { return .None }
+                if key == "--repo" { a.repo = words[i].clone() }
+                else if key == "--base" { a.base = words[i].clone() }
+                else { a.shot = words[i].clone() }
+                i += 1
+            }
+            _ => return .None,
+        }
+    }
+    if a.repo.is_empty() != a.base.is_empty() || (a.bench && !a.repo.is_empty()) { return .None }
+    .Some(a)
+}
+
+@derive(Copy)
+priv enum Msg { Diff(suture.diffview.Event), Resize(ui.Size) }
+
+priv fn draw(_id: ui.app.Main, s: suture.diffview.State, mut v: ui.View<Msg>) {
+    suture.diffview.draw(mut v, "changes", s) { e => Msg.Diff(e) }
+}
+
+priv fn on(mut s: suture.diffview.State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Diff(e) => s.apply(e),
+        .Resize(size) => s.resize(size),
+    }
+}
+
+priv fn step(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: suture.diffview.State, size: ui.Size, light: bool) -> bool
+    needs { ui.WindowHost } {
+    r.next(mut s, { _state, mut sh =>
+        sh.window_with(ui.app.MAIN, "Suture · Changes", ui.app.WindowSpec {
+            kind: .Standard { initial_size: size, min: .Some(ui.Size.new(460.0, 220.0)) },
+            theme: if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark },
+            capacity: 2048,
+        })
+        sh.on_change { info => Msg.Resize(ui.Size.new(info.w, info.h)) }
+    }, draw, on)
+}
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 2) }
+
+priv fn bench(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: suture.diffview.State, size: ui.Size, light: bool)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let samples: Vec<u64> = []
+    let total = 0u64
+    for _ in 0..100u64 {
+        let start = std.sys.Clock.now()
+        let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+        let leased = r.take_slot(ix)
+        if move leased is .Some(window) {
+            defer r.restore_slot(ix, move window)
+            window.session.scene.input_with(mut s, .Wheel { x: 150.0, y: 230.0, dy: 117.0 },
+                { state, mut v => draw(ui.app.MAIN, state, mut v) },
+                { mut state, move m, move cmds => {
+                    on(mut state, move m, mut cmds)
+                    move cmds
+                } })
+        }
+        let _ = step(mut r, mut s, size, light)
+        let elapsed = std.sys.Clock.now() - start
+        samples.push(elapsed)
+        total += elapsed
+    }
+    samples.sort()
+    let report = "200 files, 20000 lines, 100 scrolling frames at 2x, mean ${ms(total / samples.len())} ms, p50 ${ms(samples[49])} ms, p95 ${ms(samples[94])} ms, max ${ms(samples[99])} ms\n"
+    std.sys.Stdio.write_out(report) catch { e => std.sys.Stdio.eprintln("$e") }
+}
+
+priv fn run(files: Vec<suture.gitx.DiffFile>, a: Args) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let size = ui.Size.new(1120.0, 800.0)
+    let theme = if a.light { suture.diffview.Theme.light() } else { suture.diffview.Theme.dark() }
+    let layout = if a.split { suture.diffview.Layout.Split } else { suture.diffview.Layout.Unified }
+    let s = suture.diffview.State.new(files, layout, size, theme)
+    let offscreen = a.bench || !a.shot.is_empty()
+    let r = if offscreen { ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x) }
+        else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    if offscreen {
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+    }
+    if !step(mut r, mut s, size, a.light) || !r.is_open(ui.app.MAIN) {
+        std.sys.Stdio.eprintln("diff-demo: Cannot open the window.")
+        return 2
+    }
+    if !offscreen {
+        while step(mut r, mut s, size, a.light) {}
+        return 0
+    }
+    for _ in 0..5u64 { let _ = step(mut r, mut s, size, a.light) }
+    if !a.shot.is_empty() {
+        let ok = false
+        let _ = r.with_window(ui.app.MAIN) { mut w => ok = w.screenshot(a.shot) }
+        if !ok {
+            std.sys.Stdio.eprintln("diff-demo: Cannot write ${a.shot}")
+            return 1
+        }
+    }
+    if a.bench { bench(mut r, mut s, size, a.light) }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let words = std.os.args()
+        if words.len() == 1 && words[0] == "--help" { std.sys.Stdio.eprintln(USAGE); return 0 }
+        let .Some(a) = parse(words) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let patch = if a.bench { stress() }
+            else if a.repo.is_empty() { SAMPLE }
+            else {
+                suture.gitx.worktree_diff(a.repo, a.base) catch { e => {
+                    std.sys.Stdio.eprintln("diff-demo: ${e.message}")
+                    return 1
+                } }
+            }
+        run(suture.gitx.parse_diff(patch), a)
+    }
+}

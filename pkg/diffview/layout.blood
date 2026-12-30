@@ -1,0 +1,149 @@
+namespace suture.diffview
+
+/// Inline uses unified rows, has no file list and shrinks to the content height.
+@derive(Copy, Eq)
+pub enum Layout { Unified, Split, Inline }
+
+/// The caller maps these events to its own messages. File indices start at zero.
+@derive(Copy, Eq)
+pub enum Event { Toggle(u64), Select(u64), Scroll(f32), ScrollFiles(f32) }
+
+@derive(Copy)
+priv struct Piece { index: u64, start: u64, end: u64 }
+
+@derive(Copy)
+priv enum Body {
+    Header, Hunk(u64), Notice, Eof,
+    Line { left: Option<Piece>, right: Option<Piece> },
+}
+
+priv struct Row { file: u64, body: Body }
+
+/// Keep this value on the window loop. No diff parsing or lexing in draw().
+pub struct State {
+    priv theme: Theme, priv layout: Layout, priv size: ui.Size,
+    priv files: Vec<File>, priv rows: Vec<Row> = [],
+    priv list: ui.VList, priv tree: ui.VList,
+    priv selected: u64 = 0,
+}
+
+priv fn sidebar(s: State) -> f32 {
+    if s.layout == .Inline || s.size.w < s.theme.sidebar_w + s.theme.min_body_w { 0.0 }
+    else { s.theme.sidebar_w }
+}
+
+priv fn columns(s: State) -> u64 {
+    let t = s.theme
+    let w = s.size.w - sidebar(s)
+    let room = if s.layout == .Split { (w - t.rule) * 0.5 - t.gutter } else { w - t.gutter * 2.0 }
+    std.num.max(2u64, ((room - t.marker - t.gap - t.pad) / (t.code.effective_pt() * t.mono_em)).to_u64())
+}
+
+priv fn piece(f: File, ix: Option<u64>, mut pos: u64, cols: u64) -> Option<Piece> {
+    let index = ix?
+    let text = f.code[index].text
+    if pos > 0 && pos >= text.len() { return .None }
+    let start = pos
+    if text.len() - start <= cols {
+        pos = text.len() + 1
+        return .Some(Piece { index, start, end: text.len() })
+    }
+    let br = ui.tokens.wrap_break(text, start, text.len(), cols)
+    pos = br.next
+    .Some(Piece { index, start, end: br.end })
+}
+
+priv fn eof(f: File, ix: Option<u64>) -> bool {
+    if ix is .Some(i) { return f.code[i].eof }
+    false
+}
+
+priv fn file_rows(mut rows: Vec<Row>, file: u64, f: File, cols: u64) {
+    rows.push(Row { file, body: .Header })
+    if f.closed { return }
+    if f.sections.is_empty() {
+        rows.push(Row { file, body: .Notice })
+        return
+    }
+    for h in 0..f.sections.len() {
+        rows.push(Row { file, body: .Hunk(h) })
+        for p in f.sections[h].pairs {
+            let a = 0u64
+            let b = 0u64
+            while true {
+                let left = piece(f, p.left, mut a, cols)
+                let right = piece(f, p.right, mut b, cols)
+                if left is .None && right is .None { break }
+                rows.push(Row { file, body: .Line { left, right } })
+            }
+            if eof(f, p.left) || eof(f, p.right) { rows.push(Row { file, body: .Eof }) }
+        }
+    }
+}
+
+priv fn row_height(t: Theme, body: Body) -> f32 {
+    match body {
+        .Header => t.header_h,
+        .Line { .. } => t.line_h,
+        _ => t.separator_h,
+    }
+}
+
+priv fn empty_list() -> ui.VList { ui.VList.from(0, 0, [], [], 0.0, 0.0) }
+
+priv fn reflow(mut s: State) {
+    let cols = columns(s)
+    let offset = s.list.offset()
+    s.rows.clear()
+    for i in 0..s.files.len() {
+        s.files[i].header = s.rows.len()
+        file_rows(mut s.rows, i, s.files[i], cols)
+    }
+    let heights = [ui.engine.units(row_height(s.theme, r.body)) for r in s.rows]
+    let heads = [r.body is .Header for r in s.rows]
+    s.list = ui.VList.from(s.rows.len(), 0, heights, heads, s.size.h, 0.0)
+    let _ = s.list.scroll_to(offset)
+}
+
+/// Prepare the full patch once. Use a one-file vector for a tool card.
+pub fn State.new(files: Vec<suture.gitx.DiffFile>, layout: Layout, size: ui.Size, theme: Theme) -> State {
+    let prepared = [prepare(f, layout == .Split, theme.tab_spaces) for f in files]
+    let n = files.len()
+    let tree = ui.VList.from(n, 0, Vec.filled(n, ui.engine.units(theme.item_h)),
+        Vec.filled(n, false), size.h - theme.header_h, 0.0)
+    let s = State { files: prepared, layout, theme: theme.clone(), size, list: empty_list(), tree }
+    reflow(mut s)
+    s
+}
+
+/// Call when the host changes the available area. Preserve scroll offsets.
+pub fn State.resize(mut s: State, size: ui.Size) {
+    if s.size == size { return }
+    let old_cols = columns(s)
+    s.size = size
+    s.tree.view = ui.engine.height_units(size.h - s.theme.header_h)
+    let _ = s.tree.scroll_to(s.tree.offset())
+    if columns(s) != old_cols { reflow(mut s) }
+    else {
+        s.list.view = ui.engine.height_units(size.h)
+        let _ = s.list.scroll_to(s.list.offset())
+    }
+}
+
+/// Handle a view event. Selecting a closed file also opens it.
+pub fn State.apply(mut s: State, event: Event) {
+    match event {
+        .Scroll(dy) => { let _ = s.list.scroll_by(dy) }
+        .ScrollFiles(dy) => { let _ = s.tree.scroll_by(dy) }
+        .Toggle(i) | .Select(i) => {
+            if i >= s.files.len() { return }
+            s.selected = i
+            if event is .Toggle(_) || s.files[i].closed {
+                s.files[i].closed = !s.files[i].closed
+                reflow(mut s)
+            }
+            let top = s.list.rows.top(s.files[i].header)
+            if event is .Select(_) || top < s.list.offset() { let _ = s.list.scroll_to(top) }
+        }
+    }
+}
