@@ -1,0 +1,7 @@
+Package {
+    name: "suture.store"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env]
+    deps: [Dep { name: "suture.model" }]
+}

@@ -1,0 +1,58 @@
+namespace suture.gitx
+
+test "plain patches preserve hunk headers, line numbers and signs in content" {
+    let text = "--- a/one\told\n+++ b/one\tnew\n@@ -3,2 +5,2 @@ section\n keep\n--- text\n+++ more\n@@ -10 +12 @@\n-old\n+new\n--- /dev/null\n+++ two\n@@ -0,0 +1 @@\n+start"
+    let files = parse_diff(text)
+    assert files.len() == 2
+    assert files[0].old_path == "one"
+    assert files[0].new_path == "one"
+    assert files[0].hunks.len() == 2
+    let hunk = files[0].hunks[0]
+    assert hunk.header == "@@ -3,2 +5,2 @@ section"
+    assert hunk.old_start == 3
+    assert hunk.new_start == 5
+    assert hunk.lines[0].old_line == 3 && hunk.lines[0].new_line == 5
+    assert hunk.lines[1].old_line == 4 && hunk.lines[1].new_line == 0
+    assert hunk.lines[1].text == "-- text"
+    assert hunk.lines[2].old_line == 0 && hunk.lines[2].new_line == 6
+    assert hunk.lines[2].text == "++ more"
+    assert files[0].hunks[1].lines[0].old_line == 10
+    assert files[1].new_path == "two"
+    assert files[1].status == .Added
+}
+
+test "bare tool hunks and missing newline markers on both sides" {
+    let files = parse_diff("@@ -1 +1 @@\r\n-old\r\n\\ No newline at end of file\r\n+new\r\n\\ No newline at end of file")
+    assert files.len() == 1
+    let hunk = files[0].hunks[0]
+    assert hunk.header == "@@ -1 +1 @@"
+    assert hunk.lines.len() == 2
+    assert hunk.lines[0].no_newline && hunk.lines[1].no_newline
+    assert parse_diff("").len() == 0
+    assert parse_diff("a message\n@@ malformed\n").len() == 0
+}
+
+test "quoted UTF-8 and binary paths without text hunks" {
+    let files = parse_diff("diff --git \"a/\\303\\251\" \"b/\\303\\251\"\nBinary files a/x and b/x differ\n")
+    assert files[0].old_path == "é"
+    assert files[0].new_path == "é"
+    assert files[0].binary
+    let bare = parse_diff("Binary files /dev/null and b/logo.png differ\n")
+    assert bare[0].new_path == "logo.png"
+    assert bare[0].status == .Added
+    let spaced = parse_diff("diff --git a/f b/foo b/f b/foo\nold mode 100644\nnew mode 100755\n")
+    assert spaced[0].old_path == "f b/foo"
+    assert spaced[0].new_path == "f b/foo"
+}
+
+test "a plain directory name is distinct from paired Git prefixes" {
+    let plain = parse_diff("--- a/file\n+++ a/file\n@@ -1 +1 @@\n-old\n+new\n")
+    assert plain[0].old_path == "a/file"
+    assert plain[0].new_path == "a/file"
+    assert plain[0].status == .Changed
+    let quoted = parse_diff("diff --git \"a/path b/x\\t\" \"b/path b/x\\t\"\nnew file mode 100644\n")
+    assert quoted[0].new_path == "path b/x\t"
+    let renamed = parse_diff("diff --git a/a/x b/b/y\nrename from a/x\nrename to b/y\n")
+    assert renamed[0].old_path == "a/x"
+    assert renamed[0].new_path == "b/y"
+}

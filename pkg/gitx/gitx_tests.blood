@@ -1,0 +1,160 @@
+namespace suture.gitx
+
+priv fn init_repo(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let _ = git(root, ["config", "core.hooksPath", "/dev/null"])?
+    std.sys.write_text("$root/edit", "keep\nold\n")?
+    std.sys.write_text("$root/remove", "remove\n")?
+    std.sys.write_text("$root/old name", "move\n")?
+    std.sys.write_text("$root/.gitignore", "ignored\n")?
+    let _ = git(root, ["add", "--", "."])?
+    let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test.invalid", "commit", "--no-gpg-sign", "-qm", "base"])?
+}
+
+test "discovery, add from a branch and commit, list and safe removal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("project")?
+        let path = tmp.join("tree ; with spaces")?
+        assert discover(tmp.path())? is .None
+        init_repo(root)?
+        std.sys.Fs.make_dir_all("$root/nested")?
+        assert discover("$root/nested")? == Option.Some(Repository { root: root.clone(), branch: "main" })
+        add_worktree(root, path: path.clone(), slug: "task", base: "main")?
+        assert discover(path)? == Option.Some(Repository { root: path.clone(), branch: "suture/task" })
+        let trees = list_worktrees(root)?
+        assert trees.len() == 2
+        assert trees[1].path == path
+        assert trees[1].branch == "suture/task"
+        assert trees[1].head == trees[0].head
+        std.sys.write_text("$path/dirty", "keep")?
+        std.sys.Fs.make_dir_all("$path/subfolder")?
+        let patch = worktree_diff("$path/subfolder", "main")?
+        assert patch.contains("+++ b/dirty")
+        assert !patch.contains("subfolder")
+        assert git(path, ["diff", "--cached", "--name-only"])? == ""
+        assert worktree_diff(root, "main")? == ""
+        let failed = try remove_worktree(root, path)
+        if failed is .Err(e) {
+            assert e.kind == .Command
+            assert e.message.contains("fatal:")
+        } else { assert false }
+        assert std.sys.Fs.exists("$path/dirty")?
+        std.sys.Fs.remove("$path/dirty")?
+        remove_worktree(root, path)?
+        assert list_worktrees(root)?.len() == 1
+        assert !std.sys.Fs.exists(path)?
+        add_worktree(root, path: "--literal", slug: "second", base: trees[0].head.clone())?
+        assert std.sys.Fs.exists("$root/--literal/edit")?
+        remove_worktree(root, "--literal")?
+        assert (try add_worktree(root, path: path.clone(), slug: "bad", base: "--help")) is .Err(_)
+        assert !std.sys.Fs.exists(path)?
+        let _ = git(root, ["switch", "--detach", "HEAD"])?
+        assert discover(root)? == Option.Some(Repository { root: root.clone(), branch: "" })
+    }
+}
+
+test "porcelain keeps rename pairs and special characters in paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        init_repo(root)?
+        assert status(root)?.len() == 0
+        std.sys.write_text("$root/edit", "new\n")?
+        std.sys.Fs.remove("$root/remove")?
+        std.sys.write_text("$root/added\nfile", "new")?
+        std.sys.write_text("$root/ignored", "ignored")?
+        let _ = git(root, ["mv", "--", "old name", "new name"])?
+        let changes = status(root)?
+        assert changes.len() == 4
+        for change in changes {
+            match change.path {
+                "edit" => assert change.status == .Changed,
+                "added\nfile" => assert change.status == .Added,
+                "remove" => assert change.status == .Deleted,
+                "new name" => {
+                    assert change.status == .Renamed
+                    assert change.old_path == "old name"
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "base diff includes commits, staged, unstaged and untracked files without changing the index" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        init_repo(root)?
+        let base = commit(root, "HEAD")?
+        std.sys.write_text("$root/committed", "committed\n")?
+        let _ = git(root, ["add", "--", "committed"])?
+        let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test.invalid", "commit", "--no-gpg-sign", "-qm", "second"])?
+        std.sys.write_text("$root/edit", "keep\nnew")?
+        std.sys.Fs.remove("$root/remove")?
+        let _ = git(root, ["mv", "--", "old name", "new name"])?
+        std.sys.write_text("$root/added\tfile", "first\n")?
+        std.sys.write_text("$root/ignored", "ignored")?
+        std.sys.write_text("$root/empty", "")?
+        std.sys.write_text("$root/new binary", "data\0bytes")?
+        let before = std.sys.Fs.read("$root/.git/index")?
+        let patch = worktree_diff(root, base)?
+        assert std.sys.Fs.read("$root/.git/index")? == before
+        assert !patch.contains("ignored")
+        assert patch.contains("\\ No newline at end of file")
+        let files = parse_diff(patch)
+        assert files.len() == 7
+        for file in files {
+            match file.new_path {
+                "committed" => assert file.status == .Added,
+                "added\tfile" => {
+                    assert file.old_path == ""
+                    assert file.status == .Added
+                    assert file.hunks[0].lines[0].text == "first"
+                    assert file.hunks[0].lines[0].new_line == 1
+                }
+                "empty" => {
+                    assert file.status == .Added
+                    assert file.hunks.len() == 0
+                }
+                "new binary" => {
+                    assert file.binary
+                    assert file.status == .Added
+                    assert file.old_path == ""
+                    assert file.hunks.len() == 0
+                }
+                "" => {
+                    assert file.status == .Deleted
+                    assert file.old_path == "remove"
+                    assert file.hunks[0].lines[0].kind == .Deleted
+                    assert file.hunks[0].lines[0].old_line == 1
+                }
+                "new name" => {
+                    assert file.status == .Renamed
+                    assert file.old_path == "old name"
+                    assert !file.binary
+                }
+                "edit" => {
+                    assert file.status == .Changed
+                    assert file.old_path == "edit"
+                    let lines = file.hunks[0].lines
+                    assert lines.len() == 3
+                    assert lines[0].text == "keep"
+                    assert lines[0].kind == .Context
+                    assert lines[1].text == "old"
+                    assert lines[1].kind == .Deleted
+                    assert !lines[1].no_newline
+                    assert lines[2].text == "new"
+                    assert lines[2].kind == .Added
+                    assert lines[2].no_newline
+                }
+                _ => assert false,
+            }
+        }
+    }
+}

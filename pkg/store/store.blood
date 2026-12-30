@@ -1,0 +1,108 @@
+namespace suture.store
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    pub theme: str = "dark",
+    pub selected_thread: Option<u64> = .None,
+    pub default_provider: suture.model.Provider = .Claude,
+    pub default_model: str = "",
+    pub projects: Vec<str> = [],
+}
+
+@derive(Show)
+pub struct Error {
+    pub path: str,
+    pub message: str,
+}
+
+pub struct ThreadList {
+    pub threads: Vec<suture.model.Thread> = [],
+    pub errors: Vec<Error> = [],
+}
+
+priv const VERSION: u64 = 1
+
+@derive(std.Json)
+priv struct Record<T> {
+    version: u64,
+    data: T,
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    Error { path: e.path.clone(), message: "${e.kind}" }
+}
+
+priv fn read_record<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_error(e) }
+    let record = std.json.decode_bytes<Record<T>>(bytes.view_of()) catch {
+        e => fail Error { path: path.clone(), message: "Invalid JSON at byte ${e.at}. Expected ${e.expected}." }
+    }
+    // Version 0 used the same payload. Read it without rewriting the file.
+    if record.version > VERSION {
+        fail Error { path: path.clone(), message: "Unsupported version ${record.version}" }
+    }
+    move record.data
+}
+
+priv fn write_record<T: std.Json>(dir: str, name: str, data: T) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, name)
+    // Encode the borrowed value directly to avoid a second copy of the message history.
+    let json = "{\"version\":$VERSION,\"data\":${std.json.encode(data)}}"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        // SystemFs writes a sibling temporary file, syncs it, renames it and syncs the directory.
+        std.sys.write_text(path, json)?
+    } catch { e => fail io_error(e) }
+}
+
+pub fn save_thread(dir: str, thread: suture.model.Thread) needs { std.sys.Fs } fails { Error } {
+    write_record(std.path.join(dir, "threads"), "${thread.id}.json", thread)?
+}
+
+priv fn read_thread(path: str, name: str) -> suture.model.Thread needs { std.sys.Fs } fails { Error } {
+    let thread = read_record<suture.model.Thread>(path)?
+    if name != "${thread.id}.json" {
+        fail Error { path: path.clone(), message: "The thread ID does not match the file name." }
+    }
+    thread
+}
+
+pub fn load_thread(dir: str, id: u64) -> suture.model.Thread needs { std.sys.Fs } fails { Error } {
+    read_thread(std.path.join(dir, "threads/$id.json"), "$id.json")?
+}
+
+/// Return threads in descending ID order. An absent data folder is an empty store.
+pub fn list_threads(dir: str) -> ThreadList needs { std.sys.Fs } fails { Error } {
+    let folder = std.path.join(dir, "threads")
+    let result = ThreadList {}
+    let entries = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return result,
+        e => fail io_error(e),
+    }
+    for entry in entries {
+        if !std.text.ends_with(entry.name, ".json") { continue }
+        let path = "$folder/${entry.name}"
+        match try read_thread(path, entry.name) {
+            .Ok(t) => result.threads.push(t),
+            .Err(e) => result.errors.push(e),
+        }
+    }
+    result.threads.sort_by { a, b => b.id.cmp(a.id) }
+    result
+}
+
+pub fn delete_thread(dir: str, id: u64) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(std.path.join(dir, "threads/$id.json")) catch { e => fail io_error(e) }
+}
+
+pub fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { Error } {
+    write_record(dir, "settings.json", settings)?
+}
+
+/// Use defaults only on first use. A damaged settings file remains available for recovery.
+pub fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, "settings.json")
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_error(e) }
+    if !exists { return Settings {} }
+    read_record<Settings>(path)?
+}

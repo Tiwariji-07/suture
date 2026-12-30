@@ -1,0 +1,83 @@
+namespace suture.store
+
+test "threads and settings survive a restart and deletion affects one thread" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let dir = temp.join("data")?
+        assert list_threads(dir)?.threads.len() == 0
+        assert load_settings(dir)? == Settings {}
+        let settings = Settings {
+            theme: "light", selected_thread: .Some(12), default_provider: .Codex,
+            default_model: "test-model", projects: ["a folder", "β"],
+        }
+        save_settings(dir, settings)?
+        let t = suture.model.Thread.new(12, "First\nthread", .Codex)
+        t.push_user("Read \"file\".")
+        save_thread(dir, t)?
+        save_thread(dir, suture.model.Thread.new(2, "Second", .Claude))?
+        assert load_thread(dir, 12)? == t
+        let records = list_threads(dir)?
+        assert records.errors.len() == 0
+        assert records.threads.len() == 2
+        assert records.threads[0] == t
+        assert records.threads[1].id == 2
+        delete_thread(dir, 2)?
+        assert list_threads(dir)?.threads.len() == 1
+        assert load_settings(dir)? == settings
+    }
+}
+
+test "a save replaces the file and an interrupted temporary write is ignored" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let dir = temp.path()
+        let t = suture.model.Thread.new(1, "old", .Claude)
+        save_thread(dir, t)?
+        let path = "$dir/threads/1.json"
+        let before = std.sys.Fs.stat(path)?
+        std.sys.write_text("$dir/threads/1.json.tmp", "{")?
+        assert load_thread(dir, 1)? == t
+        assert list_threads(dir)?.errors.len() == 0
+        t.title = "new"
+        save_thread(dir, t)?
+        assert std.sys.Fs.stat(path)?.file_id() != before.file_id()
+        assert load_thread(dir, 1)? == t
+        assert std.sys.Fs.list("$dir/threads")?.len() == 2
+    }
+}
+
+test "bad JSON, an incorrect ID and a newer format do not hide valid threads" {
+    provide { std.sys.MemFs } {
+        let t = suture.model.Thread.new(4, "good", .Claude)
+        save_thread("/data", t)?
+        let json = std.sys.Fs.read_text("/data/threads/4.json")?
+        std.sys.write_text("/data/threads/1.json", "{")?
+        std.sys.write_text("/data/threads/2.json", json)?
+        std.sys.write_text("/data/threads/3.json", std.text.replace(json, "\"version\":1", "\"version\":9"))?
+        let records = list_threads("/data")?
+        assert records.threads.len() == 1
+        assert records.threads[0] == t
+        assert records.errors.len() == 3
+        assert records.errors[0].path == "/data/threads/1.json"
+        assert records.errors[2].message.contains("version 9")
+        assert std.sys.Fs.read_text("/data/threads/1.json")? == "{"
+        std.sys.write_text("/data/settings.json", "broken")?
+        assert (try load_settings("/data")) is .Err(_)
+    }
+}
+
+test "version zero records load without rewriting" {
+    provide { std.sys.MemFs } {
+        let t = suture.model.Thread.new(8, "older", .Codex)
+        let settings = Settings { selected_thread: .Some(8) }
+        std.sys.Fs.make_dir_all("/data/threads")?
+        let old = "{\"version\":0,\"data\":${std.json.encode(t)}}"
+        std.sys.write_text("/data/threads/8.json", old)?
+        std.sys.write_text("/data/settings.json", "{\"version\":0,\"data\":${std.json.encode(settings)}}")?
+        assert load_thread("/data", 8)? == t
+        assert load_settings("/data")? == settings
+        assert std.sys.Fs.read_text("/data/threads/8.json")? == old
+    }
+}

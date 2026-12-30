@@ -1,0 +1,206 @@
+namespace suture.gitx
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { Io, TimedOut, Command, Truncated, Invalid }
+
+@derive(Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub exit: std.sys.Exit = .Unknown,
+}
+
+/// An empty branch means that HEAD is detached.
+@derive(Eq)
+pub struct Repository {
+    pub root: str,
+    pub branch: str,
+}
+
+pub struct Worktree {
+    pub path: str,
+    pub head: str = "",
+    pub branch: str = "",
+    pub bare: bool = false,
+    pub locked: bool = false,
+}
+
+pub struct Change {
+    pub status: Status,
+    pub path: str,
+    pub old_path: str = "",
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    Error { kind: .Io, message: "$e" }
+}
+
+priv fn invalid(message: str) -> Error {
+    Error { kind: .Invalid, message: message.clone() }
+}
+
+// Do not let the parent process redirect Git to another repository or index.
+// Keep the C locale so that the non-repository diagnostic is stable.
+priv fn environment(index: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"]
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if key != "LC_ALL" && !std.text.starts_with(key, "GIT_") {
+            env.push("$key=$value")
+        }
+    }
+    if index != "" { env.push("GIT_INDEX_FILE=$index") }
+    env
+}
+
+priv fn run(dir: str, move args: Vec<str>, index: str) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if dir == "" { fail invalid("A Git folder is required.") }
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(environment(index))
+    cmd.timeout_ns = 30_000_000_000
+    cmd.args = ["--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]
+    cmd.args.append_move(move args)
+    // Batch capture keeps both streams even when the deadline expires.
+    let results = std.sys.run_capture_batch([cmd], 1) catch { e => fail io_error(e) }
+    let .Some(out) = results.try_pop() else { fail invalid("Missing Git process result.") }
+    if out.spawn is .Some(e) { fail io_error(e) }
+    let stdout = out.stdout.into_str_lossy()
+    let exit = out.status
+    if out.timed_out || out.truncated || exit != std.sys.Exit.Code(0) {
+        let stderr = out.stderr.into_str_lossy()
+        let message = "$stderr$stdout"
+        if out.timed_out { fail Error { kind: .TimedOut, message: "Git timed out. $message", exit } }
+        if out.truncated { fail Error { kind: .Truncated, message: "Git output exceeded the capture limit. $message", exit } }
+        if message == "" { message = "Git exited with $exit." }
+        fail Error { kind: .Command, message, exit }
+    }
+    stdout
+}
+
+priv fn git(dir: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    run(dir, move args, "")?
+}
+
+priv fn without_lf(s: str) -> str {
+    std.text.strip_suffix(s, "\n") ?? s.clone()
+}
+
+/// A folder outside a working tree (including a bare repository) returns None.
+pub fn discover(dir: str) -> Option<Repository> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let top = git(dir, ["rev-parse", "--show-toplevel"]) catch {
+        e => {
+            if e.kind == .Command && (std.text.starts_with(e.message, "fatal: not a git repository (") ||
+                std.text.starts_with(e.message, "fatal: this operation must be run in a work tree")) {
+                return .None
+            }
+            fail e
+        }
+    }
+    let branch = git(dir, ["symbolic-ref", "--quiet", "HEAD"]) catch {
+        e => {
+            if e.kind == .Command && e.exit == std.sys.Exit.Code(1) {
+                return .Some(Repository { root: without_lf(top), branch: "" })
+            }
+            fail e
+        }
+    }
+    .Some(Repository { root: without_lf(top), branch: short_branch(without_lf(branch)) })
+}
+
+priv fn short_branch(name: str) -> str from {} {
+    std.text.strip_prefix(name, "refs/heads/") ?? name.clone()
+}
+
+// Pass only a verified commit ID to commands where a revision could be a flag or a path.
+priv fn commit(dir: str, base: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if base == "" { fail invalid("A base branch or commit is required.") }
+    without_lf(git(dir, ["rev-parse", "--verify", "--end-of-options", "$base^{commit}"])?)
+}
+
+pub struct WorktreeSpec {
+    pub path: str,
+    pub slug: str,
+    pub base: str,
+}
+
+/// Relative paths start at dir. Git rejects a duplicate branch or an occupied path.
+pub fn add_worktree(dir: str, spec: WorktreeSpec)
+    needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let WorktreeSpec { path, slug, base } = spec
+    if path == "" || slug == "" { fail invalid("A worktree path and a branch name are required.") }
+    let id = commit(dir, base)?
+    let _ = git(dir, ["worktree", "add", "-b", "suture/$slug", "--", path.clone(), id])?
+}
+
+/// Keep the branch. Git refuses to remove a dirty or locked worktree.
+pub fn remove_worktree(dir: str, path: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if path == "" { fail invalid("A worktree path is required.") }
+    let _ = git(dir, ["worktree", "remove", "--", path.clone()])?
+}
+
+pub fn list_worktrees(dir: str) -> Vec<Worktree> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let raw = git(dir, ["worktree", "list", "--porcelain", "-z"])?
+    let trees: Vec<Worktree> = []
+    for field in std.text.split_views(raw, "\0") {
+        if std.text.starts_with(field, "worktree ") {
+            trees.push(Worktree { path: field[9..field.len()].clone() })
+        } else if trees.len() > 0 {
+            let i = trees.len() - 1
+            if std.text.starts_with(field, "HEAD ") { trees[i].head = field[5..field.len()].clone() }
+            if std.text.starts_with(field, "branch ") { trees[i].branch = short_branch(field[7..field.len()].clone()) }
+            if field == "bare" { trees[i].bare = true }
+            if field == "locked" || std.text.starts_with(field, "locked ") { trees[i].locked = true }
+        }
+    }
+    trees
+}
+
+/// Include staged, unstaged and untracked paths. In porcelain -z the new name comes first.
+pub fn status(dir: str) -> Vec<Change> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let raw = git(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--renames"])?
+    let fields = std.text.split_views(raw, "\0")
+    let changes: Vec<Change> = []
+    let i = 0u64
+    while i < fields.len() {
+        let row = fields[i]
+        i = i + 1
+        if row == "" { continue }
+        if row.len() < 4 || row.byte(2) != ' ' { fail invalid("Invalid Git status entry.") }
+        let codes = row[0..2]
+        let path = row[3..row.len()].clone()
+        if codes.contains("R") || codes.contains("C") {
+            if i >= fields.len() || fields[i] == "" { fail invalid("Missing original Git path.") }
+            changes.push(Change { path, status: .Renamed, old_path: fields[i].to_owned() })
+            i = i + 1
+        } else {
+            let kind: Status = if codes.contains("D") { .Deleted }
+                else if codes == "??" || codes.contains("A") { .Added }
+                else { .Changed }
+            changes.push(Change { path, status: kind })
+        }
+    }
+    changes
+}
+
+/// Compare the working tree, including non-ignored untracked files, to a base commit.
+/// Use an isolated copy of the index. Intent-to-add makes new paths visible to the
+/// same rename detection pass as tracked paths without staging their contents.
+pub fn worktree_diff(dir: str, base: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let id = commit(dir, base)?
+    let root = without_lf(git(dir, ["rev-parse", "--show-toplevel"])?)
+    let source = without_lf(git(root, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?)
+    let temp = std.r#test.TempDir.with_prefix("suture-index") catch { e => fail io_error(e) }
+    defer temp.close_quiet()
+    let index = "${temp.path()}/index"
+    try {
+        if std.sys.Fs.exists(source)? {
+            let _ = std.sys.Fs.copy_file(source, index)?
+        }
+    } catch { e => fail io_error(e) }
+    let _ = run(root, ["add", "--intent-to-add", "--", "."], index)?
+    run(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
+        "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", id, "--"], index)?
+}

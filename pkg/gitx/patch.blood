@@ -1,0 +1,203 @@
+namespace suture.gitx
+
+@derive(Copy, Eq, Show)
+pub enum Status { Changed, Added, Deleted, Renamed }
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Context, Added, Deleted }
+
+/// Line numbers start at 1. A zero means that the line is absent on that side.
+pub struct Line {
+    pub kind: LineKind,
+    pub old_line: u64 = 0,
+    pub new_line: u64 = 0,
+    pub text: str,
+    pub no_newline: bool = false,
+}
+
+pub struct Hunk {
+    pub header: str,
+    pub old_start: u64,
+    pub new_start: u64,
+    pub lines: Vec<Line> = [],
+}
+
+/// Paths are relative to the root. The missing side of an addition or deletion is empty.
+pub struct DiffFile {
+    pub old_path: str = "",
+    pub new_path: str = "",
+    pub status: Status = .Changed,
+    pub binary: bool = false,
+    pub hunks: Vec<Hunk> = [],
+}
+
+// Git quotes tabs, line breaks, quotes, backslashes and (by default) non-ASCII
+// bytes. Decode its C escapes before removing the side prefix.
+priv fn unquote(path: str) -> str {
+    if path.len() < 2 || path.byte(0) != '"' || path.byte(path.len() - 1) != '"' {
+        return path.clone()
+    }
+    let bytes = std.bytes.Bytes.new()
+    let i = 1u64
+    let end = path.len() - 1
+    while i < end {
+        let c = path.byte(i)
+        i = i + 1
+        if c != '\\' || i == end {
+            bytes.push_byte(c)
+            continue
+        }
+        let esc = path.byte(i)
+        i = i + 1
+        if esc >= '0' && esc <= '3' && i + 1 < end {
+            let b = path.byte(i)
+            let d = path.byte(i + 1)
+            if b >= '0' && b <= '7' && d >= '0' && d <= '7' {
+                bytes.push_byte((esc - '0') * 64 + (b - '0') * 8 + (d - '0'))
+                i = i + 2
+                continue
+            }
+        }
+        bytes.push_byte(match esc {
+            'a' => 7, 'b' => 8, 't' => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13,
+            _ => esc,
+        })
+    }
+    bytes.into_str_lossy()
+}
+
+priv fn label_path(label: str) -> str {
+    let stop = std.text.find(label, "\t") ?? label.len()
+    let name = unquote(label[0..stop].clone())
+    if name == "/dev/null" { return "" }
+    name
+}
+
+// Binary, empty and mode-only files can have no ---/+++ pair. For equal
+// names use the middle separator, even if the path itself contains " b/".
+priv fn git_header(names: str) -> DiffFile {
+    let mid = names.len() / 2
+    let split = if std.text.starts_with(names, "\"") {
+        // A quoted old name can itself contain a space followed by "b/".
+        let i = 1u64
+        while i < names.len() {
+            if names.byte(i) == '"' { break }
+            if names.byte(i) == '\\' { i = i + 1 }
+            i = i + 1
+        }
+        if i + 1 < names.len() && names.byte(i + 1) == ' ' { i + 1 } else { names.len() }
+    } else if names.len() % 2 == 1 && names.byte(mid) == ' ' &&
+        mid >= 2 && std.text.starts_with(names, "a/") && std.text.starts_with(names[mid + 1..names.len()], "b/") &&
+        names[2..mid] == names[mid + 3..names.len()] {
+        mid
+    } else {
+        std.text.find(names, " b/") ?? std.text.find(names, " \"b/") ?? std.text.find(names, " ") ?? names.len()
+    }
+    if split == names.len() { return DiffFile {} }
+    DiffFile { old_path: label_path(names[0..split]), new_path: label_path(names[split + 1..names.len()]) }
+}
+
+priv fn meta(mut file: DiffFile, text: str) {
+    if std.text.starts_with(text, "new file mode ") {
+        file.status = .Added
+        file.old_path = ""
+    } else if std.text.starts_with(text, "deleted file mode ") {
+        file.status = .Deleted
+        file.new_path = ""
+    } else if std.text.starts_with(text, "rename from ") {
+        file.status = .Renamed
+        file.old_path = unquote(text[12..text.len()].clone())
+    } else if std.text.starts_with(text, "rename to ") {
+        file.status = .Renamed
+        file.new_path = unquote(text[10..text.len()].clone())
+    } else if std.text.starts_with(text, "Binary files ") || text == "GIT binary patch" {
+        file.binary = true
+        if file.old_path == "" && file.new_path == "" {
+            if (try std.text.find(text, " and ")) is .Ok(at) {
+                let end = std.text.strip_suffix(text, " differ") ?? text.clone()
+                if at >= 13 && at + 5 <= end.len() {
+                    file.old_path = label_path(text[13..at])
+                    file.new_path = label_path(end[at + 5..end.len()])
+                }
+            }
+        }
+    }
+}
+
+priv fn finish_file(mut files: Vec<DiffFile>, move file: DiffFile) {
+    // Strip Git prefixes as a pair. Plain labels can both start with a/ or b/.
+    // Rename metadata already uses root-relative paths.
+    if file.status != .Renamed &&
+        (file.old_path == "" || std.text.starts_with(file.old_path, "a/")) &&
+        (file.new_path == "" || std.text.starts_with(file.new_path, "b/")) {
+        if file.old_path != "" { file.old_path = file.old_path[2..file.old_path.len()].clone() }
+        if file.new_path != "" { file.new_path = file.new_path[2..file.new_path.len()].clone() }
+    }
+    if file.old_path == "" && file.new_path != "" { file.status = .Added }
+    if file.new_path == "" && file.old_path != "" { file.status = .Deleted }
+    if file.status == .Changed && file.old_path != file.new_path { file.status = .Renamed }
+    if file.old_path != "" || file.new_path != "" || file.hunks.len() > 0 || file.binary {
+        files.push(file)
+    }
+}
+
+priv fn span_text(patch: str, span: diff.Span) -> str {
+    patch[span.start..span.end].clone()
+}
+
+/// Read Git patches, plain unified diffs and bare tool hunks. Keep the original
+/// header, including section text, and attach EOF markers to the preceding row.
+pub fn parse_diff(patch: str) -> Vec<DiffFile> {
+    let files: Vec<DiffFile> = []
+    let file = DiffFile {}
+    let labeled = false
+    let rows = diff.patch_rows(patch)
+    while rows.next() is .Some(row) {
+        let n = file.hunks.len()
+        match row {
+            .Meta { text, .. } => {
+                let line = patch[text.start..text.end]
+                if std.text.starts_with(line, "diff --git ") {
+                    finish_file(mut files, move file)
+                    file = git_header(line[11..line.len()])
+                    labeled = false
+                } else { meta(mut file, line) }
+            }
+            .OldFile { label, .. } => {
+                if labeled || n > 0 || file.binary {
+                    finish_file(mut files, move file)
+                    file = DiffFile {}
+                }
+                if file.status == .Renamed { file.status = .Changed }
+                file.old_path = label_path(patch[label.start..label.end])
+                labeled = true
+            }
+            .NewFile { label, .. } => {
+                file.new_path = label_path(patch[label.start..label.end])
+                labeled = true
+            }
+            .HunkHeader { header, raw, .. } => {
+                let title = without_lf(span_text(patch, raw))
+                file.hunks.push(Hunk { header: std.text.strip_suffix(title, "\r") ?? title.clone(),
+                    old_start: header.a_start, new_start: header.b_start })
+            }
+            .Context { old_line, new_line, text, .. } => {
+                file.hunks[n - 1].lines.push(Line { kind: .Context, old_line, new_line, text: span_text(patch, text) })
+            }
+            .Add { new_line, text, .. } => {
+                file.hunks[n - 1].lines.push(Line { kind: .Added, new_line, text: span_text(patch, text) })
+            }
+            .Delete { old_line, text, .. } => {
+                file.hunks[n - 1].lines.push(Line { kind: .Deleted, old_line, text: span_text(patch, text) })
+            }
+            .NoNewline { .. } => {
+                if n > 0 {
+                    let count = file.hunks[n - 1].lines.len()
+                    if count > 0 { file.hunks[n - 1].lines[count - 1].no_newline = true }
+                }
+            }
+        }
+    }
+    finish_file(mut files, move file)
+    files
+}
