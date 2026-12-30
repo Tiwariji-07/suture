@@ -1,0 +1,240 @@
+/// The canned stream of `--demo`: a fixed list of `AgentEvent` values that a timer feeds
+/// into `Thread.apply` a few characters at a time. It needs no agent, no file and no network.
+/// `Turns` in `turns.blood` owns the one value of `Canned`.
+namespace suture
+
+/// Time between two steps of the demo stream.
+pub const TICK_MS: i64 = 30
+/// Bytes of text that one step adds to a streamed part.
+priv const CHARS_PER_TICK: u64 = 7
+/// Steps that a tool stays in one state, so that each state is visible.
+priv const TOOL_PAUSE: u64 = 14
+
+/// One running turn of the canned stream.
+pub struct CannedTurn {
+    pub thread_id: u64
+    /// Events that are still to come, in order. `at` is the next one.
+    script: Vec<suture.model.AgentEvent>
+    /// Events that replace the rest of the script when the user denies the approval.
+    denied: Vec<suture.model.AgentEvent>
+    at: u64 = 0
+    /// Bytes of the text event at `at` that the thread already has.
+    sent: u64 = 0
+    /// Steps to wait before the next event.
+    pause: u64 = 0
+    /// True while the turn waits for the answer to an approval request.
+    pub waiting: bool = false
+}
+
+/// The canned turns that are in progress, at most one for each thread.
+pub struct Canned {
+    pub live: Vec<CannedTurn> = []
+    /// Counts the turns, so that the tool ids of two turns in one thread differ.
+    seq: u64 = 0
+}
+
+/// True when the timer has work: a turn streams and does not wait for the user.
+pub fn Canned.streaming(ts: Canned) -> bool {
+    for t in ts.live {
+        if !t.waiting { return true }
+    }
+    false
+}
+
+priv fn Canned.find(ts: Canned, thread_id: u64) -> Option<u64> {
+    for i in 0..ts.live.len() {
+        if ts.live[i].thread_id == thread_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Starts a turn for `thread`. The caller has already added the prompt with `push_user`.
+pub fn Canned.start(mut ts: Canned, thread: suture.model.Thread, prompt: str) {
+    if ts.find(thread.id) is .Some(_) { return }
+    ts.seq += 1
+    ts.live.push(CannedTurn {
+        thread_id: thread.id
+        script: demo_script(ts.seq, prompt)
+        denied: demo_denied(ts.seq)
+    })
+}
+
+/// True when a canned turn of the thread with `thread_id` is in progress.
+pub fn Canned.has(ts: Canned, thread_id: u64) -> bool { ts.find(thread_id) is .Some(_) }
+
+/// Lets the turn that waits for an approval continue. A denied turn plays its other ending.
+pub fn Canned.answer(mut ts: Canned, thread_id: u64, allow: bool) {
+    let .Some(i) = ts.find(thread_id) else { return }
+    if !allow {
+        ts.live[i].script = std.mem.take(mut ts.live[i].denied)
+        ts.live[i].at = 0
+        ts.live[i].sent = 0
+    }
+    ts.live[i].pause = 0
+    ts.live[i].waiting = false
+}
+
+/// Ends the turn of the thread with `thread_id`. The rest of its script is lost.
+pub fn Canned.stop(mut ts: Canned, thread_id: u64) {
+    if ts.find(thread_id) is .Some(i) { drop_at(mut ts.live, i) }
+}
+
+/// One step of the timer: each streaming turn gives its thread the next piece.
+/// Returns true when a thread changed.
+pub fn Canned.tick(mut ts: Canned, mut threads: Vec<suture.model.Thread>) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < ts.live.len() {
+        let .Some(ti) = thread_index(threads, ts.live[i].thread_id) else {
+            drop_at(mut ts.live, i)
+            continue
+        }
+        if ts.live[i].waiting {
+            i += 1
+            continue
+        }
+        if ts.live[i].pause > 0 {
+            ts.live[i].pause -= 1
+            i += 1
+            continue
+        }
+        if ts.live[i].at >= ts.live[i].script.len() {
+            drop_at(mut ts.live, i)
+            continue
+        }
+        changed = true
+        let done = step(mut ts.live[i], mut threads[ti])
+        if done {
+            drop_at(mut ts.live, i)
+        } else {
+            i += 1
+        }
+    }
+    changed
+}
+
+/// Applies the next piece of `t` to `thread`. Returns true when the turn ended.
+priv fn step(mut t: CannedTurn, mut thread: suture.model.Thread) -> bool {
+    let ev = t.script[t.at].clone()
+    match move ev {
+        .TextDelta { text } => {
+            let end = chunk_end(text, t.sent)
+            thread.apply(.TextDelta { text: text[t.sent..end].clone() })
+            t.advance_text(end, text.len())
+            false
+        }
+        .ThinkingDelta { text } => {
+            let end = chunk_end(text, t.sent)
+            thread.apply(.ThinkingDelta { text: text[t.sent..end].clone() })
+            t.advance_text(end, text.len())
+            false
+        }
+        .ToolStarted { call } => {
+            thread.apply(.ToolStarted { call })
+            t.at += 1
+            t.pause = TOOL_PAUSE
+            false
+        }
+        .ToolUpdated { id, status, output, diff } => {
+            thread.apply(.ToolUpdated { id, status, output, diff })
+            t.at += 1
+            t.pause = TOOL_PAUSE / 2
+            false
+        }
+        .ApprovalRequested { approval } => {
+            thread.apply(.ApprovalRequested { approval })
+            t.at += 1
+            t.waiting = true
+            false
+        }
+        .SessionStarted { session_id } => {
+            thread.apply(.SessionStarted { session_id })
+            t.at += 1
+            false
+        }
+        .TurnCompleted => {
+            thread.apply(.TurnCompleted)
+            true
+        }
+        .Failed { message } => {
+            thread.apply(.Failed { message })
+            true
+        }
+    }
+}
+
+priv fn CannedTurn.advance_text(mut t: CannedTurn, end: u64, len: u64) {
+    if end >= len {
+        t.at += 1
+        t.sent = 0
+    } else {
+        t.sent = end
+    }
+}
+
+/// End of the piece of `text` that starts at `from`, on a character boundary.
+priv fn chunk_end(text: str, from: u64) -> u64 {
+    let end = std.num.min(from + CHARS_PER_TICK, text.len())
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    end
+}
+
+/// The canned stream of one demo turn: thinking, text, a tool call, an approval request
+/// for an edit, the diff of that edit, a command and a closing text.
+priv fn demo_script(seq: u64, prompt: str) -> Vec<suture.model.AgentEvent> {
+    let read_id = "demo-${seq}-read"
+    let edit_id = "demo-${seq}-edit"
+    let test_id = "demo-${seq}-test"
+    let topic = first_line(prompt, 60)
+    [
+        .SessionStarted { session_id: "demo-session-${seq}" }
+        .ThinkingDelta { text: "The request is \"${topic}\". This is a demo turn, so I follow a fixed plan: read the theme file, change one constant, then run the tests. The edit needs an approval." }
+        .TextDelta { text: "I will look at the theme file first." }
+        .ToolStarted { call: suture.model.ToolCall {
+            id: read_id.clone(), name: "Read", title: "app/theme.blood", status: .Running
+            input_json: "{\"file_path\":\"app/theme.blood\"}"
+        } }
+        .ToolUpdated {
+            id: read_id, status: .Done, diff: ""
+            output: "pub const SIDEBAR_W: f32 = 256.0\npub const SIDEBAR_INSET: f32 = 8.0\npub const SIDEBAR_ROW_INSET: f32 = 10.0\npub const SIDEBAR_ROW_H: f32 = 32.0"
+        }
+        .TextDelta { text: "The row height is one constant, and each row reads it from there. I will change it to 28 points. The agent asks for your approval before it writes the file." }
+        .ToolStarted { call: suture.model.ToolCall {
+            id: edit_id.clone(), name: "Edit", title: "app/theme.blood", status: .Pending
+            input_json: "{\"file_path\":\"app/theme.blood\"}"
+        } }
+        .ApprovalRequested { approval: suture.model.Approval {
+            request_id: "demo-${seq}-approval"
+            tool_id: edit_id.clone()
+            title: "Edit app/theme.blood"
+            detail: "Replace SIDEBAR_ROW_H: f32 = 32.0 with SIDEBAR_ROW_H: f32 = 28.0"
+        } }
+        .ToolUpdated { id: edit_id.clone(), status: .Running, output: "", diff: "" }
+        .ToolUpdated {
+            id: edit_id, status: .Done, output: "Applied 1 edit to app/theme.blood."
+            diff: "--- a/app/theme.blood\n+++ b/app/theme.blood\n@@ -171,7 +171,7 @@\n pub const SIDEBAR_W: f32 = 256.0\n pub const SIDEBAR_INSET: f32 = 8.0\n pub const SIDEBAR_ROW_INSET: f32 = 10.0\n-pub const SIDEBAR_ROW_H: f32 = 32.0\n+pub const SIDEBAR_ROW_H: f32 = 28.0\n pub const SIDEBAR_ROW_GAP: f32 = 10.0"
+        }
+        .ToolStarted { call: suture.model.ToolCall {
+            id: test_id.clone(), name: "Bash", title: "blood test app/", status: .Running
+            input_json: "{\"command\":\"blood test app/\"}"
+        } }
+        .ToolUpdated {
+            id: test_id, status: .Done, diff: ""
+            output: "running 24 tests\nok: 24 passed, 0 failed"
+        }
+        .TextDelta { text: "The sidebar rows are now 28 points high and the tests pass.\n\nThis reply came from the built-in demo stream. A real agent answers here after the drivers are connected." }
+        .TurnCompleted
+    ]
+}
+
+/// The rest of the demo turn when the user denies the edit.
+priv fn demo_denied(seq: u64) -> Vec<suture.model.AgentEvent> {
+    [
+        .ToolUpdated {
+            id: "demo-${seq}-edit", status: .Denied, diff: ""
+            output: "The user denied this edit."
+        }
+        .TextDelta { text: "You denied the edit, so the file did not change. Tell me if you want a different value." }
+        .TurnCompleted
+    ]
+}

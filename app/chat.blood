@@ -1,25 +1,59 @@
 /// The chat column above the composer: the header of the selected thread and its messages.
 namespace suture
 
-/// The header: the title on the left, and the provider, model and working directory after it.
+/// The header: the title on the left, then the provider, the model, the working directory
+/// and the button of the Changes panel. A small header drops the model, then the directory.
 pub fn draw_header(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
+    // The status label takes room while a turn runs, and the title comes first.
+    let label_w = if t.status == .Idle { 0.0 } else { HEADER_STATUS_W }
+    let full = v.vp().w - SIDEBAR_W - app.panel_w()
+    let room = full - label_w
+    let tight = full < HEADER_TIGHT_W
     let pad = ui.Insets.xy(TOPBAR_PAD_X, 0.0)
     v.row("header", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, gap: 12.0, pad }) { mut v =>
         let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
         v.text_box("title", t.title, .Fill, .Fixed(20.0), title)
-        draw_status_label(p, t.status, mut v)
-        let chip = v.style(ui.Style { radius: RADIUS_SM + 2.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(8.0, 3.0) })
-        v.row("provider", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: chip }) { mut v =>
-            icon(mut v, "icon", provider_symbol(t.provider), 12.0, p.muted)
-            let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
-            v.text("name", provider_name(t.provider), label)
+        draw_status_label(p, t.status, !tight, mut v)
+        // Beside the Changes panel the header can be small. The composer shows the provider too.
+        if !tight {
+            let chip = v.style(ui.Style { radius: RADIUS_SM + 2.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(8.0, 3.0) })
+            v.row("provider", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: chip }) { mut v =>
+                icon(mut v, "icon", provider_symbol(t.provider), 12.0, p.muted)
+                let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+                v.text("name", provider_name(t.provider), label)
+            }
         }
         let meta = v.style(ui.Style { color: .Some(p.muted), font: font_mono_small() })
-        v.text("model", if t.model.is_empty() { "default model" } else { t.model }, meta)
-        v.row("cwd", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            icon(mut v, "icon", "folder", 13.0, p.muted)
-            v.text("path", show_path(t.cwd, app.home), meta)
+        if room >= HEADER_MODEL_MIN_W {
+            v.text("model", if t.model.is_empty() { "default model" } else { t.model }, meta)
+        }
+        if room >= HEADER_CWD_MIN_W {
+            let worktree = app.is_worktree(t.cwd)
+            v.row("cwd", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                icon(mut v, "icon", if worktree { "arrow.triangle.branch" } else { "folder" }, 13.0, p.muted)
+                // A worktree shows its own name: its path in the data folder is long. So does
+                // each folder when the header has little room, so that the title stays whole.
+                let short = worktree || room < HEADER_MODEL_MIN_W
+                v.text("path", if short { folder_name(t.cwd) } else { show_path(t.cwd, app.home) }, meta)
+            }
+        }
+        draw_changes_button(app.changes.open, !tight, p, mut v)
+    }
+}
+
+/// The button that opens and closes the Changes panel.
+priv fn draw_changes_button(open: bool, hint: bool, p: Palette, mut v: ui.View<Msg>) {
+    let base = ui.Style { radius: RADIUS - 2.0, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0) }
+    let style = if open { v.style(ui.Style { bg: .Some(p.accent), ..base }) } else { v.style(base) }
+    v.row("changes", ui.Box { w: .Hug, h: .Fixed(CONTROL_H - 2.0), align: .Center, gap: 6.0, style }) { mut v =>
+        v.on_click(Msg.ToggleChanges)
+        icon(mut v, "icon", "plus.forwardslash.minus", 12.0, if open { p.fg } else { p.muted })
+        let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+        v.text("label", "Changes", label)
+        if hint {
+            let keys = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("hint", "⌘D", keys)
         }
     }
 }
@@ -32,7 +66,7 @@ pub fn provider_symbol(provider: suture.model.Provider) -> str {
     }
 }
 
-priv fn draw_status_label(p: Palette, status: suture.model.ThreadStatus, mut v: ui.View<Msg>) {
+priv fn draw_status_label(p: Palette, status: suture.model.ThreadStatus, words: bool, mut v: ui.View<Msg>) {
     if status == .Idle { return }
     let (word, ink) = match status {
         .Running => ("Working", p.running)
@@ -42,20 +76,23 @@ priv fn draw_status_label(p: Palette, status: suture.model.ThreadStatus, mut v: 
     }
     v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
         draw_thread_mark(p, status, mut v)
-        let label = v.style(ui.Style { color: .Some(ink), font: font_small_medium() })
-        v.text("word", word, label)
+        if words {
+            let label = v.style(ui.Style { color: .Some(ink), font: font_small_medium() })
+            v.text("word", word, label)
+        }
     }
 }
 
-/// The gutter on each side of the chat column, which is smaller in a narrow window.
-pub fn chat_gutter(mut v: ui.View<Msg>) -> f32 {
-    if v.vp().w - SIDEBAR_W < CHAT_MAX_W + CHAT_GUTTER { CHAT_GUTTER_NARROW } else { CHAT_GUTTER }
+/// The gutter on each side of the chat column, which is smaller in a narrow window and
+/// beside the Changes panel.
+pub fn chat_gutter(app: App, mut v: ui.View<Msg>) -> f32 {
+    gutter_for(v.vp().w - SIDEBAR_W - app.panel_w())
 }
 
 /// The message list of the selected thread. It scrolls, and the loop keeps it at the bottom.
 pub fn draw_messages(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
-    let gutter = chat_gutter(mut v)
+    let gutter = chat_gutter(app, mut v)
     v.col_at("thread", t.id, ui.Box { h: .Fill }) { mut v =>
         if t.messages.is_empty() {
             draw_empty(app, p, mut v)
@@ -121,7 +158,10 @@ pub fn message_stamp(app: App, thread: u64, index: u64, m: suture.model.Message)
                 h.text(call.output)
                 h.text(call.diff)
                 h.add(tool_status_code(call.status))
-                h.add(if app.is_open(CardKey { thread, msg: index, part: i }) { 1u64 } else { 0u64 })
+                let key = CardKey { thread, msg: index, part: i }
+                h.add(if app.is_open(key) { 1u64 } else { 0u64 })
+                // The diff view of the card scrolls and folds, and each event counts here.
+                if app.card_diff(key) is .Some(d) { h.add(app.card_diffs[d].rev + 1) }
             }
         }
     }
@@ -161,7 +201,8 @@ pub fn Stamp.text(mut s: Stamp, t: str) {
     s.value = (h ^ t.len()) * 0x100000001b3u64
 }
 
-/// The empty state of a thread with no messages.
+/// The empty state of a thread with no messages: a headline, the folder that the agent
+/// starts in with a button to pick another one, and the worktree choice for a repository.
 priv fn draw_empty(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
     v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(CHAT_GUTTER) }) { mut v =>
@@ -170,7 +211,37 @@ priv fn draw_empty(app: App, p: Palette, mut v: ui.View<Msg>) {
         let title = v.style(ui.Style { color: .Some(p.fg), font: font_title() })
         v.text("title", "What do you want to do?", title)
         let sub = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
-        v.text("sub", "${provider_name(t.provider)} starts in ${show_path(t.cwd, app.home)}", sub)
+        v.text("sub", if t.cwd.is_empty() { "Pick the folder that ${provider_name(t.provider)} works in." } else { "${provider_name(t.provider)} starts in this folder." }, sub)
+        v.spacer("gap2", .Fixed(1.0), .Fixed(4.0))
+        let chip = v.style(ui.Style {
+            radius: RADIUS, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent), pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.row("folder", ui.Box { w: .Hug, h: .Fixed(CONTROL_H + 2.0), align: .Center, gap: 8.0, style: chip }) { mut v =>
+            v.on_click(Msg.PickFolder)
+            icon(mut v, "icon", "folder", 13.0, p.muted)
+            let path = v.style(ui.Style { color: .Some(p.fg), font: font_mono_small() })
+            v.text("path", if t.cwd.is_empty() { "Choose a folder…" } else { show_path(t.cwd, app.home) }, path)
+            icon(mut v, "arrow", "chevron.down", 10.0, p.label)
+        }
+        if app.offers_worktree() {
+            let on = app.worktree_for == .Some(t.id)
+            let row = v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.accent), pad: ui.Insets.xy(10.0, 0.0) })
+            v.row("worktree", ui.Box { w: .Hug, h: .Fixed(CONTROL_H + 2.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+                v.on_click(Msg.ToggleWorktree)
+                let mark = if on {
+                    v.style(ui.Style { bg: .Some(p.primary), radius: RADIUS_SM })
+                } else {
+                    v.style(ui.Style { radius: RADIUS_SM, border_w: 1.0, border: .Some(p.muted) })
+                }
+                v.row("box", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center, style: mark }) { mut v =>
+                    if on { icon(mut v, "check", "checkmark", 10.0, p.on_primary) }
+                }
+                let label = v.style(ui.Style { color: .Some(p.fg), font: font_ui() })
+                v.text("label", "Work in a new worktree", label)
+            }
+            let note = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("note", if on { "The agent works on a new branch in its own copy of the repository." } else { "The agent works in the folder directly." }, note)
+        }
     }
 }
 
@@ -193,7 +264,7 @@ priv fn draw_assistant_message(app: App, thread: u64, msg: u64, m: suture.model.
         match m.parts[i] {
             .Text { md } => draw_markdown(mut v, "text-${i}", md, p, p.fg_soft)
             .Thinking { text } => draw_thinking(app.is_open(key), key, text, p, mut v)
-            .Tool { call } => draw_tool(app.is_open(key), key, call, p, mut v)
+            .Tool { call } => draw_tool(app, key, call, p, mut v)
         }
     }
     // `pkg/ui` has no text selection, so each reply with text has a copy button. It is
@@ -242,7 +313,8 @@ priv fn draw_thinking(open: bool, key: CardKey, text: str, p: Palette, mut v: ui
 
 /// A tool card: a status mark, the tool name and the title. A click opens it to show the
 /// output and, when there is a diff, the diff.
-priv fn draw_tool(open: bool, key: CardKey, call: suture.model.ToolCall, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_tool(app: App, key: CardKey, call: suture.model.ToolCall, p: Palette, mut v: ui.View<Msg>) {
+    let open = app.is_open(key)
     v.col_at("tool", key.part, ui.Box { gap: 4.0 }) { mut v =>
         let head = card_head_style(p, mut v)
         v.row("head", ui.Box { align: .Center, gap: TOOL_ROW_GAP, style: head }) { mut v =>
@@ -261,7 +333,7 @@ priv fn draw_tool(open: bool, key: CardKey, call: suture.model.ToolCall, p: Pale
             }
             icon(mut v, "arrow", if open { "chevron.down" } else { "chevron.right" }, 11.0, p.label)
         }
-        if open { draw_tool_body(call, p, mut v) }
+        if open { draw_tool_body(app, key, call, p, mut v) }
     }
 }
 
@@ -275,8 +347,8 @@ priv fn draw_tool_mark(p: Palette, status: suture.model.ToolStatus, mut v: ui.Vi
     }
 }
 
-/// The open part of a tool card: the output, then the diff as plain colored lines.
-priv fn draw_tool_body(call: suture.model.ToolCall, p: Palette, mut v: ui.View<Msg>) {
+/// The open part of a tool card: the output, then the diff in the view of `suture.diffview`.
+priv fn draw_tool_body(app: App, key: CardKey, call: suture.model.ToolCall, p: Palette, mut v: ui.View<Msg>) {
     let frame = v.style(ui.Style {
         bg: .Some(p.code_bg), radius: RADIUS, border_w: 1.0, border: .Some(p.border), clip_children: true
     })
@@ -309,7 +381,10 @@ priv fn draw_tool_body(call: suture.model.ToolCall, p: Palette, mut v: ui.View<M
                 if !call.output.is_empty() {
                     v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
                 }
-                draw_diff(call.diff, p, mut v)
+                // `App.sync_cards` made the view when the card opened or the diff arrived.
+                if app.card_diff(key) is .Some(d) {
+                    suture.diffview.draw(mut v, "diff", app.card_diffs[d].view) { e => Msg.CardView { key, ev: diff_ev(e) } }
+                }
             }
         }
     }
@@ -325,61 +400,6 @@ priv fn tool_wait_note(status: suture.model.ToolStatus) -> str {
     }
 }
 
-/// What a line of unified diff text is.
-@derive(Copy, Eq, Show)
-pub enum DiffKind { Add, Del, Hunk, File, Context }
-
-/// Classifies one line of unified diff text by its first characters.
-pub fn diff_kind(line: str) -> DiffKind {
-    if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
-        return .File
-    }
-    if line.starts_with("@@") { return .Hunk }
-    if line.starts_with("+") { return .Add }
-    if line.starts_with("-") { return .Del }
-    .Context
-}
-
-/// The diff as plain lines: green for added, red for removed, blue for hunk headers.
-priv fn draw_diff(diff: str, p: Palette, mut v: ui.View<Msg>) {
-    let add = v.style(ui.Style { color: .Some(p.diff_add), font: font_code() })
-    let del = v.style(ui.Style { color: .Some(p.diff_del), font: font_code() })
-    let hunk = v.style(ui.Style { color: .Some(p.info), font: font_code() })
-    let file = v.style(ui.Style { color: .Some(p.muted), font: font_code() })
-    let context = v.style(ui.Style { color: .Some(p.label), font: font_code() })
-    let add_row = v.style(ui.Style { bg: .Some(p.diff_add_bg) })
-    let del_row = v.style(ui.Style { bg: .Some(p.diff_del_bg) })
-    let row_pad = ui.Insets.xy(TOOL_BODY_PAD, 0.0)
-    v.col("diff", ui.Box { pad: ui.Insets.xy(0.0, TOOL_BODY_PAD - 4.0) }) { mut v =>
-        let lines = diff.lines()
-        let shown = std.num.min(lines.len(), DIFF_MAX_LINES)
-        for i in 0..shown {
-            let kind = diff_kind(lines[i])
-            let row = match kind {
-                .Add => add_row
-                .Del => del_row
-                _ => ui.StyleId.none()
-            }
-            let ink = match kind {
-                .Add => add
-                .Del => del
-                .Hunk => hunk
-                .File => file
-                .Context => context
-            }
-            v.row_ix(i, ui.Box { pad: row_pad, min_h: LEADING_CODE, align: .Center, style: row }) { mut v =>
-                v.text_box("line", if lines[i].is_empty() { " " } else { lines[i] }, .Fill, .Hug, ink)
-            }
-        }
-        if lines.len() > shown {
-            let note = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
-            v.row("more", ui.Box { pad: row_pad }) { mut v =>
-                v.text("note", "… ${lines.len() - shown} more lines", note)
-            }
-        }
-    }
-}
-
 /// The end of the list: a "working" line while the thread runs, or the error after it failed.
 priv fn draw_tail(t: suture.model.Thread, p: Palette, mut v: ui.View<Msg>) {
     if t.status == .Running {
@@ -387,6 +407,14 @@ priv fn draw_tail(t: suture.model.Thread, p: Palette, mut v: ui.View<Msg>) {
             spinner(mut v, "spin", ICON_SM, p.running)
             let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
             v.text("label", "Working…", label)
+        }
+    }
+    if t.status == .Idle && !t.error.is_empty() {
+        // A turn that the user stopped, or that the end of the app stopped, is no failure.
+        v.row("stopped", ui.Box { align: .Center, gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            icon(mut v, "icon", "stop.circle", ICON_SM, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+            v.text_box("label", t.error, .Fill, .Hug, label)
         }
     }
     if t.status == .Failed && !t.error.is_empty() {

@@ -1,4 +1,4 @@
-/// Tests for the demo agent behind `Turns`.
+/// Tests for the canned stream of `--demo`.
 namespace suture
 
 priv fn fresh(id: u64) -> suture.model.Thread {
@@ -7,7 +7,7 @@ priv fn fresh(id: u64) -> suture.model.Thread {
     t
 }
 
-priv fn tick_until_pause(mut ts: Turns, mut threads: Vec<suture.model.Thread>) -> u64 {
+priv fn tick_until_pause(mut ts: Canned, mut threads: Vec<suture.model.Thread>) -> u64 {
     let n: u64 = 0
     while ts.streaming() && n < 5000 {
         let _ = ts.tick(mut threads)
@@ -18,7 +18,7 @@ priv fn tick_until_pause(mut ts: Turns, mut threads: Vec<suture.model.Thread>) -
 
 test "the stream arrives in small pieces and joins to the whole text" {
     let threads: Vec<suture.model.Thread> = [fresh(1)]
-    let ts = Turns {}
+    let ts = Canned {}
     ts.start(threads[0], "do the thing")
     let _ = ts.tick(mut threads)
     let _ = ts.tick(mut threads)
@@ -38,7 +38,7 @@ test "the stream arrives in small pieces and joins to the whole text" {
 
 test "a second start for the same thread does nothing" {
     let threads: Vec<suture.model.Thread> = [fresh(1)]
-    let ts = Turns {}
+    let ts = Canned {}
     ts.start(threads[0], "a")
     ts.start(threads[0], "b")
     assert ts.live.len() == 1
@@ -46,10 +46,11 @@ test "a second start for the same thread does nothing" {
 
 test "two turns in one thread have different tool ids" {
     let threads: Vec<suture.model.Thread> = [fresh(1)]
-    let ts = Turns {}
+    let ts = Canned {}
     ts.start(threads[0], "a")
     let _ = tick_until_pause(mut ts, mut threads)
-    ts.answer(mut threads[0], true)
+    threads[0].answer_approval()
+    ts.answer(1, true)
     let _ = tick_until_pause(mut ts, mut threads)
     assert threads[0].status == .Idle
     threads[0].push_user("again")
@@ -69,13 +70,14 @@ test "two turns in one thread have different tool ids" {
 
 test "two threads stream at the same time" {
     let threads: Vec<suture.model.Thread> = [fresh(1), fresh(2)]
-    let ts = Turns {}
+    let ts = Canned {}
     ts.start(threads[0], "a")
     ts.start(threads[1], "b")
     let _ = tick_until_pause(mut ts, mut threads)
     assert threads[0].status == .WaitingApproval
     assert threads[1].status == .WaitingApproval
-    ts.answer(mut threads[1], false)
+    threads[1].answer_approval()
+    ts.answer(2, false)
     let _ = tick_until_pause(mut ts, mut threads)
     assert threads[0].status == .WaitingApproval
     assert threads[1].status == .Idle
@@ -84,7 +86,7 @@ test "two threads stream at the same time" {
 
 test "a turn whose thread is gone ends on the next tick" {
     let threads: Vec<suture.model.Thread> = [fresh(1)]
-    let ts = Turns {}
+    let ts = Canned {}
     ts.start(threads[0], "a")
     let none: Vec<suture.model.Thread> = []
     assert !ts.tick(mut none)

@@ -9,14 +9,27 @@ pub struct CardKey {
     pub part: u64
 }
 
-/// Everything the user or a timer can do to the app.
+/// One event of a diff view, in the form that a `Msg` can hold.
+@derive(Copy, Eq, Show)
+pub enum DiffEv {
+    Toggle { file: u64 }
+    Pick { file: u64 }
+    Scroll { dy: f32 }
+    ScrollFiles { dy: f32 }
+}
+
+/// Everything the user, a timer or an agent can do to the app.
 @derive(Eq, Show)
 pub enum Msg {
     NewThread
+    /// Makes a thread in this project folder.
+    NewThreadIn { cwd: str }
     /// Selects the thread at this index of `App.threads`.
     Select { index: u64 }
     /// Selects the thread at this place of the sidebar, counted from 1 (Cmd+1 to Cmd+9).
     SelectNth { n: u64 }
+    /// The first message asks for a second click. The second one deletes the thread.
+    DeleteThread { id: u64 }
     /// Opens or closes a project folder in the sidebar.
     ToggleGroup { cwd: str }
     /// Opens or closes a tool card or a thinking block.
@@ -32,11 +45,30 @@ pub enum Msg {
     Approve
     Deny
     PickProvider { provider: suture.model.Provider }
+    /// Asks the loop for the folder picker. The loop answers with `FolderPicked`.
+    PickFolder
+    /// The folder that the user picked. An empty thread moves there. If the selected
+    /// thread has messages, a new thread starts there.
+    FolderPicked { path: str }
+    /// Turns "work in a new worktree" on or off for the selected new thread.
+    ToggleWorktree
+    /// Opens or closes the Changes panel (Cmd+D).
+    ToggleChanges
+    /// Shows the Changes panel side by side when `on`, and in one column when not.
+    ChangesSplit { on: bool }
+    /// An event of the diff view in the Changes panel.
+    ChangesView { ev: DiffEv }
+    /// An event of the diff view in the tool card `key`.
+    CardView { key: CardKey, ev: DiffEv }
+    /// The window has a new size, in points.
+    Resized { w: f32, h: f32 }
     ToggleTheme
     /// Goes back to the newest message and follows the stream again.
     JumpToBottom
-    /// The demo timer.
+    /// The timer of the canned stream.
     Tick
+    /// The descriptor of the driver of this thread has data.
+    AgentWake { thread: u64 }
     /// Closes the window and ends the app.
     Quit
 }
@@ -72,22 +104,44 @@ pub struct App {
     pub copy_request: Option<str> = .None
     /// True when the window buttons of macOS sit over the sidebar.
     pub window_buttons: bool = true
+    /// The data folder. Empty when this run reads and writes no file.
+    pub data: str = ""
+    /// False after the settings file did not load. The file then stays as it is.
+    pub settings_ok: bool = true
+    /// Model of the next new thread, from the settings. Empty for the default of the CLI.
+    pub default_model: str = ""
+    /// One line for each file that did not load or save. The sidebar shows them.
+    pub warnings: Vec<str> = []
+    /// The project folders that the settings keep.
+    pub projects: Vec<str> = []
+    /// What git says about the folders that the app looked at.
+    pub folders: Vec<Folder> = []
+    /// Set by `Msg.PickFolder`. The loop opens the folder picker and clears it.
+    pub pick_request: bool = false
+    /// Id of the new thread that starts in a new worktree.
+    pub worktree_for: Option<u64> = .None
+    /// Id of the thread whose delete button waits for the second click.
+    pub confirm_delete: Option<u64> = .None
+    /// The Changes panel.
+    pub changes: Changes = Changes {}
+    /// The diff views of the open tool cards.
+    pub card_diffs: Vec<CardDiff> = []
+    /// Messages from a place where `on` can not run. The loop passes them to `on`.
+    pub inbox: Vec<Msg> = []
+    /// Size of the window in points.
+    pub win_w: f32 = WINDOW_W
+    pub win_h: f32 = WINDOW_H
 }
 
-/// An app with one new thread, as it starts with no flags.
-pub fn App.new(dark: bool, cwd: str, home: str) -> App {
-    let app = App { dark, cwd: cwd.clone(), home: home.clone() }
-    app.new_thread()
-    app
-}
-
-/// Adds an empty thread and selects it.
+/// Adds an empty thread in `app.cwd` and selects it. Saves nothing.
 pub fn App.new_thread(mut app: App) {
     let t = suture.model.Thread.new(app.next_id, NEW_THREAD_TITLE, app.provider)
     t.cwd = app.cwd.clone()
+    t.model = app.default_model.clone()
     app.next_id += 1
     app.threads.push(move t)
     app.selected = app.threads.len() - 1
+    app.worktree_for = .None
     app.follow = true
     app.rev += 1
 }
@@ -108,11 +162,16 @@ pub fn App.busy(app: App) -> bool {
     s == .Running || s == .WaitingApproval
 }
 
-/// The project folders of the sidebar, in the order of their first thread.
+/// The project folders of the sidebar: first the folders of the threads, in the order of
+/// their first thread, then the known project folders that have no thread.
 pub fn App.groups(app: App) -> Vec<str> {
     let out: Vec<str> = []
     for t in app.threads {
-        if !out.contains(t.cwd) { out.push(t.cwd.clone()) }
+        let project = app.project_of(t.cwd)
+        if !out.contains(project) { out.push(project) }
+    }
+    for folder in app.projects {
+        if !out.contains(folder) { out.push(folder.clone()) }
     }
     out
 }
@@ -120,19 +179,23 @@ pub fn App.groups(app: App) -> Vec<str> {
 /// Thread indexes in the order of the sidebar: folder by folder. Closed folders stay in.
 pub fn App.sidebar_order(app: App) -> Vec<u64> {
     let out: Vec<u64> = []
-    for cwd in app.groups() {
+    for project in app.groups() {
         for i in 0..app.threads.len() {
-            if app.threads[i].cwd == cwd { out.push(i) }
+            if app.project_of(app.threads[i].cwd) == project { out.push(i) }
         }
     }
     out
 }
 
-priv fn App.select(mut app: App, index: u64) {
+priv fn App.select(mut app: App, index: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if index >= app.threads.len() || index == app.selected { return }
     app.selected = index
+    // The next new thread starts in the project of the thread that the user looks at.
+    app.cwd = app.project_of(app.threads[index].cwd)
     app.follow = true
     app.rev += 1
+    app.save_settings()
+    if app.changes.open { app.load_changes() }
 }
 
 /// Removes the item at `i`. Does nothing when `i` is past the end.
@@ -156,23 +219,91 @@ priv fn toggle<T: std.Eq>(mut items: Vec<T>, move item: T) {
 }
 
 /// Sends the composer text as the prompt of the selected thread and starts a turn.
-priv fn App.send(mut app: App) {
+priv fn App.send(mut app: App) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     if !app.has_thread() || app.busy() || app.composer.is_blank() { return }
-    let prompt = app.composer.text.trim()
     let i = app.selected
-    if app.threads[i].messages.is_empty() { app.threads[i].title = first_line(prompt, 48) }
+    if app.threads[i].cwd.is_empty() && !(app.turns.mode is .Canned) {
+        // An agent needs a folder. The draft stays until the user picks one.
+        app.pick_request = true
+        return
+    }
+    let prompt = app.composer.text.trim()
+    if app.threads[i].messages.is_empty() { app.threads[i].title = first_line(prompt, TITLE_MAX) }
     app.threads[i].push_user(prompt)
-    app.turns.start(app.threads[i], prompt)
     app.composer.apply(.Clear)
     app.follow = true
     app.rev += 1
+    if app.worktree_for == .Some(app.threads[i].id) {
+        if app.make_worktree(i) is .Some(message) {
+            // The choice stays on, so the next prompt tries again.
+            app.threads[i].apply(.Failed { message })
+            app.save_thread(i)
+            return
+        }
+        app.worktree_for = .None
+    }
+    app.turns.start(mut app.threads[i], prompt)
+    app.save_thread(i)
+}
+
+/// Bytes of the first prompt that the title of a thread keeps.
+pub const TITLE_MAX: u64 = 48
+
+/// Adds an empty thread in `cwd`, selects it and saves it.
+pub fn App.open_thread(mut app: App, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    app.cwd = cwd.clone()
+    app.new_thread()
+    app.remember_project(cwd)
+    app.save_thread(app.selected)
+    app.save_settings()
+    if app.changes.open { app.load_changes() }
+}
+
+/// Deletes the thread with `id`: its turn, its file and its row. The app keeps one thread.
+priv fn App.delete_thread(mut app: App, id: u64) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(i) = thread_index(app.threads, id) else { return }
+    let was = if app.has_thread() { app.threads[app.selected].id } else { 0u64 }
+    app.turns.drop_thread(id)
+    drop_at(mut app.threads, i)
+    app.open.retain { k => k.thread != id }
+    if app.worktree_for == .Some(id) { app.worktree_for = .None }
+    app.forget_thread(id)
+    if app.threads.is_empty() {
+        app.new_thread()
+        app.save_thread(app.selected)
+    } else if was == id {
+        // The row that takes the place of the deleted one, or the last row.
+        app.selected = std.num.min(i, app.threads.len() - 1)
+    } else {
+        app.selected = thread_index(app.threads, was) ?? 0
+    }
+    app.cwd = app.project_of(app.threads[app.selected].cwd)
+    app.follow = true
+    app.rev += 1
+    app.save_settings()
+    if app.changes.open { app.load_changes() }
+}
+
+/// Runs after the turn of the thread at `i` ended: saves it and reads the changes again.
+priv fn App.turn_ended(mut app: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    app.save_thread(i)
+    if app.changes.open && app.selected == i { app.load_changes() }
 }
 
 /// Changes the state for one message. This is the only function that handles a `Msg`.
-pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    // Only a second click on the same button confirms a delete. Events that the user did
+    // not make keep the question open.
+    let passive = msg is .DeleteThread { .. } | .Tick | .AgentWake { .. } | .Resized { .. } | .ComposerFocus { .. } | .ChangesView { .. } | .CardView { .. }
+    if !passive { app.confirm_delete = .None }
     match move msg {
         .NewThread => {
-            app.new_thread()
+            app.open_thread(app.cwd.clone())
+            cmds.focus(composer_id())
+        }
+        .NewThreadIn { cwd } => {
+            app.open_thread(cwd)
             cmds.focus(composer_id())
         }
         .Select { index } => app.select(index)
@@ -180,10 +311,25 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let order = app.sidebar_order()
             if n >= 1 && n <= order.len() { app.select(order[n - 1]) }
         }
+        .DeleteThread { id } => {
+            if app.confirm_delete == .Some(id) {
+                app.confirm_delete = .None
+                app.delete_thread(id)
+            } else if thread_index(app.threads, id) is .Some(_) {
+                app.confirm_delete = .Some(id)
+            }
+        }
         .ToggleGroup { cwd } => toggle(mut app.collapsed, move cwd)
         .ToggleCard { key } => toggle(mut app.open, key)
-        .Edit { op } => app.composer.apply(move op)
-        .ComposerFocus { on } => app.composer_focused = on
+        .Edit { op } => {
+            app.composer.apply(move op)
+            // Typing changes no card, so the work after the match is not needed.
+            return
+        }
+        .ComposerFocus { on } => {
+            app.composer_focused = on
+            return
+        }
         .Paste => app.paste_request = true
         .CopyMessage { thread, msg: index } => {
             if thread_index(app.threads, thread) is .Some(i) {
@@ -195,8 +341,10 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Send => app.send()
         .Stop => {
             if app.busy() {
-                app.turns.stop(mut app.threads[app.selected])
+                let i = app.selected
+                app.turns.stop(mut app.threads[i])
                 app.rev += 1
+                app.turn_ended(i)
             }
         }
         .Approve => app.answer(true)
@@ -210,10 +358,52 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     // The model and the session belong to the old provider.
                     app.threads[i].model = ""
                     app.threads[i].session_id = ""
+                    app.save_thread(i)
                 }
             }
+            app.save_settings()
         }
-        .ToggleTheme => app.dark = !app.dark
+        .PickFolder => app.pick_request = true
+        .FolderPicked { path } => {
+            app.use_folder(path)
+            cmds.focus(composer_id())
+        }
+        .ToggleWorktree => {
+            if app.offers_worktree() {
+                let id = app.threads[app.selected].id
+                app.worktree_for = if app.worktree_for == .Some(id) { .None } else { .Some(id) }
+            }
+        }
+        .ToggleChanges => {
+            app.changes.open = !app.changes.open
+            if app.changes.open { app.load_changes() } else { app.changes.clear() }
+            app.rev += 1
+        }
+        .ChangesSplit { on } => {
+            if app.changes.split != on {
+                app.changes.split = on
+                app.show_changes()
+                app.rev += 1
+            }
+        }
+        .ChangesView { ev } => app.changes.apply(ev)
+        .CardView { key, ev } => {
+            for i in 0..app.card_diffs.len() {
+                if app.card_diffs[i].key == key { app.card_diffs[i].apply(ev) }
+            }
+            return
+        }
+        .Resized { w, h } => {
+            if w == app.win_w && h == app.win_h { return }
+            app.win_w = w
+            app.win_h = h
+            app.changes.resize(app.changes_size())
+        }
+        .ToggleTheme => {
+            app.dark = !app.dark
+            app.show_changes()
+            app.save_settings()
+        }
         .JumpToBottom => {
             app.follow = true
             app.rev += 1
@@ -221,16 +411,26 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick => {
             if app.turns.tick(mut app.threads) { app.rev += 1 }
         }
+        .AgentWake { thread } => {
+            let .Some(i) = thread_index(app.threads, thread) else { return }
+            let woke = app.turns.wake(mut app.threads[i])
+            if woke.changed { app.rev += 1 }
+            if woke.ended { app.turn_ended(i) }
+        }
         .Quit => cmds.quit()
     }
+    app.look_at_folder()
+    app.sync_cards()
 }
 
-priv fn App.answer(mut app: App, allow: bool) {
+priv fn App.answer(mut app: App, allow: bool) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !app.has_thread() { return }
     let i = app.selected
     if app.threads[i].approval is .None { return }
     app.turns.answer(mut app.threads[i], allow)
     app.rev += 1
+    // A request that no turn holds ends the turn here.
+    if app.threads[i].status == .Idle { app.turn_ended(i) }
 }
 
 /// The text parts of a message, with an empty line between two parts.

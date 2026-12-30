@@ -1,100 +1,182 @@
-/// Everything that talks to an agent. The window calls only the functions in this file:
-/// `Turns.start`, `Turns.answer`, `Turns.stop`, and `Turns.tick` for the timer.
+/// The one seam between the window and an agent. The window calls only the functions of
+/// `Turns`: `start`, `wake`, `answer`, `stop`, `tick`, `watches` and `close_all`.
 ///
-/// For now this is a demo. A turn is a canned list of `AgentEvent` values, and the timer
-/// feeds it into `Thread.apply` a few characters at a time. The real drivers of
-/// `suture.agent` replace the bodies later: `start` then starts a CLI and gives its
-/// descriptor to `Shell.fd`, and `tick` becomes "drain the driver of this thread".
+/// A turn runs in one of three ways. `Live` starts the CLI of the provider through
+/// `suture.agent`. `Replay` plays a recording through the fake driver of `suture.agent`,
+/// for tests. `Canned` plays the built-in stream of `canned.blood` on a timer, for `--demo`.
+/// Each thread that runs has its own driver, so threads run at the same time.
+///
+/// The rules for what a send or a stop does in each thread state move to `suture.turns`
+/// later. This file then runs the effects that those rules give.
 namespace suture
 
-/// Time between two steps of the demo stream.
-pub const TICK_MS: i64 = 30
-/// Bytes of text that one step adds to a streamed part.
-priv const CHARS_PER_TICK: u64 = 7
-/// Steps that a tool stays in one state, so that each state is visible.
-priv const TOOL_PAUSE: u64 = 14
-
-/// One running demo turn.
-pub struct Turn {
-    pub thread_id: u64
-    /// Events that are still to come, in order. `at` is the next one.
-    script: Vec<suture.model.AgentEvent>
-    /// Events that replace the rest of the script when the user denies the approval.
-    denied: Vec<suture.model.AgentEvent>
-    at: u64 = 0
-    /// Bytes of the text event at `at` that the thread already has.
-    sent: u64 = 0
-    /// Steps to wait before the next event.
-    pause: u64 = 0
-    /// True while the turn waits for the answer to an approval request.
-    pub waiting: bool = false
+/// How a turn reaches an agent.
+@derive(Eq, Show)
+pub enum AgentMode {
+    /// Start the Claude Code or Codex CLI.
+    Live
+    /// Play the built-in stream. No process, no file.
+    Canned
+    /// Play the recording at `path`, one line each `interval_ms`. Zero plays all at once.
+    Replay { path: str, interval_ms: u64 }
 }
 
-/// The demo turns that are in progress, at most one for each thread.
+/// The note that a thread keeps after the user stopped its turn.
+pub const STOPPED_NOTE: str = "You stopped this turn."
+
+/// One turn that a driver runs.
+priv struct Run {
+    thread_id: u64
+    driver: suture.agent.Driver
+}
+
+/// A descriptor that the loop must watch, and the thread that it belongs to.
+@derive(Copy, Eq, Show)
+pub struct Watch {
+    pub fd: i32
+    pub thread: u64
+}
+
+/// What one wake of a driver did to its thread.
+@derive(Copy, Eq, Show)
+pub struct Woke {
+    /// The thread got one event or more.
+    pub changed: bool = false
+    /// The turn completed or failed, and its driver is closed.
+    pub ended: bool = false
+}
+
+/// The turns that are in progress, at most one for each thread.
 pub struct Turns {
-    pub live: Vec<Turn> = []
-    /// Counts the turns, so that the tool ids of two turns in one thread differ.
-    seq: u64 = 0
-}
-
-/// True when the timer has work: a turn streams and does not wait for the user.
-pub fn Turns.streaming(ts: Turns) -> bool {
-    for t in ts.live {
-        if !t.waiting { return true }
-    }
-    false
+    pub mode: AgentMode = .Canned
+    priv runs: Vec<Run> = []
+    pub canned: Canned = Canned {}
 }
 
 priv fn Turns.find(ts: Turns, thread_id: u64) -> Option<u64> {
-    for i in 0..ts.live.len() {
-        if ts.live[i].thread_id == thread_id { return .Some(i) }
+    for i in 0..ts.runs.len() {
+        if ts.runs[i].thread_id == thread_id { return .Some(i) }
     }
     .None
 }
 
+/// True when a turn of the thread with `thread_id` is in progress.
+pub fn Turns.active(ts: Turns, thread_id: u64) -> bool {
+    ts.find(thread_id) is .Some(_) || ts.canned.has(thread_id)
+}
+
+/// The number of turns in progress.
+pub fn Turns.count(ts: Turns) -> u64 { ts.runs.len() + ts.canned.live.len() }
+
+/// True when the timer has work: a canned turn streams and does not wait for the user.
+pub fn Turns.streaming(ts: Turns) -> bool { ts.canned.streaming() }
+
+/// The descriptors of the drivers, for `Shell.fd`.
+pub fn Turns.watches(ts: Turns) -> Vec<Watch> {
+    let out: Vec<Watch> = []
+    for r in ts.runs {
+        let fd = r.driver.fd()
+        if fd >= 0 { out.push(Watch { fd, thread: r.thread_id }) }
+    }
+    out
+}
+
 /// Starts a turn for `thread`. The caller has already added the prompt with `push_user`.
-pub fn Turns.start(mut ts: Turns, thread: suture.model.Thread, prompt: str) {
-    if ts.find(thread.id) is .Some(_) { return }
-    ts.seq += 1
-    ts.live.push(Turn {
-        thread_id: thread.id
-        script: demo_script(ts.seq, prompt)
-        denied: demo_denied(ts.seq)
-    })
+/// A driver that does not start gives the thread an error. It never fails the app.
+pub fn Turns.start(mut ts: Turns, mut thread: suture.model.Thread, prompt: str)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if ts.active(thread.id) { return }
+    let started = match ts.mode {
+        .Canned => {
+            ts.canned.start(thread, prompt)
+            return
+        }
+        .Live => try suture.agent.start(thread.provider, thread.cwd, thread.model, thread.session_id, prompt)
+        .Replay { path, interval_ms } => try suture.agent.fake(path, interval_ms)
+    }
+    match move started {
+        .Ok(driver) => ts.runs.push(Run { thread_id: thread.id, driver })
+        .Err(e) => thread.apply(.Failed { message: "${provider_name(thread.provider)} did not start: ${e}" })
+    }
+}
+
+/// Reads what the driver of `thread` has ready and applies each event. Call it when the
+/// descriptor of the driver has data. After the last event of the turn, the driver is closed.
+pub fn Turns.wake(mut ts: Turns, mut thread: suture.model.Thread) -> Woke needs { suture.agent.Native } {
+    let .Some(i) = ts.find(thread.id) else { return Woke {} }
+    let events = ts.runs[i].driver.drain()
+    let out = Woke { changed: !events.is_empty() }
+    for ev in move events {
+        if ev is .TurnCompleted | .Failed { .. } {
+            out.ended = true
+            // A tool with no result must not show as running after the turn.
+            settle_tools(mut thread, .Failed)
+        }
+        thread.apply(move ev)
+    }
+    if out.ended { ts.end(i) }
+    out
 }
 
 /// Answers the approval request of `thread` and lets its turn continue.
-pub fn Turns.answer(mut ts: Turns, mut thread: suture.model.Thread, allow: bool) {
-    if thread.approval is .None { return }
-    thread.approval = .None
-    thread.status = .Running
-    let .Some(i) = ts.find(thread.id) else {
-        // No turn holds this request, for example in a built-in demo thread. End it here.
-        settle_tools(mut thread, if allow { .Done } else { .Denied })
-        thread.apply(.TurnCompleted)
+pub fn Turns.answer(mut ts: Turns, mut thread: suture.model.Thread, allow: bool) needs { suture.agent.Native } {
+    let request_id = if thread.approval is .Some(approval) { approval.request_id.clone() } else { return }
+    if ts.find(thread.id) is .Some(i) {
+        // A false result means that the request is stale. The next wake brings the state.
+        if ts.runs[i].driver.answer(request_id, allow) { thread.answer_approval() }
         return
     }
-    if !allow {
-        ts.live[i].script = std.mem.take(mut ts.live[i].denied)
-        ts.live[i].at = 0
-        ts.live[i].sent = 0
+    thread.answer_approval()
+    if ts.canned.has(thread.id) {
+        ts.canned.answer(thread.id, allow)
+        return
     }
-    ts.live[i].pause = 0
-    ts.live[i].waiting = false
-}
-
-/// Stops the turn of `thread`. Tools that did not finish become failed.
-pub fn Turns.stop(mut ts: Turns, mut thread: suture.model.Thread) {
-    if ts.find(thread.id) is .Some(i) {
-        drop_at(mut ts.live, i)
-    }
-    if thread.status == .Idle || thread.status == .Failed { return }
-    settle_tools(mut thread, .Failed)
+    // No turn holds this request: a built-in demo thread, or a thread from a file. End it here.
+    settle_tools(mut thread, if allow { .Done } else { .Denied })
     thread.apply(.TurnCompleted)
 }
 
+/// Stops the turn of `thread`. Tools that did not finish become failed.
+pub fn Turns.stop(mut ts: Turns, mut thread: suture.model.Thread) needs { suture.agent.Native } {
+    ts.drop_thread(thread.id)
+    if thread.status == .Idle || thread.status == .Failed { return }
+    settle_tools(mut thread, .Failed)
+    thread.apply(.TurnCompleted)
+    thread.error = STOPPED_NOTE
+}
+
+/// Ends the turn of the thread with `thread_id` and changes no thread. For a deleted thread.
+pub fn Turns.drop_thread(mut ts: Turns, thread_id: u64) needs { suture.agent.Native } {
+    ts.canned.stop(thread_id)
+    if ts.find(thread_id) is .Some(i) {
+        ts.runs[i].driver.interrupt()
+        // The driver reports the interruption as a failure. The user asked for it, so drop it.
+        let _ = ts.runs[i].driver.drain()
+        ts.end(i)
+    }
+}
+
+/// Stops each agent process. Call it before the app ends.
+pub fn Turns.close_all(mut ts: Turns) needs { suture.agent.Native } {
+    while ts.runs.len() > 0 {
+        ts.runs[0].driver.interrupt()
+        ts.end(0)
+    }
+    ts.canned.live.clear()
+}
+
+priv fn Turns.end(mut ts: Turns, i: u64) needs { suture.agent.Native } {
+    ts.runs[i].driver.close()
+    drop_at(mut ts.runs, i)
+}
+
+/// One step of the timer for the canned turns. Returns true when a thread changed.
+pub fn Turns.tick(mut ts: Turns, mut threads: Vec<suture.model.Thread>) -> bool {
+    ts.canned.tick(mut threads)
+}
+
 /// Gives each tool call that did not finish the status `to`.
-priv fn settle_tools(mut thread: suture.model.Thread, to: suture.model.ToolStatus) {
+pub fn settle_tools(mut thread: suture.model.Thread, to: suture.model.ToolStatus) {
     let open: Vec<str> = []
     for m in thread.messages {
         for part in m.parts {
@@ -108,172 +190,12 @@ priv fn settle_tools(mut thread: suture.model.Thread, to: suture.model.ToolStatu
     }
 }
 
-/// One step of the timer: each streaming turn gives its thread the next piece.
-/// Returns true when a thread changed.
-pub fn Turns.tick(mut ts: Turns, mut threads: Vec<suture.model.Thread>) -> bool {
-    let changed = false
-    let i: u64 = 0
-    while i < ts.live.len() {
-        let .Some(ti) = thread_index(threads, ts.live[i].thread_id) else {
-            drop_at(mut ts.live, i)
-            continue
-        }
-        if ts.live[i].waiting {
-            i += 1
-            continue
-        }
-        if ts.live[i].pause > 0 {
-            ts.live[i].pause -= 1
-            i += 1
-            continue
-        }
-        if ts.live[i].at >= ts.live[i].script.len() {
-            drop_at(mut ts.live, i)
-            continue
-        }
-        changed = true
-        let done = step(mut ts.live[i], mut threads[ti])
-        if done {
-            drop_at(mut ts.live, i)
-        } else {
-            i += 1
-        }
-    }
-    changed
-}
-
 /// Index of the thread with `id`.
 pub fn thread_index(threads: Vec<suture.model.Thread>, id: u64) -> Option<u64> {
     for i in 0..threads.len() {
         if threads[i].id == id { return .Some(i) }
     }
     .None
-}
-
-/// Applies the next piece of `t` to `thread`. Returns true when the turn ended.
-priv fn step(mut t: Turn, mut thread: suture.model.Thread) -> bool {
-    let ev = t.script[t.at].clone()
-    match move ev {
-        .TextDelta { text } => {
-            let end = chunk_end(text, t.sent)
-            thread.apply(.TextDelta { text: text[t.sent..end].clone() })
-            t.advance_text(end, text.len())
-            false
-        }
-        .ThinkingDelta { text } => {
-            let end = chunk_end(text, t.sent)
-            thread.apply(.ThinkingDelta { text: text[t.sent..end].clone() })
-            t.advance_text(end, text.len())
-            false
-        }
-        .ToolStarted { call } => {
-            thread.apply(.ToolStarted { call })
-            t.at += 1
-            t.pause = TOOL_PAUSE
-            false
-        }
-        .ToolUpdated { id, status, output, diff } => {
-            thread.apply(.ToolUpdated { id, status, output, diff })
-            t.at += 1
-            t.pause = TOOL_PAUSE / 2
-            false
-        }
-        .ApprovalRequested { approval } => {
-            thread.apply(.ApprovalRequested { approval })
-            t.at += 1
-            t.waiting = true
-            false
-        }
-        .SessionStarted { session_id } => {
-            thread.apply(.SessionStarted { session_id })
-            t.at += 1
-            false
-        }
-        .TurnCompleted => {
-            thread.apply(.TurnCompleted)
-            true
-        }
-        .Failed { message } => {
-            thread.apply(.Failed { message })
-            true
-        }
-    }
-}
-
-priv fn Turn.advance_text(mut t: Turn, end: u64, len: u64) {
-    if end >= len {
-        t.at += 1
-        t.sent = 0
-    } else {
-        t.sent = end
-    }
-}
-
-/// End of the piece of `text` that starts at `from`, on a character boundary.
-priv fn chunk_end(text: str, from: u64) -> u64 {
-    let end = std.num.min(from + CHARS_PER_TICK, text.len())
-    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
-    end
-}
-
-/// The canned stream of one demo turn: thinking, text, a tool call, an approval request
-/// for an edit, the diff of that edit, a command and a closing text.
-priv fn demo_script(seq: u64, prompt: str) -> Vec<suture.model.AgentEvent> {
-    let read_id = "demo-${seq}-read"
-    let edit_id = "demo-${seq}-edit"
-    let test_id = "demo-${seq}-test"
-    let topic = first_line(prompt, 60)
-    [
-        .SessionStarted { session_id: "demo-session-${seq}" }
-        .ThinkingDelta { text: "The request is \"${topic}\". This is a demo turn, so I follow a fixed plan: read the theme file, change one constant, then run the tests. The edit needs an approval." }
-        .TextDelta { text: "I will look at the theme file first." }
-        .ToolStarted { call: suture.model.ToolCall {
-            id: read_id.clone(), name: "Read", title: "app/theme.blood", status: .Running
-            input_json: "{\"file_path\":\"app/theme.blood\"}"
-        } }
-        .ToolUpdated {
-            id: read_id, status: .Done, diff: ""
-            output: "pub const SIDEBAR_W: f32 = 256.0\npub const SIDEBAR_INSET: f32 = 8.0\npub const SIDEBAR_ROW_INSET: f32 = 10.0\npub const SIDEBAR_ROW_H: f32 = 32.0"
-        }
-        .TextDelta { text: "The row height is one constant, and each row reads it from there. I will change it to 28 points. The agent asks for your approval before it writes the file." }
-        .ToolStarted { call: suture.model.ToolCall {
-            id: edit_id.clone(), name: "Edit", title: "app/theme.blood", status: .Pending
-            input_json: "{\"file_path\":\"app/theme.blood\"}"
-        } }
-        .ApprovalRequested { approval: suture.model.Approval {
-            request_id: "demo-${seq}-approval"
-            tool_id: edit_id.clone()
-            title: "Edit app/theme.blood"
-            detail: "Replace SIDEBAR_ROW_H: f32 = 32.0 with SIDEBAR_ROW_H: f32 = 28.0"
-        } }
-        .ToolUpdated { id: edit_id.clone(), status: .Running, output: "", diff: "" }
-        .ToolUpdated {
-            id: edit_id, status: .Done, output: "Applied 1 edit to app/theme.blood."
-            diff: "--- a/app/theme.blood\n+++ b/app/theme.blood\n@@ -171,7 +171,7 @@\n pub const SIDEBAR_W: f32 = 256.0\n pub const SIDEBAR_INSET: f32 = 8.0\n pub const SIDEBAR_ROW_INSET: f32 = 10.0\n-pub const SIDEBAR_ROW_H: f32 = 32.0\n+pub const SIDEBAR_ROW_H: f32 = 28.0\n pub const SIDEBAR_ROW_GAP: f32 = 10.0"
-        }
-        .ToolStarted { call: suture.model.ToolCall {
-            id: test_id.clone(), name: "Bash", title: "blood test app/", status: .Running
-            input_json: "{\"command\":\"blood test app/\"}"
-        } }
-        .ToolUpdated {
-            id: test_id, status: .Done, diff: ""
-            output: "running 24 tests\nok: 24 passed, 0 failed"
-        }
-        .TextDelta { text: "The sidebar rows are now 28 points high and the tests pass.\n\nThis reply came from the built-in demo stream. A real agent answers here after the drivers are connected." }
-        .TurnCompleted
-    ]
-}
-
-/// The rest of the demo turn when the user denies the edit.
-priv fn demo_denied(seq: u64) -> Vec<suture.model.AgentEvent> {
-    [
-        .ToolUpdated {
-            id: "demo-${seq}-edit", status: .Denied, diff: ""
-            output: "The user denied this edit."
-        }
-        .TextDelta { text: "You denied the edit, so the file did not change. Tell me if you want a different value." }
-        .TurnCompleted
-    ]
 }
 
 /// The first line of `text`, cut at `max` bytes on a character boundary.

@@ -1,0 +1,278 @@
+/// The diff views of the window: the Changes panel on the right, and the view in each open
+/// tool card that has a diff. `suture.diffview` parses and colors a diff one time, when
+/// its state is made, so this file makes each state in `on` and `draw` only reads it.
+namespace suture
+
+priv fn diff_event(ev: DiffEv) -> suture.diffview.Event {
+    match ev {
+        .Toggle { file } => .Toggle(file)
+        .Pick { file } => .Select(file)
+        .Scroll { dy } => .Scroll(dy)
+        .ScrollFiles { dy } => .ScrollFiles(dy)
+    }
+}
+
+/// The form of a diff view event that a `Msg` can hold.
+pub fn diff_ev(e: suture.diffview.Event) -> DiffEv {
+    match e {
+        .Toggle(file) => .Toggle { file }
+        .Select(file) => .Pick { file }
+        .Scroll(dy) => .Scroll { dy }
+        .ScrollFiles(dy) => .ScrollFiles { dy }
+    }
+}
+
+/// The diff view of one open tool card.
+pub struct CardDiff {
+    pub key: CardKey
+    /// A hash of the diff text and the theme. Another value means another view.
+    stamp: u64
+    /// The width that the view was laid out for.
+    w: f32
+    /// Counts the events, so that the message draws again after a scroll.
+    pub rev: u64 = 0
+    pub view: suture.diffview.State
+}
+
+/// Applies one event of the view, for example a scroll.
+pub fn CardDiff.apply(mut c: CardDiff, ev: DiffEv) {
+    c.view.apply(diff_event(ev))
+    c.rev += 1
+}
+
+/// The diff text of the tool card `key`. Empty when the card has no diff.
+priv fn card_text(threads: Vec<suture.model.Thread>, key: CardKey) -> str {
+    let .Some(t) = thread_index(threads, key.thread) else { return "" }
+    if key.msg >= threads[t].messages.len() { return "" }
+    if key.part >= threads[t].messages[key.msg].parts.len() { return "" }
+    if threads[t].messages[key.msg].parts[key.part] is .Tool { call } { return call.diff.clone() }
+    ""
+}
+
+priv fn card_stamp(text: str, dark: bool) -> u64 {
+    let h = Stamp.new()
+    h.add(if dark { 1u64 } else { 0u64 })
+    h.text(text)
+    h.value
+}
+
+/// Makes `cards` agree with the open cards: one view for each open card that has a diff.
+/// A view stays while its card is open and its diff text is the same, so it keeps its scroll.
+priv fn sync_card_diffs(mut cards: Vec<CardDiff>, open: Vec<CardKey>, threads: Vec<suture.model.Thread>, dark: bool, w: f32) {
+    if cards.is_empty() && open.is_empty() { return }
+    let size = ui.Size.new(w, CARD_DIFF_MAX_H)
+    let seen: Vec<CardKey> = []
+    cards.retain { c => open.contains(c.key) && card_stamp(card_text(threads, c.key), dark) == c.stamp }
+    for i in 0..cards.len() {
+        seen.push(cards[i].key)
+        if cards[i].w != w {
+            cards[i].view.resize(size)
+            cards[i].w = w
+            cards[i].rev += 1
+        }
+    }
+    for key in open {
+        if seen.contains(key) { continue }
+        let text = card_text(threads, key)
+        if text.is_empty() { continue }
+        let view = suture.diffview.State.new(suture.gitx.parse_diff(text), .Inline, size, diff_theme(dark, .Card))
+        cards.push(CardDiff { key, stamp: card_stamp(text, dark), w, view })
+    }
+}
+
+/// Makes the diff views agree with the open cards, the theme and the window. `on` calls it
+/// after each message. Code that changes `App.open` with no message calls it too.
+pub fn App.sync_cards(mut app: App) {
+    sync_card_diffs(mut app.card_diffs, app.open, app.threads, app.dark, app.column_w() - TOOL_BODY_INDENT)
+}
+
+/// The diff view of the tool card `key`, when the card is open and has a diff.
+pub fn App.card_diff(app: App, key: CardKey) -> Option<u64> {
+    for i in 0..app.card_diffs.len() {
+        if app.card_diffs[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The Changes panel: the diff of the folder of the selected thread against its last commit.
+pub struct Changes {
+    pub open: bool = false
+    /// True for the side by side layout, false for one column.
+    pub split: bool = false
+    /// One line that the panel shows in place of a diff. Empty when it has a diff.
+    pub note: str = ""
+    /// The unified diff text that `views` shows.
+    patch: str = ""
+    /// The number of files in the diff.
+    pub files: u64 = 0
+    /// No view, or the one view of the panel.
+    pub views: Vec<suture.diffview.State> = []
+}
+
+/// Forgets the diff. The panel keeps its layout choice.
+pub fn Changes.clear(mut c: Changes) {
+    c.note = ""
+    c.patch = ""
+    c.files = 0
+    c.views.clear()
+}
+
+/// Applies one event of the view, for example a scroll or a click on a file.
+pub fn Changes.apply(mut c: Changes, ev: DiffEv) {
+    if c.views.len() > 0 { c.views[0].apply(diff_event(ev)) }
+}
+
+/// Gives the view the new size of the panel.
+pub fn Changes.resize(mut c: Changes, size: ui.Size) {
+    if c.views.len() > 0 { c.views[0].resize(size) }
+}
+
+/// True when a window that is `win_w` points wide has no room for the chat column and the
+/// Changes panel side by side. The panel then takes the place of the chat column.
+pub fn changes_cover(win_w: f32) -> bool {
+    win_w - SIDEBAR_W - 1.0 < CHANGES_MIN_W + CHANGES_CHAT_MIN_W + 1.0
+}
+
+/// Width of the Changes panel for a window that is `win_w` points wide.
+pub fn changes_w(win_w: f32, split: bool) -> f32 {
+    let room = win_w - SIDEBAR_W - 1.0
+    if changes_cover(win_w) { return std.num.max(room, 1.0) }
+    let share = if split { CHANGES_SPLIT_SHARE } else { CHANGES_SHARE }
+    std.num.clamp(room * share, CHANGES_MIN_W, room - CHANGES_CHAT_MIN_W - 1.0)
+}
+
+/// True when the open Changes panel takes the place of the chat column.
+pub fn App.panel_covers(app: App) -> bool { app.changes.open && changes_cover(app.win_w) }
+
+/// The room that the Changes panel takes from the chat column: its width and its rule.
+pub fn App.panel_w(app: App) -> f32 {
+    if app.changes.open { changes_w(app.win_w, app.changes.split) + 1.0 } else { 0.0 }
+}
+
+/// Size of the diff view in the Changes panel.
+pub fn App.changes_size(app: App) -> ui.Size {
+    ui.Size.new(changes_w(app.win_w, app.changes.split), std.num.max(app.win_h - TOPBAR_H - 1.0, 40.0))
+}
+
+/// The gutter on each side of the chat column, which is smaller when the room is small.
+pub fn gutter_for(room: f32) -> f32 {
+    if room < CHAT_MAX_W + CHAT_GUTTER { CHAT_GUTTER_NARROW } else { CHAT_GUTTER }
+}
+
+/// Width of the chat column for the size of the window that the app knows.
+pub fn App.column_w(app: App) -> f32 {
+    let room = app.win_w - SIDEBAR_W - app.panel_w()
+    std.num.clamp(room - 1.0 - gutter_for(room) * 2.0, 80.0, CHAT_MAX_W)
+}
+
+/// Reads the diff of the folder of the selected thread and shows it. A folder that is no
+/// git repository, or a git error, gives one line of text.
+pub fn App.load_changes(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    app.changes.clear()
+    if !app.has_thread() { return }
+    let i = app.selected
+    if app.turns.mode is .Canned {
+        // The canned stream has no real folder. Show the diffs of the tool calls.
+        for m in app.threads[i].messages {
+            for part in m.parts {
+                if part is .Tool { call } {
+                    if !call.diff.is_empty() {
+                        app.changes.patch.push(call.diff)
+                        app.changes.patch.push("\n")
+                    }
+                }
+            }
+        }
+        app.show_changes()
+        return
+    }
+    let cwd = app.threads[i].cwd.clone()
+    if cwd.is_empty() {
+        app.changes.note = "This thread has no folder."
+        return
+    }
+    match try suture.gitx.discover(cwd) {
+        .Ok(found) => {
+            if found is .None {
+                app.changes.note = "${show_path(cwd, app.home)} is not a git repository."
+                return
+            }
+        }
+        .Err(e) => {
+            app.changes.note = "Git did not run: ${first_line(e.message, 160)}"
+            return
+        }
+    }
+    match try suture.gitx.worktree_diff(cwd, "HEAD") {
+        .Ok(patch) => {
+            app.changes.patch = patch
+            app.show_changes()
+        }
+        .Err(e) => {
+            // A repository with no commit has no base to compare with.
+            app.changes.note = "No diff: ${first_line(e.message, 160)}"
+        }
+    }
+}
+
+/// Makes the view of the Changes panel from the diff text, for the layout, the theme and
+/// the size of now.
+pub fn App.show_changes(mut app: App) {
+    app.changes.views.clear()
+    if !app.changes.open || !app.changes.note.is_empty() { return }
+    let files = suture.gitx.parse_diff(app.changes.patch)
+    app.changes.files = files.len()
+    let layout: suture.diffview.Layout = if app.changes.split { .Split } else { .Unified }
+    let place: DiffPlace = if app.changes.split { .Split } else { .Unified }
+    app.changes.views.push(suture.diffview.State.new(files, layout, app.changes_size(), diff_theme(app.dark, place)))
+}
+
+/// Draws the Changes panel: a header with the layout switch, then the diff or one line.
+pub fn draw_changes(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let c = app.changes
+    let bg = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    v.col("changes", ui.Box { w: .Fixed(changes_w(app.win_w, c.split)), h: .Fill, style: bg }) { mut v =>
+        let pad = ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 }
+        v.row("head", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, gap: 8.0, pad }) { mut v =>
+            let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
+            v.text("title", "Changes", title)
+            let meta = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+            if c.views.len() > 0 {
+                v.text("count", if c.files == 1 { "1 file" } else { "${c.files} files" }, meta)
+            }
+            fill(mut v, "gap")
+            draw_layout_option(c.split, false, p, mut v)
+            draw_layout_option(c.split, true, p, mut v)
+            let close = v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.accent) })
+            v.row("close", ui.Box { w: .Fixed(CONTROL_H), h: .Fixed(CONTROL_H), align: .Center, justify: .Center, style: close }) { mut v =>
+                v.on_click(Msg.ToggleChanges)
+                icon(mut v, "icon", "xmark", 12.0, p.muted)
+            }
+        }
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+        if c.views.len() > 0 {
+            suture.diffview.draw(mut v, "view", c.views[0]) { e => Msg.ChangesView { ev: diff_ev(e) } }
+        } else {
+            v.col("note", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+                let note = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+                v.text_box("text", if c.note.is_empty() { "No changes." } else { c.note }, .Fill, .Hug, note)
+            }
+        }
+    }
+}
+
+/// One choice of the layout switch. The layout of the panel is the marked one.
+priv fn draw_layout_option(split: bool, option: bool, p: Palette, mut v: ui.View<Msg>) {
+    let on = split == option
+    let pill = if on {
+        v.style(ui.Style { bg: .Some(p.accent), radius: RADIUS - 2.0, pad: ui.Insets.xy(8.0, 0.0) })
+    } else {
+        v.style(ui.Style { hover_bg: .Some(p.accent), radius: RADIUS - 2.0, pad: ui.Insets.xy(8.0, 0.0) })
+    }
+    let ink = if on { p.fg } else { p.muted }
+    v.row_at("layout", if option { 1u64 } else { 0u64 }, ui.Box { w: .Hug, h: .Fixed(CONTROL_H - 4.0), align: .Center, style: pill }) { mut v =>
+        v.on_click(Msg.ChangesSplit { on: option })
+        let label = v.style(ui.Style { color: .Some(ink), font: if on { font_small_medium() } else { font_small() } })
+        v.text("name", if option { "Split" } else { "Unified" }, label)
+    }
+}

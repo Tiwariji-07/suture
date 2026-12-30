@@ -4,7 +4,7 @@ namespace suture
 /// Draws the approval bar when the thread waits for an answer, then the composer card.
 pub fn draw_composer(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
-    let gutter = chat_gutter(mut v)
+    let gutter = chat_gutter(app, mut v)
     let pad = ui.Insets { left: gutter, top: 0.0, right: gutter, bottom: COMPOSER_BOTTOM_GAP }
     v.col("composer", ui.Box { align: .Center, gap: 8.0, pad }) { mut v =>
         if t.approval is .Some(approval) { draw_approval(approval, p, mut v) }
@@ -164,7 +164,7 @@ priv fn draw_input(app: App, p: Palette, gutter: f32, mut v: ui.View<Msg>) {
             return
         }
         // A draft with text reads the width of the window, so a resize wraps it again.
-        let lane = std.num.min(v.width() - SIDEBAR_W - 1.0 - gutter * 2.0, CHAT_MAX_W)
+        let lane = std.num.min(v.width() - SIDEBAR_W - app.panel_w() - 1.0 - gutter * 2.0, CHAT_MAX_W)
         let max_w = std.num.max(lane - COMPOSER_PAD_X * 2.0 - 2.0 - CARET_W, 40.0)
         let spans = wrap_spans(c.text, max_w, { piece => v.measure_text(piece, font) })
         let at = caret_line(spans, c.text, c.caret)
@@ -253,8 +253,11 @@ priv fn draw_composer_bar(app: App, p: Palette, mut v: ui.View<Msg>) {
         draw_provider_option(t.provider, .Claude, p, mut v)
         draw_provider_option(t.provider, .Codex, p, mut v)
         fill(mut v, "gap")
-        let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
-        v.text("hint", if app.busy() { "" } else { "⏎ to send  ·  ⇧⏎ for a new line" }, hint)
+        // The hint needs one line. A composer beside the Changes panel can be too small for it.
+        if v.vp().w - SIDEBAR_W - app.panel_w() >= HEADER_CWD_MIN_W {
+            let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("hint", if app.busy() { "" } else { "⏎ to send  ·  ⇧⏎ for a new line" }, hint)
+        }
         v.spacer("pad", .Fixed(6.0), .Fixed(1.0))
         draw_send(app, p, mut v)
     }

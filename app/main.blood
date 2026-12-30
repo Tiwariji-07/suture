@@ -1,8 +1,8 @@
 /// The entry point: the `ui.app.Runner` loop, the off-screen screenshot and the stress report.
 namespace suture
 
-/// Declares the window and the timers for one turn of the loop. A driver for a real agent
-/// later adds its descriptor here with `sh.fd(fd, msg)`.
+/// Declares the window, the timers and the descriptors for one turn of the loop. Each
+/// running agent has one descriptor. When it has data, the loop sends `Msg.AgentWake`.
 priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, timers: bool, quit_after: u64) {
     sh.window_with(ui.app.MAIN, "Suture", ui.app.WindowSpec {
         kind: .Standard {
@@ -15,6 +15,10 @@ priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, 
         theme: if app.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
         capacity: 2048
     })
+    sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
+    for watch in app.turns.watches() {
+        sh.fd(watch.fd, Msg.AgentWake { thread: watch.thread })
+    }
     if timers && app.turns.streaming() {
         sh.every("demo-stream", std.time.millis(TICK_MS), Msg.Tick)
     }
@@ -34,7 +38,8 @@ priv struct ScrollSync {
 /// Keeps the message list at the newest message while `app.follow` is true, and turns
 /// `app.follow` off when the user scrolls up. `pkg/ui` gives `draw` no scroll position, so
 /// the loop reads it from the scene after each turn.
-priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st: ScrollSync) needs { ui.WindowHost } {
+priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st: ScrollSync)
+    needs { ui.WindowHost, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     if !app.has_thread() { return }
     let thread = app.threads[app.selected].id
     let id = messages_id(thread)
@@ -59,15 +64,23 @@ priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st
         if app.follow && now.at < now.most - 0.5 {
             if lw.session.scene.rect_of(id) is .Some(rect) {
                 let wheel = ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy: now.most - now.at }
+                // A wheel over the list can reach the diff view of a card, which answers
+                // with a message. `on` uses services, so it runs after the scene call.
                 lw.session.scene.input_with(
                     mut app,
                     wheel,
                     { s, mut v => { draw(s, mut v) } },
                     { mut s, move m, move c => {
-                        on(mut s, move m, mut c)
+                        s.inbox.push(move m)
                         move c
                     } },
                 )
+                let cmds = ui.Cmds.new<Msg>()
+                let sent = std.mem.take(mut app.inbox)
+                if !sent.is_empty() { lw.session.invalidate() }
+                for m in move sent {
+                    on(mut app, m, mut cmds)
+                }
                 now = ScrollPos { at: lw.session.scene.scroll_of(id), most }
             }
         }
@@ -81,7 +94,8 @@ priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st
 }
 
 /// Runs the window until the user closes it.
-priv fn run_window(mut app: App, a: Args) -> u8 needs { ui.WindowHost } {
+priv fn run_window(mut app: App, a: Args) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let st = ScrollSync {}
@@ -111,16 +125,88 @@ priv fn run_window(mut app: App, a: Args) -> u8 needs { ui.WindowHost } {
         if std.mem.take(mut app.copy_request) is .Some(text) {
             let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.clipboard_write(text) })
         }
+        if app.pick_request {
+            app.pick_request = false
+            if pick_folder(app) is .Some(path) {
+                let _ = r.send(mut app, ui.app.MAIN, Msg.FolderPicked { path }, { mut s, move m, mut c => { on(mut s, move m, mut c) } })
+            }
+        }
         sync_scroll(mut r, mut app, mut st)
     }
     if a.live_shot is .Some(path) {
         let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.screenshot(path) })
     }
+    // No agent process stays behind when the window closes.
+    app.turns.close_all()
     0u8
 }
 
+/// Opens the folder picker of the system. Gives the folder, or nothing when the user
+/// cancels or the picker does not open.
+priv fn pick_folder(app: App) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Choose a folder for the thread")
+        prompt: .Some("Choose")
+        directory: if app.cwd.is_empty() { Option<str>.None } else { Option<str>.Some(app.cwd.clone()) }
+        can_choose_files: false
+        can_choose_directories: true
+    }
+    match try ui.desktop.open_files(opts) {
+        .Ok(picked) => {
+            let paths = picked?
+            if paths.is_empty() { return .None }
+            .Some(paths[0].clone())
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Off screen, lets the agents of `--send` work until no turn is in progress or `--wait`
+/// is over. `--allow` and `--deny` answer each approval request as the user would, and
+/// `--stop-after` stops the turn. The loop of the window does the same work in a real
+/// window: it watches each descriptor and sends `Msg.AgentWake`.
+priv fn run_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if a.wait == 0 { return }
+    let started = std.sys.Clock.now()
+    let stopped = false
+    let cmds = ui.Cmds.new<Msg>()
+    while app.turns.count() > 0 {
+        let passed = (std.sys.Clock.now() - started) / 1000000
+        if passed >= a.wait {
+            std.sys.Stdio.eprintln("suture: --wait ended while a turn was in progress")
+            break
+        }
+        if a.stop_after > 0 && passed >= a.stop_after && !stopped {
+            stopped = true
+            on(mut app, .Stop, mut cmds)
+        }
+        // The off-screen host has no descriptor watch, so each wake is tried here.
+        for watch in app.turns.watches() {
+            on(mut app, .AgentWake { thread: watch.thread }, mut cmds)
+        }
+        if a.answer is .Some(allow) {
+            if app.has_thread() && app.threads[app.selected].approval is .Some(_) {
+                // One frame with the request on screen, as the user sees it.
+                settle(mut r, mut app, a, mut st, 1)
+                if app.threads[app.selected].approval is .Some(request) {
+                    std.sys.Stdio.eprintln("suture: approval request \"${request.title}\": ${if allow { "allow" } else { "deny" }}")
+                }
+                on(mut app, if allow { .Approve } else { .Deny }, mut cmds)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(AGENT_POLL_MS))
+    }
+    r.invalidate(ui.app.MAIN)
+    settle(mut r, mut app, a, mut st, 6)
+}
+
+/// Time between two looks at the agents while `--wait` runs off screen.
+priv const AGENT_POLL_MS: i64 = 20
+
 /// Opens an off-screen window and draws `app` until the frame is stable.
-priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync, turns: u64) needs { ui.WindowHost } {
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync, turns: u64)
+    needs { ui.WindowHost, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     for _ in 0..turns {
         let go = r.next(
             mut app,
@@ -134,7 +220,8 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mu
 }
 
 /// Draws the window off screen and writes it to `path` as a PNG.
-priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
     defer r.close()
     r.set_quit_policy(.Explicit)
@@ -146,6 +233,16 @@ priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8 needs { ui.Window
         return 2u8
     }
     if a.stress { report_stress(mut r, mut app, a, mut st) }
+    run_agents(mut r, mut app, a, mut st)
+    defer app.turns.close_all()
+    if a.wait > 0 && a.open {
+        // The cards of the turn did not exist when the flags were read.
+        app.open = all_cards(app, app.selected)
+        app.sync_cards()
+        app.rev += 1
+        r.invalidate(ui.app.MAIN)
+        settle(mut r, mut app, a, mut st, 6)
+    }
     let ok = false
     let _ = r.with_window(ui.app.MAIN, |mut sh| { ok = sh.screenshot(path) })
     if !ok {
@@ -176,7 +273,8 @@ priv fn summary(samples: Vec<u64>) -> str {
 
 /// Measures three kinds of frame on the stress thread and prints the times:
 /// a full rebuild, a rebuild after one streamed piece of text, and a scroll.
-priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync) needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rounds: u64 = 40
     let rebuild: Vec<u64> = []
     let stream: Vec<u64> = []
@@ -220,10 +318,7 @@ priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: A
                         mut app,
                         ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy },
                         { s, mut v => { draw(s, mut v) } },
-                        { mut s, move m, move c => {
-                            on(mut s, move m, mut c)
-                            move c
-                        } },
+                        { mut _s, move _m, move c => { move c } },
                     )
                 }
             }
@@ -253,7 +348,7 @@ priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: A
 
 /// The executable entry: `blood build suture.main -o build/suture`.
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
+    provide { ui.WindowHost, std.sys.Host, suture.agent.Native, ui.desktop.Host.Live } {
         let a = parse_args(std.os.args())
         if a.error is .Some(message) {
             std.sys.Stdio.eprintln("suture: ${message}")
@@ -266,13 +361,14 @@ pub fn main() -> u8 {
         }
         let home = std.sys.Env.var("HOME") ?? ""
         let cwd = std.sys.Env.var("PWD") ?? ""
-        let app = start_app(a, cwd, home)
+        let data = data_folder(a, std.sys.Env.var("SUTURE_HOME") ?? "", home)
+        let app = start_app(a, cwd, home, data)
         if a.screenshot is .Some(path) {
             return run_screenshot(mut app, a, path)
         }
         if a.stress {
             // Measure off screen first, then show the same thread in a real window.
-            let probe = start_app(a, cwd, home)
+            let probe = start_app(a, cwd, home, data)
             let _ = run_stress_only(mut probe, a)
         }
         run_window(mut app, a)
@@ -280,7 +376,8 @@ pub fn main() -> u8 {
 }
 
 /// Runs the stress report with no screenshot.
-priv fn run_stress_only(mut app: App, a: Args) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+priv fn run_stress_only(mut app: App, a: Args) -> u8
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
     defer r.close()
     r.set_quit_policy(.Explicit)

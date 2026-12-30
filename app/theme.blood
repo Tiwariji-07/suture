@@ -170,6 +170,11 @@ pub const SIDEBAR_ROW_INSET: f32 = 10.0
 pub const SIDEBAR_ROW_H: f32 = 32.0
 pub const SIDEBAR_ROW_GAP: f32 = 10.0
 pub const SIDEBAR_GROUP_GAP: f32 = 8.0
+/// The small buttons in a sidebar row: "new thread here" and "delete".
+pub const ROW_ACTION: f32 = 24.0
+pub const ROW_ACTION_REST_OPACITY: f32 = 0.55
+/// Lines of warning that the sidebar shows before it counts the rest.
+pub const WARNINGS_MAX: u64 = 3
 /// Room for the window buttons of macOS, which sit over the top left corner.
 pub const TRAFFIC_LIGHTS_W: f32 = 92.0
 pub const STATUS_DOT: f32 = 8.0
@@ -177,6 +182,13 @@ pub const STATUS_DOT: f32 = 8.0
 // Top bar: `--workspace-topbar-height`.
 pub const TOPBAR_H: f32 = 52.0
 pub const TOPBAR_PAD_X: f32 = 20.0
+/// Room that the header needs to show the model, and to show the working directory.
+pub const HEADER_MODEL_MIN_W: f32 = 720.0
+pub const HEADER_CWD_MIN_W: f32 = 520.0
+/// Below this room the header shows only the title, a status mark and the Changes button.
+pub const HEADER_TIGHT_W: f32 = 460.0
+/// Room that the status label of the header takes from the title.
+pub const HEADER_STATUS_W: f32 = 210.0
 
 // Chat column: `--chat-content-max-width` is 46rem and the lane gutter is 3rem.
 pub const CHAT_MAX_W: f32 = 736.0
@@ -204,7 +216,17 @@ pub const TOOL_BODY_INDENT: f32 = 26.0
 pub const TOOL_BODY_PAD: f32 = 10.0
 /// Output lines that an open card shows before it cuts the rest.
 pub const TOOL_OUTPUT_MAX_LINES: u64 = 40
-pub const DIFF_MAX_LINES: u64 = 200
+/// The most room that the diff of a tool card takes. A longer diff scrolls in the card.
+pub const CARD_DIFF_MAX_H: f32 = 360.0
+
+// Changes panel: its share of the room beside the sidebar, and its limits.
+pub const CHANGES_SHARE: f32 = 0.5
+pub const CHANGES_SPLIT_SHARE: f32 = 0.64
+pub const CHANGES_MIN_W: f32 = 320.0
+/// Room that the panel leaves for the chat column.
+pub const CHANGES_CHAT_MIN_W: f32 = 340.0
+/// Room that the two columns of the side by side layout need beside the list of files.
+pub const CHANGES_SPLIT_BODY_MIN_W: f32 = 760.0
 
 // Composer.
 pub const COMPOSER_PAD_X: f32 = 16.0
@@ -263,3 +285,28 @@ pub fn font_mono_small() -> ui.Font { ui.Font.sized(TEXT_XS, ui.FACE_MONO) }
 
 /// The headline of the empty state: 18 pt semibold.
 pub fn font_title() -> ui.Font { ui.Font.sized(TEXT_LG, ui.FACE_SEMIBOLD) }
+
+/// Where a diff view sits: in a tool card, or in the Changes panel in one of its layouts.
+@derive(Copy, Eq, Show)
+pub enum DiffPlace { Card, Unified, Split }
+
+/// The colors and sizes of a diff view. The view in a tool card uses the smaller code face
+/// of the card and thinner rows than the Changes panel. The side by side layout needs more
+/// room for its two columns before it also shows the list of files.
+pub fn diff_theme(dark: bool, place: DiffPlace) -> suture.diffview.Theme {
+    let t = if dark { suture.diffview.Theme.dark() } else { suture.diffview.Theme.light() }
+    match place {
+        .Card => {
+            t.bg = palette(dark).code_bg
+            t.code = ui.Font.sized(TEXT_XS, ui.FACE_MONO)
+            t.line_h = 18.0
+            t.header_h = 28.0
+            t.separator_h = 22.0
+            t.gutter = 34.0
+            t.marker = 18.0
+        }
+        .Unified => {}
+        .Split => t.min_body_w = CHANGES_SPLIT_BODY_MIN_W
+    }
+    t
+}

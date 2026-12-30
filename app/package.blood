@@ -7,5 +7,10 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "suture.model" }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "suture.agent", source: .Path { path: "../pkg/agent" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "suture.store", source: .Path { path: "../pkg/store" }, caps: [.Fs] }
+        Dep { name: "suture.gitx", source: .Path { path: "../pkg/gitx" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "suture.diffview", source: .Path { path: "../pkg/diffview" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
     ]
 }

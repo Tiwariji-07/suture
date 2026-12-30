@@ -1,0 +1,145 @@
+/// The working folders of the threads: which of them are git repositories, which project a
+/// worktree belongs to, the folder that the user picks, and the worktree of a new thread.
+namespace suture
+
+/// What the app knows about one working folder.
+@derive(Eq, Show)
+pub struct Folder {
+    pub cwd: str
+    /// Root of the git repository that holds `cwd`. Empty when `cwd` is in no repository.
+    pub repo: str
+    /// The project folder that the sidebar shows `cwd` under. For a worktree of the app,
+    /// this is the repository that the worktree came from.
+    pub project: str
+}
+
+/// The project folder of `cwd` in the sidebar.
+pub fn App.project_of(app: App, cwd: str) -> str {
+    for f in app.folders {
+        if f.cwd == cwd { return f.project.clone() }
+    }
+    cwd.clone()
+}
+
+/// True when `cwd` is a worktree that the app made.
+pub fn App.is_worktree(app: App, cwd: str) -> bool {
+    for f in app.folders {
+        if f.cwd == cwd { return f.project != f.cwd }
+    }
+    false
+}
+
+/// Asks git about `cwd` one time and keeps the answer. The canned stream has no real
+/// folders, so it asks nothing.
+pub fn App.know(mut app: App, cwd: str) needs { std.sys.Env, std.sys.Process } {
+    if cwd.is_empty() || app.turns.mode is .Canned { return }
+    for f in app.folders {
+        if f.cwd == cwd { return }
+    }
+    let repo = ""
+    if (try suture.gitx.discover(cwd)) is .Ok(found) {
+        if found is .Some(r) { repo = r.root.clone() }
+    }
+    let project = cwd.clone()
+    if !repo.is_empty() && !app.data.is_empty() && cwd.starts_with(app.worktrees_dir()) {
+        // The first worktree in the list of git is the repository itself.
+        if (try suture.gitx.list_worktrees(cwd)) is .Ok(trees) {
+            if trees.len() > 0 { project = trees[0].path.clone() }
+        }
+    }
+    app.folders.push(Folder { cwd: cwd.clone(), repo, project })
+}
+
+/// Makes sure that the app knows the folder of the selected thread while that thread is
+/// new, because the empty state offers a worktree for a git repository.
+pub fn App.look_at_folder(mut app: App) needs { std.sys.Env, std.sys.Process } {
+    if !app.has_thread() { return }
+    if !app.threads[app.selected].messages.is_empty() { return }
+    app.know(app.threads[app.selected].cwd.clone())
+}
+
+/// True when the selected thread can start in a new worktree: it is new, the app has a
+/// data folder for worktrees, and its folder is a git repository.
+pub fn App.offers_worktree(app: App) -> bool {
+    if !app.has_thread() || app.data.is_empty() { return false }
+    let t = app.threads[app.selected]
+    if !t.messages.is_empty() { return false }
+    for f in app.folders {
+        if f.cwd == t.cwd { return !f.repo.is_empty() && f.project == f.cwd }
+    }
+    false
+}
+
+/// A path with no `/` at its end, and with each link in it resolved when the folder exists.
+pub fn clean_path(path: str) -> str needs { std.sys.Fs } {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47u8 { end -= 1 }
+    let cut = path[0..end].clone()
+    if cut.is_empty() { return cut }
+    std.sys.Fs.resolve(cut) ?? cut
+}
+
+/// Adds `folder` to the project folders that the settings keep.
+pub fn App.remember_project(mut app: App, folder: str) {
+    if !folder.is_empty() && !app.projects.contains(folder) { app.projects.push(folder.clone()) }
+}
+
+/// Uses the folder that the user picked. A new thread moves there. If the selected thread
+/// has messages, a new thread starts there. The folder becomes a known project.
+pub fn App.use_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let folder = clean_path(path)
+    if folder.is_empty() { return }
+    app.remember_project(folder)
+    // Ask git again: the user can have made a repository there since the last look.
+    app.folders.retain { f => f.cwd != folder }
+    app.cwd = folder.clone()
+    let reuse = app.has_thread() && app.threads[app.selected].messages.is_empty() && !app.busy()
+    if reuse {
+        app.threads[app.selected].cwd = folder
+        app.worktree_for = .None
+    } else {
+        app.new_thread()
+    }
+    app.rev += 1
+    app.save_thread(app.selected)
+    app.save_settings()
+    if app.changes.open { app.load_changes() }
+}
+
+/// Makes a worktree for the thread at `i` under the data folder, on a new branch from the
+/// commit that the repository has checked out, and moves the thread there. Returns the
+/// error text when git refuses.
+pub fn App.make_worktree(mut app: App, i: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cwd = app.threads[i].cwd.clone()
+    let id = app.threads[i].id
+    app.know(cwd)
+    let root = ""
+    for f in app.folders {
+        if f.cwd == cwd { root = f.repo.clone() }
+    }
+    if root.is_empty() || app.data.is_empty() { return .Some("Could not make the worktree: ${show_path(cwd, app.home)} is not a git repository.") }
+    let base = app.worktrees_dir()
+    for n in 0..WORKTREE_TRIES {
+        // Another data folder can have used the same thread id in this repository.
+        let slug = if n == 0 { "thread-${id}" } else { "thread-${id}-${n + 1}" }
+        let path = "${base}/${folder_name(root)}-${slug}"
+        match try suture.gitx.add_worktree(root, suture.gitx.WorktreeSpec { path: path.clone(), slug, base: "HEAD" }) {
+            .Ok(_) => {
+                // The same form that git gives for the path after a restart.
+                let made = clean_path(path)
+                app.threads[i].cwd = made.clone()
+                app.folders.push(Folder { cwd: made.clone(), repo: made, project: root })
+                return .None
+            }
+            .Err(e) => {
+                if !e.message.contains("already exists") {
+                    return .Some("Could not make the worktree: ${first_line(e.message, 240)}")
+                }
+            }
+        }
+    }
+    .Some("Could not make the worktree: the branch names for this thread are in use.")
+}
+
+/// Branch names that `make_worktree` tries before it gives up.
+priv const WORKTREE_TRIES: u64 = 20

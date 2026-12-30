@@ -1,0 +1,709 @@
+/// Tests for the parts of `on` that reach outside the window: turns through the replay
+/// driver of `suture.agent`, the data folder, working folders, worktrees and the diffs.
+/// The recordings come from `pkg/agent/testdata`. No test starts an agent CLI.
+namespace suture
+
+priv const TEXT: str = "pkg/agent/testdata/claude-text.jsonl"
+priv const EDIT: str = "pkg/agent/testdata/claude-edit.jsonl"
+priv const DENY: str = "pkg/agent/testdata/claude-deny.jsonl"
+priv const CODEX_EDIT: str = "pkg/agent/testdata/codex-edit.jsonl"
+
+priv fn act(mut app: App, msg: Msg) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, msg.clone(), mut cmds)
+}
+
+/// An app with one new thread whose turns play the recording at `path` in one wake.
+priv fn replay_app(path: str) -> App {
+    let app = new_app()
+    app.turns.mode = .Replay { path: path.clone(), interval_ms: 0 }
+    app
+}
+
+priv fn prompt(mut app: App, text: str) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    act(mut app, .Edit { op: .Insert { text: text.clone() } })
+    act(mut app, .Send)
+}
+
+/// Sends the wake of the driver, as the loop does, until the thread with `id` does not
+/// run: it waits for an approval, or its turn ended.
+priv fn pump(mut app: App, id: u64) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..3000u64 {
+        let .Some(i) = thread_index(app.threads, id) else { return }
+        if app.threads[i].status != .Running { return }
+        act(mut app, .AgentWake { thread: id })
+        if app.threads[i].status == .Running { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+priv fn tool_of(t: suture.model.Thread, name: str) -> Option<suture.model.ToolCall> {
+    let found: Option<suture.model.ToolCall> = .None
+    for m in t.messages {
+        for part in m.parts {
+            if part is .Tool { call } {
+                if call.name == name { found = .Some(call.clone()) }
+            }
+        }
+    }
+    found
+}
+
+priv fn git(dir: str, move args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = args
+    let results = std.sys.run_capture_batch([cmd], 1)?
+    assert results.len() == 1
+    assert results[0].status == std.sys.Exit.Code(0)
+}
+
+/// A repository at `root` with one commit that holds `hello.txt`.
+priv fn init_repo(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    git(root, ["init", "-q", "-b", "main"])?
+    git(root, ["config", "core.hooksPath", "/dev/null"])?
+    std.sys.write_text("$root/hello.txt", "hi\n")?
+    git(root, ["add", "--", "."])?
+    git(root, ["-c", "user.name=Test", "-c", "user.email=test.invalid", "commit", "--no-gpg-sign", "-qm", "base"])?
+}
+
+test "a turn runs through the driver from the prompt to the end" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "say hello")
+        assert app.threads[0].status == .Running
+        assert app.turns.count() == 1
+        // The loop watches one descriptor for the thread.
+        let watches = app.turns.watches()
+        assert watches.len() == 1
+        assert watches[0].fd >= 0
+        assert watches[0].thread == 1
+        pump(mut app, 1)
+        let t = app.threads[0]
+        assert t.status == .Idle
+        assert t.session_id == "id-1"
+        assert t.messages.len() == 2
+        assert message_text(t.messages[1]) == "HELLO"
+        // The driver is closed after the last event.
+        assert app.turns.count() == 0
+        assert app.turns.watches().is_empty()
+        assert !app.busy()
+    }
+}
+
+test "a wake for a thread with no driver changes nothing" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        let before = app.rev
+        act(mut app, .AgentWake { thread: 1 })
+        act(mut app, .AgentWake { thread: 99 })
+        assert app.rev == before
+        assert app.threads[0].status == .Idle
+    }
+}
+
+test "allow answers the driver, the edit gets its diff and the turn ends" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "change hi to hello")
+        pump(mut app, 1)
+        assert app.threads[0].status == .WaitingApproval
+        let .Some(request) = app.threads[0].approval.clone() else { assert false; return }
+        assert request.title.ends_with("hello.txt")
+        // The turn waits: its driver stays, and more wakes change nothing.
+        assert app.turns.count() == 1
+        act(mut app, .AgentWake { thread: 1 })
+        assert app.threads[0].status == .WaitingApproval
+        act(mut app, .Approve)
+        assert app.threads[0].approval is .None
+        assert app.threads[0].status == .Running
+        pump(mut app, 1)
+        let t = app.threads[0]
+        assert t.status == .Idle
+        let .Some(edit) = tool_of(t, "Edit") else { assert false; return }
+        assert edit.status == .Done
+        assert edit.diff.contains("-hi")
+        assert edit.diff.contains("+hello")
+        assert message_text(t.messages[1]) == "DONE"
+        assert app.turns.count() == 0
+    }
+}
+
+test "deny answers the driver, the tool shows as denied and the turn ends" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(DENY)
+        prompt(mut app, "write the file")
+        pump(mut app, 1)
+        assert app.threads[0].status == .WaitingApproval
+        act(mut app, .Deny)
+        assert app.threads[0].approval is .None
+        pump(mut app, 1)
+        let t = app.threads[0]
+        assert t.status == .Idle
+        let .Some(write) = tool_of(t, "Write") else { assert false; return }
+        assert write.status == .Denied
+        assert write.diff.is_empty()
+        assert message_text(t.messages[1]) == "DENIED"
+        assert app.turns.count() == 0
+    }
+}
+
+test "stop interrupts the driver while the approval waits" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "change hi to hello")
+        pump(mut app, 1)
+        assert app.threads[0].status == .WaitingApproval
+        act(mut app, .Stop)
+        let t = app.threads[0]
+        assert t.status == .Idle
+        assert t.approval is .None
+        // A stop is no failure. The thread keeps a note, and the open tool does not spin.
+        assert t.error == STOPPED_NOTE
+        let .Some(edit) = tool_of(t, "Edit") else { assert false; return }
+        assert edit.status == .Failed
+        assert app.turns.count() == 0
+        assert app.turns.watches().is_empty()
+        // The next prompt starts a new turn and clears the note.
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        prompt(mut app, "again")
+        assert app.threads[0].error == ""
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].messages.len() == 4
+    }
+}
+
+test "stop interrupts a turn before its first event" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        // One line each ten seconds: the turn runs and nothing arrives.
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 10000 }
+        prompt(mut app, "say hello")
+        assert app.busy()
+        act(mut app, .Stop)
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].error == STOPPED_NOTE
+        assert app.threads[0].messages.len() == 1
+        assert app.turns.count() == 0
+    }
+}
+
+test "a driver that does not start shows the error in the thread and the app goes on" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app("pkg/agent/testdata/no-such-recording.jsonl")
+        prompt(mut app, "say hello")
+        let t = app.threads[0]
+        assert t.status == .Failed
+        assert t.error.starts_with("Claude did not start: ")
+        assert t.messages.len() == 1
+        assert app.turns.count() == 0
+        assert !app.busy()
+        // The same thread takes the next prompt.
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        prompt(mut app, "say hello")
+        assert app.threads[0].status == .Running
+        assert app.threads[0].error == ""
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        assert message_text(app.threads[0].messages[2]) == "HELLO"
+    }
+}
+
+test "two threads run at the same time, each with its own driver" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "first thread")
+        app.turns.mode = .Replay { path: CODEX_EDIT, interval_ms: 0 }
+        act(mut app, .PickProvider { provider: .Codex })
+        act(mut app, .NewThread)
+        prompt(mut app, "second thread")
+        assert app.threads[0].provider == .Claude
+        assert app.threads[1].provider == .Codex
+        assert app.turns.count() == 2
+        let watches = app.turns.watches()
+        assert watches.len() == 2
+        assert watches[0].fd != watches[1].fd
+        pump(mut app, 1)
+        pump(mut app, 2)
+        assert app.threads[0].status == .WaitingApproval
+        assert app.threads[1].status == .WaitingApproval
+        // The answer goes to the selected thread only.
+        assert app.selected == 1
+        act(mut app, .Approve)
+        pump(mut app, 2)
+        assert app.threads[1].status == .Idle
+        assert message_text(app.threads[1].messages[1]) == "DONE"
+        assert app.threads[0].status == .WaitingApproval
+        assert app.turns.count() == 1
+        act(mut app, .Select { index: 0 })
+        act(mut app, .Deny)
+        pump(mut app, 1)
+        assert app.threads[0].status != .WaitingApproval
+        assert app.turns.count() <= 1
+    }
+}
+
+test "close_all ends each driver" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "first")
+        act(mut app, .NewThread)
+        prompt(mut app, "second")
+        assert app.turns.count() == 2
+        app.turns.close_all()
+        assert app.turns.count() == 0
+        assert app.turns.watches().is_empty()
+    }
+}
+
+test "the data folder comes from the flags, then from SUTURE_HOME, then from the home folder" {
+    assert data_folder(Args {}, "", "/home/me") == "/home/me/Library/Application Support/Suture"
+    assert data_folder(Args {}, "/data/suture", "/home/me") == "/data/suture"
+    assert data_folder(Args {}, "", "") == ""
+    // A demo and a screenshot never use the data of the user.
+    assert data_folder(Args { demo: true }, "/data/suture", "/home/me") == ""
+    assert data_folder(Args { stress: true }, "/data/suture", "/home/me") == ""
+    assert data_folder(Args { screenshot: .Some("a.png") }, "/data/suture", "/home/me") == ""
+    // `--data` names a folder for one run, also off screen.
+    assert data_folder(Args { data: .Some("/tmp/d") }, "/data/suture", "/home/me") == "/tmp/d"
+    assert data_folder(Args { data: .Some("/tmp/d"), screenshot: .Some("a.png") }, "", "") == "/tmp/d"
+    assert data_folder(Args { data: .Some("/tmp/d"), demo: true }, "", "") == ""
+}
+
+test "threads and settings come back after the app starts again" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let flags = Args { replay: .Some(TEXT), cwd: .Some(work.clone()) }
+
+        let app = start_app(flags, "/", "/home/me", data)
+        assert app.warnings.is_empty()
+        assert app.threads.len() == 1
+        assert app.threads[0].cwd == work
+        // A new thread is saved when it is made.
+        assert std.sys.Fs.exists("$data/threads/1.json")?
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        prompt(mut app, "say hello\nand more")
+        // The prompt is saved before the agent answers.
+        assert suture.store.load_thread(data, 1)?.messages.len() == 1
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        let saved = suture.store.load_thread(data, 1)?
+        assert saved == app.threads[0]
+        assert saved.title == "say hello"
+        assert saved.session_id == "id-1"
+        act(mut app, .NewThread)
+        act(mut app, .PickProvider { provider: .Codex })
+        act(mut app, .ToggleTheme)
+        act(mut app, .Select { index: 0 })
+        let settings = suture.store.load_settings(data)?
+        assert settings.theme == "light"
+        assert settings.selected_thread == .Some(1)
+        assert settings.default_provider == .Codex
+        assert settings.projects == [work.clone()]
+
+        // The second start has no `--cwd`, so it makes no thread.
+        let again = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert again.warnings.is_empty()
+        assert again.threads.len() == 2
+        assert again.threads[0] == app.threads[0]
+        assert again.threads[1].provider == .Codex
+        assert again.selected == 0
+        assert !again.dark
+        assert again.provider == .Codex
+        assert again.projects == [work.clone()]
+        assert again.next_id == 3
+        // A theme flag wins over the settings.
+        let dark = start_app(Args { replay: .Some(TEXT), theme_flag: true }, "/", "/home/me", data)
+        assert dark.dark
+
+        // A delete needs two clicks. It removes the file, and the thread stays away.
+        act(mut again, .DeleteThread { id: 2 })
+        assert again.confirm_delete == .Some(2)
+        assert again.threads.len() == 2
+        act(mut again, .DeleteThread { id: 2 })
+        assert again.confirm_delete is .None
+        assert again.threads.len() == 1
+        assert !std.sys.Fs.exists("$data/threads/2.json")?
+        let last = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert last.threads.len() == 1
+        assert last.threads[0].id == 1
+    }
+}
+
+test "a file that does not load gives one warning and the app goes on" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        suture.store.save_thread(data, suture.model.Thread.new(2, "good", .Claude))?
+        std.sys.write_text("$data/threads/7.json", "{ this is no thread")?
+        std.sys.write_text("$data/settings.json", "[]")?
+        let app = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert app.threads.len() == 1
+        assert app.threads[0].title == "good"
+        assert app.warnings.len() == 2
+        assert app.warnings[0].starts_with("Could not load settings.json: ")
+        assert app.warnings[1].starts_with("Could not load 7.json: ")
+        // A new thread does not take the id of the damaged file, and the damaged
+        // settings file stays for a repair.
+        assert app.next_id == 8
+        act(mut app, .ToggleTheme)
+        assert std.sys.Fs.read_text("$data/settings.json")? == "[]"
+        act(mut app, .NewThread)
+        assert app.threads[1].id == 8
+        assert std.sys.Fs.read_text("$data/threads/7.json")? == "{ this is no thread"
+    }
+}
+
+test "a thread that ran when the app closed is idle after the start, with a note" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let t = suture.model.Thread.new(1, "cut", .Claude)
+        t.push_user("go")
+        t.apply(.ToolStarted { call: suture.model.ToolCall { id: "a", name: "Bash", title: "ls", status: .Running } })
+        t.apply(.ApprovalRequested { approval: suture.model.Approval { request_id: "r", tool_id: "a", title: "ls" } })
+        suture.store.save_thread(data, t)?
+        let app = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].approval is .None
+        assert app.threads[0].error == CLOSED_NOTE
+        let .Some(call) = tool_of(app.threads[0], "Bash") else { assert false; return }
+        assert call.status == .Failed
+        assert !app.busy()
+    }
+}
+
+test "a run with no data folder writes no file" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some("/work/demo") }, "/", "/home/me", "")
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        prompt(mut app, "say hello")
+        pump(mut app, 1)
+        act(mut app, .ToggleTheme)
+        act(mut app, .NewThread)
+        act(mut app, .DeleteThread { id: 2 })
+        act(mut app, .DeleteThread { id: 2 })
+        assert app.threads.len() == 1
+        assert app.warnings.is_empty()
+    }
+}
+
+test "the first new thread uses --cwd, the provider flag and one empty thread only" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let flags = Args { replay: .Some(TEXT), cwd: .Some("${work}/"), provider: .Some(.Codex) }
+        let app = start_app(flags, "/somewhere", "/home/me", data)
+        assert app.threads.len() == 1
+        assert app.threads[0].cwd == work
+        assert app.threads[0].provider == .Codex
+        // The same flags again find the empty thread and make no second one.
+        let again = start_app(flags, "/somewhere", "/home/me", data)
+        assert again.threads.len() == 1
+        assert again.selected == 0
+        // With no `--cwd`, the folder that the app started in is used. The root is no folder.
+        let here = start_app(Args { replay: .Some(TEXT) }, work, "/home/me", "")
+        assert here.threads[0].cwd == work
+        let root = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", "")
+        assert root.threads[0].cwd == ""
+    }
+}
+
+test "a prompt with no folder asks for the folder picker and keeps the draft" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", "")
+        prompt(mut app, "say hello")
+        assert app.pick_request
+        assert app.composer.text == "say hello"
+        assert app.threads[0].messages.is_empty()
+        assert app.turns.count() == 0
+    }
+}
+
+test "the picked folder moves a new thread, and starts a thread beside one with messages" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        std.sys.Fs.make_dir_all("${tmp.path()}/one")?
+        std.sys.Fs.make_dir_all("${tmp.path()}/two")?
+        let first = clean_path("${tmp.path()}/one")
+        let second = clean_path("${tmp.path()}/two")
+        let app = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", "")
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        act(mut app, .PickFolder)
+        assert app.pick_request
+        app.pick_request = false
+        act(mut app, .FolderPicked { path: "${first}/" })
+        assert app.threads.len() == 1
+        assert app.threads[0].cwd == first
+        assert app.projects == [first.clone()]
+        assert app.cwd == first
+        prompt(mut app, "say hello")
+        pump(mut app, 1)
+        // The thread has messages now, so the next folder gets a new thread.
+        act(mut app, .FolderPicked { path: second.clone() })
+        assert app.threads.len() == 2
+        assert app.selected == 1
+        assert app.threads[0].cwd == first
+        assert app.threads[1].cwd == second
+        assert app.projects == [first.clone(), second.clone()]
+        assert app.groups() == [first.clone(), second.clone()]
+        // The plus sign of a folder starts a thread there.
+        act(mut app, .NewThreadIn { cwd: first.clone() })
+        assert app.threads[2].cwd == first
+        assert app.sidebar_order() == [0u64, 2u64, 1u64]
+        // An empty answer of the picker changes nothing.
+        act(mut app, .FolderPicked { path: "" })
+        assert app.threads.len() == 3
+    }
+}
+
+test "a known project folder with no thread stays in the sidebar" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        app.projects = ["/work/other", "/work/demo"]
+        assert app.groups() == ["/work/demo", "/work/other"]
+        assert app.sidebar_order() == [0u64]
+    }
+}
+
+test "a new thread in a git repository can start in a new worktree" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        // The path of a temporary folder can go through a link. The app must know its
+        // worktrees also when the data folder is named in that form.
+        let named = "${tmp.path()}/data"
+        let repo = clean_path(tmp.path())
+        repo.push("/project")
+        init_repo(repo)?
+        let flags = Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }
+        let app = start_app(flags, "/", "/home/me", named)
+        let data = clean_path(named)
+        assert app.data == data
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        assert app.offers_worktree()
+        // The default is to work in the folder directly.
+        assert app.worktree_for is .None
+        act(mut app, .ToggleWorktree)
+        assert app.worktree_for == .Some(1)
+        act(mut app, .ToggleWorktree)
+        assert app.worktree_for is .None
+        act(mut app, .ToggleWorktree)
+        prompt(mut app, "say hello")
+        let made = "${data}/worktrees/project-thread-1"
+        assert app.threads[0].error == ""
+        assert app.threads[0].cwd == made
+        assert std.sys.Fs.exists("${made}/hello.txt")?
+        assert app.worktree_for is .None
+        assert app.is_worktree(made)
+        // The sidebar keeps the thread under the repository that it came from.
+        assert app.project_of(made) == repo
+        assert app.groups() == [repo.clone()]
+        assert !app.offers_worktree()
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        let .Ok(trees) = try suture.gitx.list_worktrees(repo) else { assert false; return }
+        assert trees.len() == 2
+        assert trees[1].branch == "suture/thread-1"
+
+        // After a start, git says which repository the worktree belongs to.
+        let again = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", named)
+        assert again.threads[0].cwd == made
+        assert again.project_of(made) == repo
+        assert again.is_worktree(made)
+        // The next new thread starts in the repository, not in the worktree.
+        act(mut again, .NewThread)
+        assert again.threads[1].cwd == repo
+    }
+}
+
+test "the worktree choice needs a repository and a data folder" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let plain = clean_path(tmp.path())
+        let data = "${plain}/data"
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(plain.clone()) }, "/", "/home/me", data)
+        assert !app.offers_worktree()
+        act(mut app, .ToggleWorktree)
+        assert app.worktree_for is .None
+        let repo = "${plain}/project"
+        init_repo(repo)?
+        let off = start_app(Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }, "/", "/home/me", "")
+        assert !off.offers_worktree()
+    }
+}
+
+test "a worktree that git refuses shows the error in the thread and starts no turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let base = clean_path(tmp.path())
+        let repo = "${base}/empty"
+        std.sys.Fs.make_dir_all(repo)?
+        // A repository with no commit has nothing to make a worktree from.
+        git(repo, ["init", "-q", "-b", "main"])?
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }, "/", "/home/me", "${base}/data")
+        assert app.offers_worktree()
+        act(mut app, .ToggleWorktree)
+        prompt(mut app, "say hello")
+        assert app.threads[0].status == .Failed
+        assert app.threads[0].error.starts_with("Could not make the worktree: ")
+        assert app.threads[0].cwd == repo
+        assert app.turns.count() == 0
+    }
+}
+
+test "the Changes panel shows the diff of the folder and reads it again when a turn ends" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let repo = clean_path(tmp.path())
+        repo.push("/project")
+        init_repo(repo)?
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }, "/", "/home/me", "")
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        assert !app.changes.open
+        act(mut app, .ToggleChanges)
+        assert app.changes.open
+        assert app.changes.note == ""
+        assert app.changes.views.len() == 1
+        assert app.changes.files == 0
+        // A change on disk shows after the turn, with no action of the user.
+        std.sys.write_text("${repo}/hello.txt", "hello\n")?
+        std.sys.write_text("${repo}/new.txt", "new\n")?
+        prompt(mut app, "say hello")
+        assert app.changes.files == 0
+        pump(mut app, 1)
+        assert app.changes.files == 2
+        assert app.changes.views.len() == 1
+        assert !app.changes.split
+        act(mut app, .ChangesSplit { on: true })
+        assert app.changes.split
+        assert app.changes.files == 2
+        act(mut app, .ChangesView { ev: .Toggle { file: 0 } })
+        act(mut app, .ChangesView { ev: .Scroll { dy: 12.0 } })
+        act(mut app, .ToggleTheme)
+        assert app.changes.views.len() == 1
+        act(mut app, .Resized { w: 900.0, h: 500.0 })
+        assert app.win_w == 900.0
+        act(mut app, .ToggleChanges)
+        assert !app.changes.open
+        assert app.changes.views.is_empty()
+    }
+}
+
+test "the Changes panel shows one line for a folder that is no repository" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let plain = clean_path(tmp.path())
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(plain.clone()) }, "/", "/home/me", "")
+        act(mut app, .ToggleChanges)
+        assert app.changes.views.is_empty()
+        assert app.changes.note.ends_with(" is not a git repository.")
+        let none = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", "")
+        act(mut none, .ToggleChanges)
+        assert none.changes.note == "This thread has no folder."
+    }
+}
+
+test "the Changes panel follows the selected thread, and the demo shows the diffs of its tools" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, changes: true, split: true }, "", "", "")
+        assert app.changes.open && app.changes.split
+        assert app.changes.files == 1
+        act(mut app, .Select { index: 4 })
+        assert app.changes.files == 0
+        assert app.changes.views.len() == 1
+    }
+}
+
+test "an open tool card with a diff has a diff view, and a closed card has none" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true }, "", "", "")
+        let key = CardKey { thread: 1, msg: 1, part: 3 }
+        // `--demo` starts with this card open.
+        let .Some(d) = app.card_diff(key) else { assert false; return }
+        assert app.card_diffs.len() == 1
+        let before = message_stamp(app, 1, 1, app.threads[0].messages[1])
+        act(mut app, .CardView { key, ev: .Scroll { dy: 40.0 } })
+        assert app.card_diffs[d].rev == 1
+        // The message draws again after an event of its diff view.
+        assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != before
+        // A card with no diff gets no view.
+        act(mut app, .ToggleCard { key: CardKey { thread: 1, msg: 1, part: 2 } })
+        assert app.card_diffs.len() == 1
+        act(mut app, .ToggleTheme)
+        assert app.card_diffs.len() == 1
+        assert app.card_diffs[0].rev == 0
+        act(mut app, .ToggleCard { key })
+        assert app.card_diff(key) is .None
+        assert app.card_diffs.is_empty()
+    }
+}
+
+test "the diff of a tool gets its view when it arrives in an open card" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "change hi to hello")
+        pump(mut app, 1)
+        let key = CardKey { thread: 1, msg: 1, part: 1 }
+        assert app.threads[0].messages[1].parts[1] is .Tool { .. }
+        act(mut app, .ToggleCard { key })
+        assert app.card_diff(key) is .None
+        act(mut app, .Approve)
+        pump(mut app, 1)
+        assert app.card_diff(key) is .Some(_)
+    }
+}
+
+test "a delete keeps the selection, stops the turn of the thread and leaves one thread" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "first")
+        act(mut app, .NewThread)
+        act(mut app, .NewThread)
+        assert app.selected == 2
+        // The second click must be on the same thread.
+        act(mut app, .DeleteThread { id: 1 })
+        act(mut app, .DeleteThread { id: 2 })
+        assert app.threads.len() == 3
+        assert app.confirm_delete == .Some(2)
+        // Another action takes the question away.
+        act(mut app, .ToggleTheme)
+        assert app.confirm_delete is .None
+        // A timer or an agent does not.
+        act(mut app, .DeleteThread { id: 1 })
+        act(mut app, .Tick)
+        act(mut app, .AgentWake { thread: 1 })
+        assert app.confirm_delete == .Some(1)
+        assert app.turns.count() == 1
+        act(mut app, .DeleteThread { id: 1 })
+        assert app.threads.len() == 2
+        assert app.turns.count() == 0
+        // The selected thread is the same one as before.
+        assert app.threads[app.selected].id == 3
+        act(mut app, .DeleteThread { id: 3 })
+        act(mut app, .DeleteThread { id: 3 })
+        assert app.threads.len() == 1
+        assert app.threads[app.selected].id == 2
+        act(mut app, .DeleteThread { id: 2 })
+        act(mut app, .DeleteThread { id: 2 })
+        // The app always has a thread to write in.
+        assert app.threads.len() == 1
+        assert app.threads[0].id == 4
+        assert app.threads[0].messages.is_empty()
+        act(mut app, .DeleteThread { id: 99 })
+        assert app.confirm_delete is .None
+    }
+}

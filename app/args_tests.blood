@@ -47,95 +47,144 @@ test "numbers and sizes parse" {
 }
 
 test "the default start is one new thread in the dark theme" {
-    let app = start_app(Args {}, "/work/demo", "/home/me")
-    assert app.dark
-    assert app.threads.len() == 1
-    assert app.threads[0].messages.is_empty()
-    assert app.threads[0].cwd == "/work/demo"
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args {}, "/work/demo", "/home/me", "")
+        assert app.dark
+        assert app.threads.len() == 1
+        assert app.threads[0].messages.is_empty()
+        assert app.threads[0].cwd == "/work/demo"
+    }
 }
 
 test "the demo start shows every status and every part kind" {
-    let app = start_app(Args { demo: true, light: true }, "", "")
-    assert !app.dark
-    let idle = false
-    let running = false
-    let waiting = false
-    let failed = false
-    let text = false
-    let thinking = false
-    let pending = false
-    let run_tool = false
-    let done = false
-    let fail_tool = false
-    let denied = false
-    let diff = false
-    for t in app.threads {
-        match t.status {
-            .Idle => idle = true
-            .Running => running = true
-            .WaitingApproval => waiting = true
-            .Failed => failed = true
-        }
-        if t.status == .WaitingApproval { assert t.approval is .Some(_) }
-        for m in t.messages {
-            for part in m.parts {
-                match part {
-                    .Text { .. } => text = true
-                    .Thinking { .. } => thinking = true
-                    .Tool { call } => {
-                        match call.status {
-                            .Pending => pending = true
-                            .Running => run_tool = true
-                            .Done => done = true
-                            .Failed => fail_tool = true
-                            .Denied => denied = true
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, light: true }, "", "", "")
+        assert !app.dark
+        let idle = false
+        let running = false
+        let waiting = false
+        let failed = false
+        let text = false
+        let thinking = false
+        let pending = false
+        let run_tool = false
+        let done = false
+        let fail_tool = false
+        let denied = false
+        let diff = false
+        for t in app.threads {
+            match t.status {
+                .Idle => idle = true
+                .Running => running = true
+                .WaitingApproval => waiting = true
+                .Failed => failed = true
+            }
+            if t.status == .WaitingApproval { assert t.approval is .Some(_) }
+            for m in t.messages {
+                for part in m.parts {
+                    match part {
+                        .Text { .. } => text = true
+                        .Thinking { .. } => thinking = true
+                        .Tool { call } => {
+                            match call.status {
+                                .Pending => pending = true
+                                .Running => run_tool = true
+                                .Done => done = true
+                                .Failed => fail_tool = true
+                                .Denied => denied = true
+                            }
+                            if !call.diff.is_empty() { diff = true }
                         }
-                        if !call.diff.is_empty() { diff = true }
                     }
                 }
             }
         }
+        assert idle && running && waiting && failed
+        assert text && thinking
+        assert pending && run_tool && done && fail_tool && denied && diff
+        // The card with the diff starts open.
+        assert app.open.len() == 1
+        let k = app.open[0]
+        if app.threads[0].messages[k.msg].parts[k.part] is .Tool { call } {
+            assert !call.diff.is_empty()
+        } else {
+            assert false
+        }
+        // Thread ids are unique, and the next new thread gets a new one.
+        assert app.next_id == 7
     }
-    assert idle && running && waiting && failed
-    assert text && thinking
-    assert pending && run_tool && done && fail_tool && denied && diff
-    // The card with the diff starts open.
-    assert app.open.len() == 1
-    let k = app.open[0]
-    if app.threads[0].messages[k.msg].parts[k.part] is .Tool { call } {
-        assert !call.diff.is_empty()
-    } else {
-        assert false
-    }
-    // Thread ids are unique, and the next new thread gets a new one.
-    assert app.next_id == 7
 }
 
 test "the stress start has one thread with the asked number of messages" {
-    let app = start_app(Args { stress: true }, "", "")
-    assert app.threads.len() == 1
-    assert app.threads[0].messages.len() == 500
-    let small = start_app(Args { stress: true, messages: 7 }, "", "")
-    assert small.threads[0].messages.len() == 7
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { stress: true }, "", "", "")
+        assert app.threads.len() == 1
+        assert app.threads[0].messages.len() == 500
+        let small = start_app(Args { stress: true, messages: 7 }, "", "", "")
+        assert small.threads[0].messages.len() == 7
+    }
 }
 
 test "thread, open, draft, send and ticks prepare a state for a screenshot" {
-    let app = start_app(Args { demo: true, thread: 4, open: true, draft: "line one\\nline two" }, "", "")
-    assert app.selected == 3
-    assert app.open.len() == 2
-    assert app.composer.text == "line one\nline two"
-    assert app.composer_focused
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, thread: 4, open: true, draft: "line one\\nline two" }, "", "", "")
+        assert app.selected == 3
+        assert app.open.len() == 2
+        assert app.composer.text == "line one\nline two"
+        assert app.composer_focused
 
-    let sent = start_app(Args { send: "change it", ticks: 400 }, "", "")
-    assert sent.threads[0].status == .WaitingApproval
-    let allowed = start_app(Args { send: "change it", ticks: 400, answer: .Some(true) }, "", "")
-    assert allowed.threads[0].status == .Idle
+        let sent = start_app(Args { demo: true, send: "change it", ticks: 400 }, "", "", "")
+        assert sent.threads[0].status == .WaitingApproval
+        let allowed = start_app(Args { demo: true, send: "change it", ticks: 400, answer: .Some(true) }, "", "", "")
+        assert allowed.threads[0].status == .Idle
+    }
 }
 
 test "all_cards lists the tool and thinking parts of a thread" {
-    let app = start_app(Args { demo: true }, "", "")
-    let cards = all_cards(app, 0)
-    assert cards.len() == 4
-    assert cards[0] == CardKey { thread: 1, msg: 1, part: 0 }
-    assert all_cards(app, 99).is_empty()
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true }, "", "", "")
+        let cards = all_cards(app, 0)
+        assert cards.len() == 4
+        assert cards[0] == CardKey { thread: 1, msg: 1, part: 0 }
+        assert all_cards(app, 99).is_empty()
+    }
+}
+
+test "the flags for folders, data, agents and the Changes panel are read" {
+    let a = parse_args(["--cwd", "/work/x", "--data", "/tmp/d", "--provider", "codex", "--worktree", "--replay", "r.jsonl", "--changes", "--split", "--wait", "9000", "--stop-after", "400", "--ask-delete"])
+    assert a.error is .None
+    assert a.cwd == .Some("/work/x")
+    assert a.data == .Some("/tmp/d")
+    assert a.provider == .Some(.Codex)
+    assert a.worktree && a.changes && a.split && a.ask_delete
+    assert a.replay == .Some("r.jsonl")
+    assert a.wait == 9000
+    assert a.stop_after == 400
+    assert parse_args(["--provider", "claude"]).provider == .Some(.Claude)
+    assert parse_args(["--provider", "other"]).error == .Some("--provider needs claude or codex")
+    assert parse_args(["--cwd"]).error == .Some("--cwd needs a value")
+    assert parse_args(["--wait", "soon"]).error == .Some("--wait needs a number")
+    // A theme flag is remembered, so that the settings do not change the theme.
+    assert !parse_args([]).theme_flag
+    assert parse_args(["--light"]).theme_flag
+    assert parse_args(["--dark"]).theme_flag
+    assert !parse_args(["--dark"]).light
+}
+
+test "--replay plays a recording, --demo plays the built-in stream and all other runs are live" {
+    provide { std.sys.Host, suture.agent.Native } {
+        assert start_app(Args { demo: true }, "", "", "").turns.mode == .Canned
+        assert start_app(Args { stress: true, messages: 3 }, "", "", "").turns.mode == .Canned
+        assert start_app(Args {}, "/", "", "").turns.mode == .Live
+        let replay = start_app(Args { replay: .Some("r.jsonl") }, "/", "", "")
+        assert replay.turns.mode == AgentMode.Replay { path: "r.jsonl", interval_ms: REPLAY_MS }
+    }
+}
+
+test "--ask-delete shows the delete question of the selected thread" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, thread: 2, ask_delete: true }, "", "", "")
+        assert app.confirm_delete == .Some(app.threads[app.selected].id)
+        assert app.threads.len() == 6
+    }
 }

@@ -1,0 +1,124 @@
+/// The data folder: where it is, and the calls that load and save the threads and the
+/// settings. A file that does not load or save gives one line of warning, and the app goes on.
+namespace suture
+
+/// The data folder for this run. An empty text means that this run reads and writes no file.
+///
+/// `--data DIR` names the folder for one run. Without it, `--demo`, `--stress` and
+/// `--screenshot` use no folder, so they never write to the data of the user. All other
+/// runs use `$SUTURE_HOME`, or `~/Library/Application Support/Suture` when it is not set.
+pub fn data_folder(a: Args, suture_home: str, home: str) -> str {
+    if a.demo || a.stress { return "" }
+    if a.data is .Some(dir) { return dir.clone() }
+    if a.screenshot is .Some(_) { return "" }
+    if !suture_home.is_empty() { return suture_home.clone() }
+    if home.is_empty() { return "" }
+    "${home}/Library/Application Support/Suture"
+}
+
+/// The folder that holds the worktrees of this data folder.
+pub fn App.worktrees_dir(app: App) -> str { "${app.data}/worktrees" }
+
+/// The note that a thread keeps when the app closed while its turn ran.
+pub const CLOSED_NOTE: str = "The app closed before this turn ended."
+
+/// Adds one line to the warnings of the sidebar. The same line shows one time only.
+pub fn App.warn(mut app: App, line: str) {
+    if !app.warnings.contains(line) { app.warnings.push(line.clone()) }
+}
+
+priv fn store_line(what: str, e: suture.store.Error) -> str {
+    "${what} ${folder_name(e.path)}: ${first_line(e.message, 120)}"
+}
+
+/// The thread id in the name of a thread file, for example 12 for `threads/12.json`.
+priv fn file_id(path: str) -> u64 {
+    let name = folder_name(path)
+    let stem = std.text.strip_suffix(name, ".json") ?? name
+    parse_number(stem) ?? 0
+}
+
+/// A thread from a file has no agent process. A turn that ran when the app closed is over.
+priv fn settle_loaded(mut t: suture.model.Thread) {
+    if t.status != .Running && t.status != .WaitingApproval { return }
+    settle_tools(mut t, .Failed)
+    t.apply(.TurnCompleted)
+    t.error = CLOSED_NOTE
+}
+
+/// Reads the settings and the threads from the data folder. `keep_theme` is true when a
+/// flag set the theme, so the settings must not change it. Returns the id of the thread
+/// that was selected when the settings were saved.
+pub fn App.load(mut app: App, keep_theme: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let wanted: Option<u64> = .None
+    if app.data.is_empty() { return wanted }
+    match try suture.store.load_settings(app.data) {
+        .Ok(s) => {
+            if !keep_theme { app.dark = s.theme != "light" }
+            app.provider = s.default_provider
+            app.default_model = s.default_model.clone()
+            app.projects = s.projects.clone()
+            wanted = s.selected_thread
+        }
+        .Err(e) => {
+            // The damaged file stays as it is, so that the user can repair it.
+            app.settings_ok = false
+            app.warn(store_line("Could not load", e))
+        }
+    }
+    let most: u64 = 0
+    match try suture.store.list_threads(app.data) {
+        .Ok(list) => {
+            for e in list.errors {
+                most = std.num.max(most, file_id(e.path))
+                app.warn(store_line("Could not load", e))
+            }
+            let threads = list.threads.clone()
+            threads.sort_by { a, b => a.id.cmp(b.id) }
+            for t in mut threads {
+                most = std.num.max(most, t.id)
+                settle_loaded(mut t)
+            }
+            app.threads = threads
+        }
+        .Err(e) => app.warn(store_line("Could not load", e))
+    }
+    // A new thread never takes the id of a file that did not load.
+    app.next_id = most + 1
+    let base = app.worktrees_dir()
+    for i in 0..app.threads.len() {
+        if app.threads[i].cwd.starts_with(base) { app.know(app.threads[i].cwd.clone()) }
+    }
+    wanted
+}
+
+/// Saves the thread at `i`.
+pub fn App.save_thread(mut app: App, i: u64) needs { std.sys.Fs } {
+    if app.data.is_empty() || i >= app.threads.len() { return }
+    if (try suture.store.save_thread(app.data, app.threads[i])) is .Err(e) {
+        app.warn(store_line("Could not save", e))
+    }
+}
+
+/// Deletes the file of the thread with `id`.
+pub fn App.forget_thread(mut app: App, id: u64) needs { std.sys.Fs } {
+    if app.data.is_empty() { return }
+    if (try suture.store.delete_thread(app.data, id)) is .Err(e) {
+        app.warn(store_line("Could not delete", e))
+    }
+}
+
+/// Saves the theme, the selection, the provider and the project folders.
+pub fn App.save_settings(mut app: App) needs { std.sys.Fs } {
+    if app.data.is_empty() || !app.settings_ok { return }
+    let settings = suture.store.Settings {
+        theme: if app.dark { "dark" } else { "light" }
+        selected_thread: if app.has_thread() { .Some(app.threads[app.selected].id) } else { .None }
+        default_provider: app.provider
+        default_model: app.default_model.clone()
+        projects: app.projects.clone()
+    }
+    if (try suture.store.save_settings(app.data, settings)) is .Err(e) {
+        app.warn(store_line("Could not save", e))
+    }
+}

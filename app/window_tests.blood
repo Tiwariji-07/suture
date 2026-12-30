@@ -8,16 +8,22 @@ priv fn frame(mut w: ui.Scene<Msg>, app: App) {
 }
 
 /// Sends one input through the scene, then draws the frame that results.
-priv fn input(mut w: ui.Scene<Msg>, mut app: App, ev: ui.Input) {
+priv fn input(mut w: ui.Scene<Msg>, mut app: App, ev: ui.Input) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     w.input_with(
         mut app,
         ev,
         { s, mut v => { draw(s, mut v) } },
         { mut s, move m, move c => {
-            on(mut s, move m, mut c)
+            s.inbox.push(move m)
             move c
         } },
     )
+    // `on` uses services, so it runs after the scene call, as in the loop of the window.
+    let cmds = ui.Cmds.new<Msg>()
+    for m in move std.mem.take(mut app.inbox) {
+        on(mut app, m, mut cmds)
+    }
+    w.invalidate()
     frame(mut w, app)
 }
 
@@ -33,198 +39,226 @@ priv fn card_head(thread: u64, msg: u64, kind: str, part: u64) -> ui.Id {
     messages_id(thread).child("lane").child("column").index(msg).child(kind).index(part).child("head")
 }
 
-priv fn demo() -> App { start_app(Args { demo: true }, "", "") }
+priv fn demo() -> App needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } { start_app(Args { demo: true }, "", "", "") }
 
 test "every demo thread draws in both themes and at a small size" {
-    for dark in [true, false] {
-        let app = demo()
-        app.dark = dark
-        for i in 0..app.threads.len() {
-            app.selected = i
-            app.open = all_cards(app, i)
-            let w = open_scene(app)
-            assert w.node_count() > 40
-            assert w.rect_of(composer_id()) is .Some(_)
-            let small = ui.Scene.open<Msg>(512, WINDOW_MIN_W, WINDOW_MIN_H)
-            frame(mut small, app)
-            assert small.node_count() > 40
+    provide { std.sys.Host, suture.agent.Native } {
+        for dark in [true, false] {
+            let app = demo()
+            app.dark = dark
+            for i in 0..app.threads.len() {
+                app.selected = i
+                app.open = all_cards(app, i)
+                let w = open_scene(app)
+                assert w.node_count() > 40
+                assert w.rect_of(composer_id()) is .Some(_)
+                let small = ui.Scene.open<Msg>(512, WINDOW_MIN_W, WINDOW_MIN_H)
+                frame(mut small, app)
+                assert small.node_count() > 40
+            }
         }
     }
 }
 
 test "the empty state draws a headline and no message list" {
-    let app = App.new(true, "/work/demo", "/home/me")
+    let app = new_app()
     let w = open_scene(app)
     assert w.rect_of(messages_id(1)) is .None
     assert w.rect_of(ui.key("root").child("main").child("thread").index(1).child("empty")) is .Some(_)
 }
 
 test "the sidebar is 256 points wide and the chat column is at most 736 points wide" {
-    let app = demo()
-    let w = open_scene(app)
-    let .Some(side) = w.rect_of(ui.key("root").child("side")) else { assert false; return }
-    assert side.w == SIDEBAR_W
-    let .Some(column) = w.rect_of(messages_id(1).child("lane").child("column")) else { assert false; return }
-    assert column.w == CHAT_MAX_W
-    let .Some(card) = w.rect_of(ui.key("root").child("main").child("composer").child("card")) else { assert false; return }
-    assert card.w == CHAT_MAX_W
-    // The column and the composer share one center line.
-    assert std.f32.abs((column.x + column.w * 0.5) - (card.x + card.w * 0.5)) < 0.5
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let .Some(side) = w.rect_of(ui.key("root").child("side")) else { assert false; return }
+        assert side.w == SIDEBAR_W
+        let .Some(column) = w.rect_of(messages_id(1).child("lane").child("column")) else { assert false; return }
+        assert column.w == CHAT_MAX_W
+        let .Some(card) = w.rect_of(ui.key("root").child("main").child("composer").child("card")) else { assert false; return }
+        assert card.w == CHAT_MAX_W
+        // The column and the composer share one center line.
+        assert std.f32.abs((column.x + column.w * 0.5) - (card.x + card.w * 0.5)) < 0.5
+    }
 }
 
 test "a click on a tool row opens the card and a second click closes it" {
-    let app = demo()
-    app.open = []
-    let w = open_scene(app)
-    let head = card_head(1, 1, "tool", 3)
-    let key = CardKey { thread: 1, msg: 1, part: 3 }
-    assert w.rect_of(head) is .Some(_)
-    let body = messages_id(1).child("lane").child("column").index(1).child("tool").index(3).child("body")
-    assert w.rect_of(body) is .None
-    input(mut w, mut app, .Activate { id: head })
-    assert app.is_open(key)
-    assert w.rect_of(body) is .Some(_)
-    assert w.rect_of(body.child("frame").child("diff")) is .Some(_)
-    input(mut w, mut app, .Activate { id: head })
-    assert !app.is_open(key)
-    assert w.rect_of(body) is .None
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        app.open = []
+        let w = open_scene(app)
+        let head = card_head(1, 1, "tool", 3)
+        let key = CardKey { thread: 1, msg: 1, part: 3 }
+        assert w.rect_of(head) is .Some(_)
+        let body = messages_id(1).child("lane").child("column").index(1).child("tool").index(3).child("body")
+        assert w.rect_of(body) is .None
+        input(mut w, mut app, .Activate { id: head })
+        assert app.is_open(key)
+        assert w.rect_of(body) is .Some(_)
+        assert w.rect_of(body.child("frame").child("diff")) is .Some(_)
+        input(mut w, mut app, .Activate { id: head })
+        assert !app.is_open(key)
+        assert w.rect_of(body) is .None
+    }
 }
 
 test "a click on the thinking row opens the thinking text" {
-    let app = demo()
-    app.open = []
-    let w = open_scene(app)
-    let head = card_head(1, 1, "think", 0)
-    input(mut w, mut app, .Activate { id: head })
-    assert app.is_open(CardKey { thread: 1, msg: 1, part: 0 })
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        app.open = []
+        let w = open_scene(app)
+        let head = card_head(1, 1, "think", 0)
+        input(mut w, mut app, .Activate { id: head })
+        assert app.is_open(CardKey { thread: 1, msg: 1, part: 0 })
+    }
 }
 
 test "an open card with output but no diff shows the output only" {
-    let app = demo()
-    app.open = [CardKey { thread: 1, msg: 1, part: 4 }]
-    let w = open_scene(app)
-    let frame_id = messages_id(1).child("lane").child("column").index(1).child("tool").index(4).child("body").child("frame")
-    assert w.rect_of(frame_id.child("output")) is .Some(_)
-    assert w.rect_of(frame_id.child("diff")) is .None
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        app.open = [CardKey { thread: 1, msg: 1, part: 4 }]
+        let w = open_scene(app)
+        let frame_id = messages_id(1).child("lane").child("column").index(1).child("tool").index(4).child("body").child("frame")
+        assert w.rect_of(frame_id.child("output")) is .Some(_)
+        assert w.rect_of(frame_id.child("diff")) is .None
+    }
 }
 
 test "a click on a sidebar row selects the thread" {
-    let app = demo()
-    let w = open_scene(app)
-    let row = ui.key("root").child("side").child("threads").child("group").index(1).child("thread").index(4)
-    input(mut w, mut app, .Activate { id: row })
-    assert app.selected == 3
-    assert app.threads[app.selected].title == "Port the tokenizer to views"
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let row = ui.key("root").child("side").child("threads").child("group").index(1).child("thread").index(4)
+        input(mut w, mut app, .Activate { id: row })
+        assert app.selected == 3
+        assert app.threads[app.selected].title == "Port the tokenizer to views"
+    }
 }
 
 test "a click on a folder hides its threads" {
-    let app = demo()
-    let w = open_scene(app)
-    let group = ui.key("root").child("side").child("threads").child("group").index(0)
-    assert w.rect_of(group.child("thread").index(1)) is .Some(_)
-    input(mut w, mut app, .Activate { id: group.child("head") })
-    assert app.collapsed == ["~/code/suture"]
-    assert w.rect_of(group.child("thread").index(1)) is .None
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let group = ui.key("root").child("side").child("threads").child("group").index(0)
+        assert w.rect_of(group.child("thread").index(1)) is .Some(_)
+        input(mut w, mut app, .Activate { id: group.child("head") })
+        assert app.collapsed == ["~/code/suture"]
+        assert w.rect_of(group.child("thread").index(1)) is .None
+    }
 }
 
 test "the new thread row adds a thread" {
-    let app = demo()
-    let w = open_scene(app)
-    input(mut w, mut app, .Activate { id: ui.key("root").child("side").child("actions").child("new") })
-    assert app.threads.len() == 7
-    assert app.selected == 6
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        input(mut w, mut app, .Activate { id: ui.key("root").child("side").child("actions").child("new") })
+        assert app.threads.len() == 7
+        assert app.selected == 6
+    }
 }
 
 test "the approval bar shows only for a waiting thread, and Allow answers it" {
-    let app = demo()
-    let w = open_scene(app)
-    let bar = ui.key("root").child("main").child("composer").child("approval")
-    assert w.rect_of(bar) is .None
-    input(mut w, mut app, .Key { key: .Char { ch: '3' }, mods: ui.Mods { cmd: true } })
-    assert app.selected == 2
-    assert w.rect_of(bar) is .Some(_)
-    input(mut w, mut app, .Activate { id: bar.child("actions").child("allow") })
-    assert app.threads[2].approval is .None
-    assert app.threads[2].status == .Idle
-    assert w.rect_of(bar) is .None
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let bar = ui.key("root").child("main").child("composer").child("approval")
+        assert w.rect_of(bar) is .None
+        input(mut w, mut app, .Key { key: .Char { ch: '3' }, mods: ui.Mods { cmd: true } })
+        assert app.selected == 2
+        assert w.rect_of(bar) is .Some(_)
+        input(mut w, mut app, .Activate { id: bar.child("actions").child("allow") })
+        assert app.threads[2].approval is .None
+        assert app.threads[2].status == .Idle
+        assert w.rect_of(bar) is .None
+    }
 }
 
 test "Deny answers the approval bar" {
-    let app = demo()
-    app.selected = 2
-    let w = open_scene(app)
-    let bar = ui.key("root").child("main").child("composer").child("approval")
-    input(mut w, mut app, .Activate { id: bar.child("actions").child("deny") })
-    assert app.threads[2].approval is .None
-    if app.threads[2].messages[1].parts[1] is .Tool { call } {
-        assert call.status == .Denied
-    } else {
-        assert false
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        app.selected = 2
+        let w = open_scene(app)
+        let bar = ui.key("root").child("main").child("composer").child("approval")
+        input(mut w, mut app, .Activate { id: bar.child("actions").child("deny") })
+        assert app.threads[2].approval is .None
+        if app.threads[2].messages[1].parts[1] is .Tool { call } {
+            assert call.status == .Denied
+        } else {
+            assert false
+        }
     }
 }
 
 test "typing in the composer and Enter send a prompt, Shift+Enter adds a line" {
-    let app = App.new(true, "/work/demo", "/home/me")
-    let w = open_scene(app)
-    input(mut w, mut app, .Focus { id: composer_id() })
-    assert app.composer_focused
-    input(mut w, mut app, .Commit { text: "hello" })
-    assert app.composer.text == "hello"
-    input(mut w, mut app, .Key { key: .Enter, mods: ui.Mods { shift: true } })
-    input(mut w, mut app, .Commit { text: "world" })
-    assert app.composer.text == "hello\nworld"
-    input(mut w, mut app, .Key { key: .Backspace })
-    assert app.composer.text == "hello\nworl"
-    input(mut w, mut app, .Key { key: .Enter })
-    assert app.composer.text == ""
-    assert app.threads[0].messages.len() == 1
-    assert app.threads[0].messages[0].parts[0] == suture.model.Part.Text { md: "hello\nworl" }
-    assert app.threads[0].status == .Running
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        let w = open_scene(app)
+        input(mut w, mut app, .Focus { id: composer_id() })
+        assert app.composer_focused
+        input(mut w, mut app, .Commit { text: "hello" })
+        assert app.composer.text == "hello"
+        input(mut w, mut app, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+        input(mut w, mut app, .Commit { text: "world" })
+        assert app.composer.text == "hello\nworld"
+        input(mut w, mut app, .Key { key: .Backspace })
+        assert app.composer.text == "hello\nworl"
+        input(mut w, mut app, .Key { key: .Enter })
+        assert app.composer.text == ""
+        assert app.threads[0].messages.len() == 1
+        assert app.threads[0].messages[0].parts[0] == suture.model.Part.Text { md: "hello\nworl" }
+        assert app.threads[0].status == .Running
+    }
 }
 
 test "the send button sends and becomes a stop button while the thread runs" {
-    let app = App.new(true, "/work/demo", "/home/me")
-    app.composer.insert("go")
-    let w = open_scene(app)
-    let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
-    assert w.rect_of(bar.child("send")) is .Some(_)
-    assert w.rect_of(bar.child("stop")) is .None
-    input(mut w, mut app, .Activate { id: bar.child("send") })
-    assert app.threads[0].status == .Running
-    assert w.rect_of(bar.child("send")) is .None
-    assert w.rect_of(bar.child("stop")) is .Some(_)
-    input(mut w, mut app, .Activate { id: bar.child("stop") })
-    assert app.threads[0].status == .Idle
-    assert w.rect_of(bar.child("stop")) is .None
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        app.composer.insert("go")
+        let w = open_scene(app)
+        let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
+        assert w.rect_of(bar.child("send")) is .Some(_)
+        assert w.rect_of(bar.child("stop")) is .None
+        input(mut w, mut app, .Activate { id: bar.child("send") })
+        assert app.threads[0].status == .Running
+        assert w.rect_of(bar.child("send")) is .None
+        assert w.rect_of(bar.child("stop")) is .Some(_)
+        input(mut w, mut app, .Activate { id: bar.child("stop") })
+        assert app.threads[0].status == .Idle
+        assert w.rect_of(bar.child("stop")) is .None
+    }
 }
 
 test "the provider picker selects Codex" {
-    let app = App.new(true, "/work/demo", "/home/me")
-    let w = open_scene(app)
-    let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
-    input(mut w, mut app, .Activate { id: bar.child("provider").index(1) })
-    assert app.threads[0].provider == .Codex
-    input(mut w, mut app, .Activate { id: bar.child("provider").index(0) })
-    assert app.threads[0].provider == .Claude
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        let w = open_scene(app)
+        let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
+        input(mut w, mut app, .Activate { id: bar.child("provider").index(1) })
+        assert app.threads[0].provider == .Codex
+        input(mut w, mut app, .Activate { id: bar.child("provider").index(0) })
+        assert app.threads[0].provider == .Claude
+    }
 }
 
 test "Cmd+N makes a thread and Cmd+1 to Cmd+9 select one, also from the composer" {
-    let app = demo()
-    let w = open_scene(app)
-    input(mut w, mut app, .Key { key: .Char { ch: '5' }, mods: ui.Mods { cmd: true } })
-    assert app.selected == 4
-    input(mut w, mut app, .Focus { id: composer_id() })
-    input(mut w, mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } })
-    assert app.selected == 1
-    input(mut w, mut app, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } })
-    assert app.threads.len() == 7
-    assert app.selected == 6
-    input(mut w, mut app, .Key { key: .Char { ch: '9' }, mods: ui.Mods { cmd: true } })
-    assert app.selected == 6
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        input(mut w, mut app, .Key { key: .Char { ch: '5' }, mods: ui.Mods { cmd: true } })
+        assert app.selected == 4
+        input(mut w, mut app, .Focus { id: composer_id() })
+        input(mut w, mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } })
+        assert app.selected == 1
+        input(mut w, mut app, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } })
+        assert app.threads.len() == 7
+        assert app.selected == 6
+        input(mut w, mut app, .Key { key: .Char { ch: '9' }, mods: ui.Mods { cmd: true } })
+        assert app.selected == 6
+    }
 }
 
 test "a long draft shows at most ten lines" {
-    let app = App.new(true, "/work/demo", "/home/me")
+    let app = new_app()
     app.composer_focused = true
     for i in 0..30u64 {
         app.composer.insert("line ${i}\n")
@@ -239,19 +273,21 @@ test "a long draft shows at most ten lines" {
 }
 
 test "the stamp of a message changes with its text, its tools, its open cards and the theme" {
-    let app = demo()
-    let m = app.threads[0].messages[1]
-    let base = message_stamp(app, 1, 1, m)
-    assert message_stamp(app, 1, 1, m) == base
-    assert message_stamp(app, 1, 2, m) != base
-    app.dark = false
-    assert message_stamp(app, 1, 1, m) != base
-    app.dark = true
-    app.open = []
-    assert message_stamp(app, 1, 1, m) != base
-    app.open = demo_open()
-    app.threads[0].apply(.ToolUpdated { id: "demo-1-test", status: .Failed, output: "", diff: "" })
-    assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != base
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let m = app.threads[0].messages[1]
+        let base = message_stamp(app, 1, 1, m)
+        assert message_stamp(app, 1, 1, m) == base
+        assert message_stamp(app, 1, 2, m) != base
+        app.dark = false
+        assert message_stamp(app, 1, 1, m) != base
+        app.dark = true
+        app.open = []
+        assert message_stamp(app, 1, 1, m) != base
+        app.open = demo_open()
+        app.threads[0].apply(.ToolUpdated { id: "demo-1-test", status: .Failed, output: "", diff: "" })
+        assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != base
+    }
 }
 
 test "paths show the home folder as a tilde and folders by their last name" {
@@ -267,17 +303,6 @@ test "paths show the home folder as a tilde and folders by their last name" {
     assert folder_name("") == "No folder"
 }
 
-test "diff lines are classified by their first characters" {
-    assert diff_kind("+added") == .Add
-    assert diff_kind("-removed") == .Del
-    assert diff_kind("@@ -1,2 +1,3 @@") == .Hunk
-    assert diff_kind("--- a/file") == .File
-    assert diff_kind("+++ b/file") == .File
-    assert diff_kind("diff --git a/x b/x") == .File
-    assert diff_kind(" context") == .Context
-    assert diff_kind("") == .Context
-}
-
 test "both palettes give text enough contrast on the canvas" {
     for dark in [true, false] {
         let p = palette(dark)
@@ -290,36 +315,42 @@ test "both palettes give text enough contrast on the canvas" {
 }
 
 test "the copy button of a reply asks for its text" {
-    let app = demo()
-    // A tall window, so that the last reply is in view: a row out of view gets no clicks.
-    let w = ui.Scene.open<Msg>(512, WINDOW_W, 2400.0)
-    frame(mut w, app)
-    let button = messages_id(1).child("lane").child("column").index(3).child("copy")
-    input(mut w, mut app, .Activate { id: button })
-    let .Some(text) = app.copy_request else { assert false; return }
-    assert text.starts_with("Yes. The diff lines read")
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        // A tall window, so that the last reply is in view: a row out of view gets no clicks.
+        let w = ui.Scene.open<Msg>(512, WINDOW_W, 2400.0)
+        frame(mut w, app)
+        let button = messages_id(1).child("lane").child("column").index(3).child("copy")
+        input(mut w, mut app, .Activate { id: button })
+        let .Some(text) = app.copy_request else { assert false; return }
+        assert text.starts_with("Yes. The diff lines read")
+    }
 }
 
 test "the theme row at the foot of the sidebar changes the theme" {
-    let app = demo()
-    let w = open_scene(app)
-    input(mut w, mut app, .Activate { id: ui.key("root").child("side").child("foot").child("theme") })
-    assert !app.dark
-    input(mut w, mut app, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true, shift: true } })
-    assert app.dark
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        input(mut w, mut app, .Activate { id: ui.key("root").child("side").child("foot").child("theme") })
+        assert !app.dark
+        input(mut w, mut app, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert app.dark
+    }
 }
 
 test "the top bar holds no control, so the title bar of macOS can cover it" {
-    let app = demo()
-    let w = open_scene(app)
-    let .Some(new_row) = w.rect_of(ui.key("root").child("side").child("actions").child("new")) else { assert false; return }
-    assert new_row.y >= TOPBAR_H
-    let .Some(name) = w.rect_of(ui.key("root").child("side").child("top").child("name")) else { assert false; return }
-    assert name.x >= TRAFFIC_LIGHTS_W
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let .Some(new_row) = w.rect_of(ui.key("root").child("side").child("actions").child("new")) else { assert false; return }
+        assert new_row.y >= TOPBAR_H
+        let .Some(name) = w.rect_of(ui.key("root").child("side").child("top").child("name")) else { assert false; return }
+        assert name.x >= TRAFFIC_LIGHTS_W
+    }
 }
 
 /// A press and a release of the pointer in the middle of the node `id`.
-priv fn click(mut w: ui.Scene<Msg>, mut app: App, id: ui.Id) {
+priv fn click(mut w: ui.Scene<Msg>, mut app: App, id: ui.Id) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let .Some(r) = w.rect_of(id) else { assert false; return }
     let x = r.x + r.w * 0.5
     let y = r.y + r.h * 0.5
@@ -329,22 +360,280 @@ priv fn click(mut w: ui.Scene<Msg>, mut app: App, id: ui.Id) {
 }
 
 test "pointer clicks reach the rows, the cards and the buttons" {
-    let app = demo()
-    app.open = []
-    let w = open_scene(app)
-    let side = ui.key("root").child("side").child("threads")
-    click(mut w, mut app, side.child("group").index(0).child("thread").index(3))
-    assert app.selected == 2
-    let bar = ui.key("root").child("main").child("composer")
-    click(mut w, mut app, bar.child("approval").child("actions").child("allow"))
-    assert app.threads[2].approval is .None
-    click(mut w, mut app, side.child("group").index(0).child("thread").index(1))
-    assert app.selected == 0
-    click(mut w, mut app, card_head(1, 1, "tool", 2))
-    assert app.is_open(CardKey { thread: 1, msg: 1, part: 2 })
-    click(mut w, mut app, bar.child("card").child("bar").child("provider").index(1))
-    assert app.threads[0].provider == .Codex
-    click(mut w, mut app, composer_id())
-    assert app.composer_focused
-    assert w.focused() == composer_id()
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        app.open = []
+        let w = open_scene(app)
+        let side = ui.key("root").child("side").child("threads")
+        click(mut w, mut app, side.child("group").index(0).child("thread").index(3))
+        assert app.selected == 2
+        let bar = ui.key("root").child("main").child("composer")
+        click(mut w, mut app, bar.child("approval").child("actions").child("allow"))
+        assert app.threads[2].approval is .None
+        click(mut w, mut app, side.child("group").index(0).child("thread").index(1))
+        assert app.selected == 0
+        click(mut w, mut app, card_head(1, 1, "tool", 2))
+        assert app.is_open(CardKey { thread: 1, msg: 1, part: 2 })
+        click(mut w, mut app, bar.child("card").child("bar").child("provider").index(1))
+        assert app.threads[0].provider == .Codex
+        click(mut w, mut app, composer_id())
+        assert app.composer_focused
+        assert w.focused() == composer_id()
+    }
+}
+
+priv fn changes_panel() -> ui.Id { ui.key("root").child("changes") }
+
+priv fn thread_row(group: u64, id: u64) -> ui.Id {
+    ui.key("root").child("side").child("threads").child("group").index(group).child("thread").index(id)
+}
+
+test "the Changes button and Cmd+D open the panel, and its close button closes it" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        assert w.rect_of(changes_panel()) is .None
+        let .Some(wide) = w.rect_of(messages_id(1).child("lane").child("column")) else { assert false; return }
+        click(mut w, mut app, ui.key("root").child("main").child("header").child("changes"))
+        assert app.changes.open
+        let .Some(panel) = w.rect_of(changes_panel()) else { assert false; return }
+        assert panel.w == changes_w(WINDOW_W, false)
+        assert panel.x + panel.w == WINDOW_W
+        assert w.rect_of(changes_panel().child("view")) is .Some(_)
+        // The chat column gives room to the panel and stays in its own part of the window.
+        let .Some(column) = w.rect_of(messages_id(1).child("lane").child("column")) else { assert false; return }
+        assert column.w < wide.w
+        assert column.w == app.column_w()
+        assert column.x + column.w <= panel.x
+        click(mut w, mut app, changes_panel().child("head").child("close"))
+        assert !app.changes.open
+        assert w.rect_of(changes_panel()) is .None
+        input(mut w, mut app, .Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true } })
+        assert app.changes.open
+        input(mut w, mut app, .Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true } })
+        assert !app.changes.open
+    }
+}
+
+test "the layout switch shows the panel side by side, and a thread with no diff draws too" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, changes: true }, "", "", "")
+        let w = open_scene(app)
+        let head = changes_panel().child("head")
+        assert !app.changes.split
+        click(mut w, mut app, head.child("layout").index(1))
+        assert app.changes.split
+        let .Some(panel) = w.rect_of(changes_panel()) else { assert false; return }
+        assert panel.w == changes_w(WINDOW_W, true)
+        click(mut w, mut app, head.child("layout").index(0))
+        assert !app.changes.split
+        for dark in [true, false] {
+            app.dark = dark
+            for i in 0..app.threads.len() {
+                input(mut w, mut app, .Activate { id: thread_row(if i < 3 { 0u64 } else if i < 5 { 1u64 } else { 2u64 }, app.threads[i].id) })
+                assert app.selected == i
+                assert w.rect_of(changes_panel().child("view")) is .Some(_)
+            }
+        }
+        // The smallest window has no room for both, so the panel shows in place of the chat.
+        let small = ui.Scene.open<Msg>(512, WINDOW_MIN_W, WINDOW_MIN_H)
+        act(mut app, .Resized { w: WINDOW_MIN_W, h: WINDOW_MIN_H })
+        assert app.panel_covers()
+        frame(mut small, app)
+        let .Some(alone) = small.rect_of(changes_panel()) else { assert false; return }
+        assert alone.x == SIDEBAR_W + 1.0
+        assert alone.x + alone.w == WINDOW_MIN_W
+        assert small.rect_of(ui.key("root").child("main")) is .None
+        // Its close button brings the chat column back.
+        click(mut small, mut app, changes_panel().child("head").child("close"))
+        assert small.rect_of(ui.key("root").child("main")) is .Some(_)
+        assert small.rect_of(changes_panel()) is .None
+    }
+}
+
+test "the panel shows one line of text when it has no diff view" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        app.changes.open = true
+        app.changes.note = "/work/demo is not a git repository."
+        let w = open_scene(app)
+        assert w.rect_of(changes_panel().child("note").child("text")) is .Some(_)
+        assert w.rect_of(changes_panel().child("view")) is .None
+    }
+}
+
+test "the delete button of the selected thread asks first and deletes on the second click" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        // Only the selected thread has the button.
+        assert w.rect_of(thread_row(0, 1).child("delete")) is .Some(_)
+        assert w.rect_of(thread_row(0, 2).child("delete")) is .None
+        click(mut w, mut app, thread_row(0, 1).child("delete"))
+        assert app.confirm_delete == .Some(1)
+        assert app.threads.len() == 6
+        assert app.selected == 0
+        // A click on another row takes the question away and selects that row.
+        click(mut w, mut app, thread_row(0, 2).child("title"))
+        assert app.confirm_delete is .None
+        assert app.selected == 1
+        click(mut w, mut app, thread_row(0, 2).child("delete"))
+        click(mut w, mut app, thread_row(0, 2).child("delete"))
+        assert app.threads.len() == 5
+        assert thread_index(app.threads, 2) is .None
+        assert w.rect_of(thread_row(0, 2)) is .None
+        // The thread that takes the place of the deleted one is selected.
+        assert app.threads[app.selected].id == 3
+    }
+}
+
+test "the plus sign of a folder starts a thread there and keeps the folder open" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let head = ui.key("root").child("side").child("threads").child("group").index(1).child("head")
+        click(mut w, mut app, head.child("add"))
+        assert app.threads.len() == 7
+        assert app.threads[6].cwd == "~/code/blood"
+        assert app.selected == 6
+        assert app.collapsed.is_empty()
+        assert w.rect_of(thread_row(1, 7)) is .Some(_)
+    }
+}
+
+test "the Open folder row and Cmd+O ask for the folder picker" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        click(mut w, mut app, ui.key("root").child("side").child("actions").child("open"))
+        assert app.pick_request
+        app.pick_request = false
+        input(mut w, mut app, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } })
+        assert app.pick_request
+    }
+}
+
+test "the empty state has the folder button, and the worktree choice for a repository" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        let w = open_scene(app)
+        let empty = ui.key("root").child("main").child("thread").index(1).child("empty")
+        assert w.rect_of(empty.child("worktree")) is .None
+        click(mut w, mut app, empty.child("folder"))
+        assert app.pick_request
+        // What the app knows after it looked at a repository, with a data folder.
+        app.data = "/data"
+        app.folders = [Folder { cwd: "/work/demo", repo: "/work/demo", project: "/work/demo" }]
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(empty.child("worktree")) is .Some(_)
+        click(mut w, mut app, empty.child("worktree"))
+        assert app.worktree_for == .Some(1)
+        click(mut w, mut app, empty.child("worktree"))
+        assert app.worktree_for is .None
+        // A thread with no folder draws too.
+        app.threads[0].cwd = ""
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(empty.child("folder")) is .Some(_)
+        assert w.rect_of(empty.child("worktree")) is .None
+    }
+}
+
+test "each warning is one line in the sidebar, and a long list is cut" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let w = open_scene(app)
+        let warnings = ui.key("root").child("side").child("warnings")
+        assert w.rect_of(warnings) is .None
+        app.warn("Could not load 7.json: Invalid JSON at byte 2. Expected a string or a closing brace.")
+        app.warn("Could not load 7.json: Invalid JSON at byte 2. Expected a string or a closing brace.")
+        assert app.warnings.len() == 1
+        w.invalidate()
+        frame(mut w, app)
+        let .Some(line) = w.rect_of(warnings.index(0)) else { assert false; return }
+        assert line.h == LEADING_XS
+        assert line.x + line.w <= SIDEBAR_W
+        assert w.rect_of(warnings.child("more")) is .None
+        for i in 0..5u64 {
+            app.warn("Could not save ${i}.json: denied")
+        }
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(warnings.index(WARNINGS_MAX - 1)) is .Some(_)
+        assert w.rect_of(warnings.index(WARNINGS_MAX)) is .None
+        assert w.rect_of(warnings.child("more")) is .Some(_)
+    }
+}
+
+test "a stopped thread shows its note, and a failed thread shows its error" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        app.composer.insert("go")
+        let w = open_scene(app)
+        let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
+        input(mut w, mut app, .Activate { id: bar.child("send") })
+        input(mut w, mut app, .Activate { id: bar.child("stop") })
+        assert app.threads[0].error == STOPPED_NOTE
+        let column = messages_id(1).child("lane").child("column")
+        assert w.rect_of(column.child("stopped")) is .Some(_)
+        assert w.rect_of(column.child("error")) is .None
+        app.threads[0].apply(.Failed { message: "Claude did not start" })
+        app.rev += 1
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(column.child("stopped")) is .None
+        assert w.rect_of(column.child("error")) is .Some(_)
+    }
+}
+
+test "a small header keeps the title and the Changes button, and drops the model first" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        let header = ui.key("root").child("main").child("header")
+        let w = open_scene(app)
+        assert w.rect_of(header.child("model")) is .Some(_)
+        assert w.rect_of(header.child("cwd")) is .Some(_)
+        let small = ui.Scene.open<Msg>(512, WINDOW_MIN_W, WINDOW_MIN_H)
+        frame(mut small, app)
+        assert small.rect_of(header.child("model")) is .None
+        assert small.rect_of(header.child("cwd")) is .None
+        assert small.rect_of(header.child("title")) is .Some(_)
+        let .Some(button) = small.rect_of(header.child("changes")) else { assert false; return }
+        assert button.x + button.w <= WINDOW_MIN_W
+    }
+}
+
+test "the panel width leaves room for the chat column, or takes its place" {
+    // A wide window: half of the room for one column, more for two.
+    assert changes_w(1500.0, false) == (1500.0 - SIDEBAR_W - 1.0) * CHANGES_SHARE
+    assert changes_w(1500.0, true) == (1500.0 - SIDEBAR_W - 1.0) * CHANGES_SPLIT_SHARE
+    assert !changes_cover(1500.0)
+    // The default window: the two columns stop where the chat column has its least room.
+    assert !changes_cover(WINDOW_W)
+    assert WINDOW_W - SIDEBAR_W - 1.0 - changes_w(WINDOW_W, true) - 1.0 == CHANGES_CHAT_MIN_W
+    // The smallest window: the panel takes all the room beside the sidebar.
+    assert changes_cover(WINDOW_MIN_W)
+    assert changes_w(WINDOW_MIN_W, false) == WINDOW_MIN_W - SIDEBAR_W - 1.0
+    assert changes_w(WINDOW_MIN_W, true) == changes_w(WINDOW_MIN_W, false)
+}
+
+test "a header beside the panel keeps the title, the status mark and the Changes button" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, changes: true, split: true, thread: 2 }, "", "", "")
+        assert app.threads[app.selected].status == .Running
+        let w = open_scene(app)
+        let header = ui.key("root").child("main").child("header")
+        let .Some(title) = w.rect_of(header.child("title")) else { assert false; return }
+        assert title.w >= 100.0
+        assert w.rect_of(header.child("status")) is .Some(_)
+        assert w.rect_of(header.child("status").child("word")) is .None
+        assert w.rect_of(header.child("provider")) is .None
+        assert w.rect_of(header.child("changes")) is .Some(_)
+        assert w.rect_of(header.child("changes").child("hint")) is .None
+        // The hint of the composer needs one line, so a small composer has none.
+        let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
+        assert w.rect_of(bar.child("hint")) is .None
+        assert w.rect_of(bar.child("stop")) is .Some(_)
+    }
 }

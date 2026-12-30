@@ -8,6 +8,27 @@ pub struct Args {
     pub demo: bool = false
     /// `--light`: the light theme. The default is dark.
     pub light: bool = false
+    /// True when `--light` or `--dark` is given. The theme of the settings then stays out.
+    pub theme_flag: bool = false
+    /// `--cwd DIR`: the folder of the first new thread.
+    pub cwd: Option<str> = .None
+    /// `--data DIR`: the data folder for this run. It also turns storage on for `--screenshot`.
+    pub data: Option<str> = .None
+    /// `--provider NAME`: the provider of the first new thread, `claude` or `codex`.
+    pub provider: Option<suture.model.Provider> = .None
+    /// `--worktree`: the first new thread starts in a new worktree.
+    pub worktree: bool = false
+    /// `--replay PATH`: play a recording of an agent in place of a real agent.
+    pub replay: Option<str> = .None
+    /// `--changes`: open the Changes panel. `--split` shows it side by side.
+    pub changes: bool = false
+    pub split: bool = false
+    /// `--ask-delete`: show the delete question of the selected thread, for a screenshot.
+    pub ask_delete: bool = false
+    /// `--wait MS`: off screen, let the agents work for at most MS before the screenshot.
+    pub wait: u64 = 0
+    /// `--stop-after MS`: off screen, stop the turn of the selected thread after MS.
+    pub stop_after: u64 = 0
     /// `--stress`: one thread with 500 messages, and a frame time report.
     pub stress: bool = false
     /// `--screenshot PATH`: draw off screen, write a PNG and exit.
@@ -25,7 +46,8 @@ pub struct Args {
     pub send: str = ""
     /// `--ticks N`: run N steps of the demo stream before the first frame.
     pub ticks: u64 = 0
-    /// `--deny` and `--allow`: answer the approval request after the ticks.
+    /// `--deny` and `--allow`: answer the approval request after the ticks. Off screen with
+    /// `--wait`, they answer each request of the turn as the user would.
     pub answer: Option<bool> = .None
     /// `--messages N`: the number of messages in the thread of `--stress`.
     pub messages: u64 = STRESS_MESSAGES
@@ -38,7 +60,7 @@ pub struct Args {
     pub error: Option<str> = .None
 }
 
-pub const USAGE: str = "usage: suture [flags]\n  --demo             start with built-in threads that show every part and status\n  --light            use the light theme (the default is dark)\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the demo agent\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval request after the ticks\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
+pub const USAGE: str = "usage: suture [flags]\n  --cwd DIR          the folder of the first new thread (the default is the current folder)\n  --provider NAME    the provider of the first new thread: claude or codex\n  --worktree         the first new thread works in a new git worktree\n  --data DIR         keep threads and settings in DIR for this run\n                     (the default is $$SUTURE_HOME, or ~/Library/Application Support/Suture)\n  --demo             start with built-in threads and a built-in agent; saves nothing\n  --light, --dark    use this theme, not the theme of the settings\n  --changes          open the Changes panel; --split shows it side by side\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit; saves nothing\n                     unless --data names a folder\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --ask-delete       show the delete question of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the selected thread\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval requests of the turn that --send started\n  --wait MS          with --screenshot: let the agent work for at most MS first\n  --stop-after MS    with --wait: stop the turn after MS\n  --replay PATH      play a recording of an agent in place of a real agent\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
 
 /// Reads a decimal number. Gives `.None` for an empty text or for a character that is no digit.
 pub fn parse_number(text: str) -> Option<u64> {
@@ -69,7 +91,9 @@ pub fn parse_args(words: Vec<str>) -> Args {
     while i < words.len() {
         let w = words[i]
         let value = if i + 1 < words.len() { Option<str>.Some(words[i + 1].clone()) } else { Option<str>.None }
-        let takes_value = w == "--screenshot" || w == "--size" || w == "--thread" || w == "--draft" || w == "--send" || w == "--ticks" || w == "--messages" || w == "--quit-after" || w == "--live-shot"
+        let takes_text = w == "--screenshot" || w == "--live-shot" || w == "--draft" || w == "--send" || w == "--cwd" || w == "--data" || w == "--replay" || w == "--provider" || w == "--size"
+        let takes_number = w == "--thread" || w == "--ticks" || w == "--messages" || w == "--quit-after" || w == "--wait" || w == "--stop-after"
+        let takes_value = takes_text || takes_number
         if takes_value {
             let .Some(val) = value else {
                 a.error = .Some("${w} needs a value")
@@ -83,6 +107,21 @@ pub fn parse_args(words: Vec<str>) -> Args {
                 a.draft = val
             } else if w == "--send" {
                 a.send = val
+            } else if w == "--cwd" {
+                a.cwd = .Some(val)
+            } else if w == "--data" {
+                a.data = .Some(val)
+            } else if w == "--replay" {
+                a.replay = .Some(val)
+            } else if w == "--provider" {
+                if val == "claude" {
+                    a.provider = .Some(.Claude)
+                } else if val == "codex" {
+                    a.provider = .Some(.Codex)
+                } else {
+                    a.error = .Some("--provider needs claude or codex")
+                    return a
+                }
             } else if w == "--size" {
                 let .Some((width, height)) = parse_size(val) else {
                     a.error = .Some("--size needs WxH, for example 1180x760")
@@ -101,6 +140,10 @@ pub fn parse_args(words: Vec<str>) -> Args {
                     a.messages = n
                 } else if w == "--quit-after" {
                     a.quit_after = n
+                } else if w == "--wait" {
+                    a.wait = n
+                } else if w == "--stop-after" {
+                    a.stop_after = n
                 } else {
                     a.ticks = n
                 }
@@ -112,8 +155,18 @@ pub fn parse_args(words: Vec<str>) -> Args {
             a.demo = true
         } else if w == "--light" {
             a.light = true
+            a.theme_flag = true
         } else if w == "--dark" {
             a.light = false
+            a.theme_flag = true
+        } else if w == "--worktree" {
+            a.worktree = true
+        } else if w == "--ask-delete" {
+            a.ask_delete = true
+        } else if w == "--changes" {
+            a.changes = true
+        } else if w == "--split" {
+            a.split = true
         } else if w == "--stress" {
             a.stress = true
         } else if w == "--open" {
@@ -133,9 +186,31 @@ pub fn parse_args(words: Vec<str>) -> Args {
     a
 }
 
-/// Builds the first state of the app from the flags.
-pub fn start_app(a: Args, cwd: str, home: str) -> App {
-    let app = App.new(!a.light, cwd, home)
+/// Time between two lines of a recording that `--replay` plays.
+pub const REPLAY_MS: u64 = 40
+
+/// Builds the first state of the app from the flags. `cwd` is the folder that the app
+/// started in, `home` is the home folder of the user, and `data` is the data folder from
+/// `data_folder`: an empty text turns storage off.
+pub fn start_app(a: Args, cwd: str, home: str, data: str) -> App
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let app = App { dark: !a.light, home: home.clone(), data: data.clone(), win_w: a.width, win_h: a.height }
+    if !data.is_empty() {
+        // Git gives the path of a worktree with each link resolved. The data folder must
+        // have the same form, so that the app knows its own worktrees after a start.
+        if (try std.sys.Fs.make_dir_all(data)) is .Err(e) {
+            app.warn("Could not make the data folder: ${e.kind}")
+        }
+        app.data = clean_path(data)
+    }
+    app.turns.mode = if a.replay is .Some(path) {
+        .Replay { path: path.clone(), interval_ms: REPLAY_MS }
+    } else if a.demo || a.stress {
+        .Canned
+    } else {
+        .Live
+    }
+    let cmds = ui.Cmds.new<Msg>()
     if a.stress {
         app.threads = [stress_thread(1, a.messages)]
         app.next_id = 2
@@ -143,12 +218,38 @@ pub fn start_app(a: Args, cwd: str, home: str) -> App {
         app.threads = demo_threads()
         app.next_id = app.threads.len() + 1
         app.open = demo_open()
+    } else {
+        let wanted = app.load(a.theme_flag)
+        if a.provider is .Some(provider) { app.provider = provider }
+        // The root folder is what a program gets when no folder started it. It is no project.
+        let start = if a.cwd is .Some(dir) { clean_path(dir) } else if cwd == "/" { "" } else { clean_path(cwd) }
+        app.cwd = start.clone()
+        if a.cwd is .Some(_) || app.threads.is_empty() {
+            // `--cwd` asks for a new thread in that folder. One empty thread there is enough.
+            let found: Option<u64> = .None
+            for i in 0..app.threads.len() {
+                if app.threads[i].cwd == start && app.threads[i].messages.is_empty() { found = .Some(i) }
+            }
+            if found is .Some(i) {
+                app.selected = i
+                if a.provider is .Some(provider) { app.threads[i].provider = provider }
+            } else {
+                app.open_thread(start)
+            }
+        } else {
+            app.selected = app.threads.len() - 1
+            if wanted is .Some(id) {
+                if thread_index(app.threads, id) is .Some(i) { app.selected = i }
+            }
+            app.cwd = app.project_of(app.threads[app.selected].cwd)
+        }
     }
     if a.thread >= 1 {
         let order = app.sidebar_order()
         if a.thread <= order.len() { app.selected = order[a.thread - 1] }
     }
-    let cmds = ui.Cmds.new<Msg>()
+    app.look_at_folder()
+    if a.worktree { on(mut app, .ToggleWorktree, mut cmds) }
     if !a.send.is_empty() {
         app.composer.insert(a.send)
         on(mut app, .Send, mut cmds)
@@ -163,10 +264,14 @@ pub fn start_app(a: Args, cwd: str, home: str) -> App {
         }
     }
     if a.open { app.open = all_cards(app, app.selected) }
+    if a.split { app.changes.split = true }
+    if a.changes { on(mut app, .ToggleChanges, mut cmds) }
+    if a.ask_delete && app.has_thread() { on(mut app, .DeleteThread { id: app.threads[app.selected].id }, mut cmds) }
     if !a.draft.is_empty() {
         app.composer.insert(a.draft.replace("\\n", "\n"))
         app.composer_focused = true
     }
+    app.sync_cards()
     app
 }
 

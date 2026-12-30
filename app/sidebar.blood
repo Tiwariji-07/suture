@@ -13,7 +13,27 @@ pub fn draw_sidebar(app: App, p: Palette, mut v: ui.View<Msg>) {
                 draw_group(app, p, groups[g], g, mut v)
             }
         }
+        draw_warnings(app, p, mut v)
         draw_sidebar_foot(app, p, mut v)
+    }
+}
+
+/// One line for each file that did not load or save. The app goes on without that file.
+priv fn draw_warnings(app: App, p: Palette, mut v: ui.View<Msg>) {
+    if app.warnings.is_empty() { return }
+    let pad = ui.Insets { left: SIDEBAR_INSET + SIDEBAR_ROW_INSET, top: 6.0, right: SIDEBAR_INSET + 2.0, bottom: 2.0 }
+    v.col("warnings", ui.Box { gap: 4.0, pad }) { mut v =>
+        let text = v.style(ui.Style { color: .Some(p.warning), font: font_small() })
+        let shown = std.num.min(app.warnings.len(), WARNINGS_MAX)
+        for i in 0..shown {
+            v.row_ix(i, ui.Box { h: .Fixed(LEADING_XS), align: .Center, gap: 6.0 }) { mut v =>
+                icon(mut v, "icon", "exclamationmark.triangle.fill", 11.0, p.warning)
+                v.text_box("line", app.warnings[i], .Fill, .Fixed(LEADING_XS), text)
+            }
+        }
+        if app.warnings.len() > shown {
+            v.text("more", "… ${app.warnings.len() - shown} more", text)
+        }
     }
 }
 
@@ -55,16 +75,25 @@ priv fn draw_sidebar_top(app: App, p: Palette, mut v: ui.View<Msg>) {
             let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
             v.text("hint", "⌘N", hint)
         }
+        v.row("open", ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
+            v.on_click(Msg.PickFolder)
+            icon(mut v, "icon", "folder.badge.plus", ICON, p.muted)
+            let label = v.style(ui.Style { color: .Some(p.fg), font: font_ui() })
+            v.text_box("label", "Open folder", .Fill, .Hug, label)
+            let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("hint", "⌘O", hint)
+        }
     }
 }
 
-/// One project folder: its header and, when it is open, its threads.
+/// One project folder: its header and, when it is open, its threads. The plus sign in the
+/// header starts a thread in the folder.
 priv fn draw_group(app: App, p: Palette, cwd: str, g: u64, mut v: ui.View<Msg>) {
     let closed = app.collapsed.contains(cwd)
     let top = if g == 0 { 0.0 } else { SIDEBAR_GROUP_GAP }
     v.col_at("group", g, ui.Box { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
         let head = v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover) })
-        let row_pad = ui.Insets.xy(SIDEBAR_ROW_INSET, 0.0)
+        let row_pad = ui.Insets { left: SIDEBAR_ROW_INSET, top: 0.0, right: 4.0, bottom: 0.0 }
         v.row("head", ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: head }) { mut v =>
             v.on_click(Msg.ToggleGroup { cwd: cwd.clone() })
             icon(mut v, "icon", if closed { "folder" } else { "folder.fill" }, ICON, p.muted)
@@ -73,38 +102,59 @@ priv fn draw_group(app: App, p: Palette, cwd: str, g: u64, mut v: ui.View<Msg>) 
             let count = v.style(ui.Style { color: .Some(p.label), font: font_small() })
             let n: u64 = 0
             for t in app.threads {
-                if t.cwd == cwd { n += 1 }
+                if app.project_of(t.cwd) == cwd { n += 1 }
             }
             v.text("count", "${n}", count)
+            let add = v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.row_selected), opacity: ROW_ACTION_REST_OPACITY, hover_opacity: .Some(1.0) })
+            v.row("add", ui.Box { w: .Fixed(ROW_ACTION), h: .Fixed(ROW_ACTION), align: .Center, justify: .Center, style: add }) { mut v =>
+                v.on_click(Msg.NewThreadIn { cwd: cwd.clone() })
+                icon(mut v, "icon", "plus", 11.0, p.muted)
+            }
         }
         if !closed {
             for i in 0..app.threads.len() {
-                if app.threads[i].cwd == cwd { draw_thread_row(app, p, i, mut v) }
+                if app.project_of(app.threads[i].cwd) == cwd { draw_thread_row(app, p, i, mut v) }
             }
         }
     }
 }
 
-/// One thread: a status mark, the title and the provider.
+/// One thread: a status mark, the title and the provider. The selected thread also has a
+/// delete button. The first click on it asks, and the second click deletes the thread.
 priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
     let selected = i == app.selected
+    let id = app.threads[i].id
+    let asking = app.confirm_delete == .Some(id)
     let row = if selected {
         v.style(ui.Style { radius: RADIUS, bg: .Some(p.row_selected) })
     } else {
         v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover) })
     }
-    let row_pad = ui.Insets.xy(SIDEBAR_ROW_INSET, 0.0)
+    let row_pad = ui.Insets { left: SIDEBAR_ROW_INSET, top: 0.0, right: if selected { 4.0 } else { SIDEBAR_ROW_INSET }, bottom: 0.0 }
     let status = app.threads[i].status
-    v.row_at("thread", app.threads[i].id, ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
+    v.row_at("thread", id, ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
         v.on_click(Msg.Select { index: i })
         v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center }) { mut v =>
             draw_thread_mark(p, status, mut v)
         }
-        let ink = if selected { p.fg } else { ui.Color.over_srgb(p.sidebar, p.fg, 0.8) }
+        let ink = if asking { p.error } else if selected { p.fg } else { ui.Color.over_srgb(p.sidebar, p.fg, 0.8) }
         let title = v.style(ui.Style { color: .Some(ink), font: if selected { font_ui_medium() } else { font_ui() } })
-        v.text_box("title", app.threads[i].title, .Fill, .Fixed(20.0), title)
-        let meta = v.style(ui.Style { color: .Some(p.label), font: font_small() })
-        v.text("provider", provider_name(app.threads[i].provider), meta)
+        v.text_box("title", if asking { "Delete this thread?" } else { app.threads[i].title }, .Fill, .Fixed(20.0), title)
+        if !asking {
+            let meta = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("provider", provider_name(app.threads[i].provider), meta)
+        }
+        if selected {
+            let del = if asking {
+                v.style(ui.Style { radius: RADIUS - 2.0, bg: .Some(p.error_surface), hover_bg: .Some(p.error_surface) })
+            } else {
+                v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.row_hover), opacity: ROW_ACTION_REST_OPACITY, hover_opacity: .Some(1.0) })
+            }
+            v.row("delete", ui.Box { w: .Fixed(ROW_ACTION), h: .Fixed(ROW_ACTION), align: .Center, justify: .Center, style: del }) { mut v =>
+                v.on_click(Msg.DeleteThread { id })
+                icon(mut v, "icon", "trash", 12.0, if asking { p.error } else { p.muted })
+            }
+        }
     }
 }
 

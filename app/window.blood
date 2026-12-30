@@ -12,24 +12,38 @@ pub fn messages_id(thread_id: u64) -> ui.Id {
     ui.key("root").child("main").child("thread").index(thread_id).child("msgs")
 }
 
-/// Draws the whole window: the sidebar, a rule, and the chat column.
+/// Draws the whole window: the sidebar, a rule, the chat column and, when it is open,
+/// the Changes panel.
 pub fn draw(app: App, mut v: ui.View<Msg>) {
     let p = palette(app.dark)
     let root = v.style(ui.Style { bg: .Some(p.bg) })
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.NewThread)
         v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, Msg.ToggleTheme)
+        v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.ToggleChanges)
+        v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, Msg.PickFolder)
         for n in 1..=9u64 {
             v.key(ui.KeyIn.Char { ch: 48u32 + n.to_u32() }, ui.Mods { cmd: true }, Msg.SelectNth { n })
         }
         draw_sidebar(app, p, mut v)
         v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
-        v.col("main", ui.Box { h: .Fill }) { mut v =>
-            if app.has_thread() {
-                draw_header(app, p, mut v)
-                draw_messages(app, p, mut v)
-                draw_composer(app, p, mut v)
+        // A small window has no room for the chat column beside the panel. The panel then
+        // shows alone, and its close button brings the chat column back.
+        let covered = app.panel_covers() && app.has_thread()
+        if !covered {
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                if app.has_thread() {
+                    draw_header(app, p, mut v)
+                    draw_messages(app, p, mut v)
+                    draw_composer(app, p, mut v)
+                }
             }
+        }
+        if app.changes.open && app.has_thread() {
+            if !covered {
+                v.rect("panel-rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+            }
+            draw_changes(app, p, mut v)
         }
     }
 }
