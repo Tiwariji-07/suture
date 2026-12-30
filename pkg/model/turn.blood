@@ -69,6 +69,15 @@ pub enum TurnOutcome {
     Cancelled { reason: str },
 }
 
+/// The session of an agent that the thread does not use now.
+@derive(Eq, Hash, std.Json)
+pub struct ParkedSession {
+    pub provider: Provider
+    /// The id of the ACP agent. Empty for Claude and Codex.
+    pub agent: str = ""
+    pub session_id: str
+}
+
 /// The current run, waiting prompts and recovery data for one thread.
 @derive(Eq, Hash, std.Json)
 pub struct TurnState {
@@ -79,9 +88,34 @@ pub struct TurnState {
     pub outcome: TurnOutcome = .NoTurn
     /// The id of the next queued prompt.
     pub next_id: u64 = 1
-    /// The session id of the provider that the thread does not use now. A switch back to
-    /// that provider continues its session.
-    pub parked_session: str = ""
+    /// The sessions of the agents that the thread does not use now, at most one for each
+    /// agent. A switch back to an agent continues its session. A thread saved before
+    /// version 4 had one session id here, `parked_session`, and the store converts it.
+    pub parked: Vec<ParkedSession> = []
+}
+
+/// The session id that the thread keeps for an agent that it does not use now. Empty when
+/// it keeps none.
+pub fn TurnState.parked_for(s: TurnState, provider: Provider, agent: str) -> str {
+    for p in s.parked {
+        if p.provider == provider && p.agent == agent { return p.session_id.clone() }
+    }
+    ""
+}
+
+/// Keeps `session_id` for an agent that the thread stops to use. An empty id keeps nothing.
+pub fn TurnState.park(mut s: TurnState, provider: Provider, agent: str, session_id: str) {
+    s.parked.retain { p => !(p.provider == provider && p.agent == agent) }
+    if session_id != "" {
+        s.parked.push(ParkedSession { provider, agent: agent.clone(), session_id: session_id.clone() })
+    }
+}
+
+/// Takes the session id of an agent out of the kept ones. Empty when the thread keeps none.
+pub fn TurnState.unpark(mut s: TurnState, provider: Provider, agent: str) -> str {
+    let id = s.parked_for(provider, agent)
+    s.parked.retain { p => !(p.provider == provider && p.agent == agent) }
+    id
 }
 
 /// The index of the queued prompt with `id`.

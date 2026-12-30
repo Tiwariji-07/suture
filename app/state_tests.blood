@@ -374,7 +374,7 @@ test "the provider picker changes the thread and the next new thread" {
         assert app.threads[0].model == ""
         // The session of Claude is kept for a switch back (rule P2).
         assert app.threads[0].session_id == ""
-        assert app.threads[0].turn.parked_session == "s1"
+        assert app.threads[0].turn.parked_for(.Claude, "") == "s1"
         send(mut app, .PickProvider { provider: .Claude })
         assert app.threads[0].session_id == "s1"
         send(mut app, .PickProvider { provider: .Codex })

@@ -29,3 +29,68 @@ test "replay interrupt preserves fd and ends once, close releases it" {
         assert d.fd() == -1
     }
 }
+
+/// A stand-in for an ACP adapter that `npx` starts: a shell that answers the three requests
+/// of one turn, starts two children in its process group, and waits. Like an adapter, it
+/// does not end when its input closes. With `stubborn`, the group ignores the stop signal.
+priv fn stand_in(stubborn: bool) -> Command {
+    let answers = r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'"#
+    let trap = if stubborn { "trap '' TERM; " } else { "" }
+    Command { program: "/bin/sh", args: ["-c", "$trap$answers; sleep 300 & sleep 300 & wait"] }
+}
+
+/// Drains the driver until its turn completed.
+priv fn turn_completed(mut d: Driver) -> bool needs { Native } {
+    for _ in 0..50000000 {
+        for ev in d.drain() {
+            if ev is .TurnCompleted { return true }
+        }
+    }
+    false
+}
+
+@target(os: "macos")
+test "close ends the process group of an ACP agent after a complete turn" {
+    provide { std.sys.Host, Native } {
+        let d = start_acp(stand_in(false), "/tmp", "", "p")?
+        let group = d.process_group()
+        assert group > 0
+        assert turn_completed(mut d)
+        // The process can take a next prompt, so it lives after its turn.
+        assert d.reusable()
+        assert group_alive(group)
+        d.close()
+        assert d.process_group() == 0
+        // No process of the group stays: the shell and its two children ended.
+        assert settle(5000) == 0
+        assert !group_alive(group)
+    }
+}
+
+@target(os: "macos")
+test "close cancels a turn in progress, and kills a group that ignores the stop signal" {
+    provide { std.sys.Host, Native } {
+        // A turn that never completes: the stand-in only waits.
+        let quiet = start_acp(Command { program: "/bin/sh", args: ["-c", "sleep 300 & wait"] }, "/tmp", "", "p")?
+        let group = quiet.process_group()
+        assert group_alive(group)
+        quiet.close()
+        assert settle(5000) == 0
+        assert !group_alive(group)
+        // A group that ignores the stop signal is killed after the wait of two seconds.
+        let d = start_acp(stand_in(true), "/tmp", "", "p")?
+        let stubborn = d.process_group()
+        assert turn_completed(mut d)
+        d.close()
+        assert settle(5000) == 0
+        assert !group_alive(stubborn)
+        // The end of the program does not wait that long: `settle` kills what is left.
+        let last = start_acp(stand_in(true), "/tmp", "", "p")?
+        let left = last.process_group()
+        assert turn_completed(mut last)
+        last.close()
+        assert settle(100) == 1
+        assert settle(5000) == 0
+        assert !group_alive(left)
+    }
+}

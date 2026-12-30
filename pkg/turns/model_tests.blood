@@ -97,6 +97,7 @@ priv fn session_of(provider: suture.model.Provider) -> str {
     match provider {
         .Claude => "s-claude"
         .Codex => "s-codex"
+        .Acp => "s-acp"
     }
 }
 
@@ -104,6 +105,7 @@ priv fn other(provider: suture.model.Provider) -> suture.model.Provider {
     match provider {
         .Claude => .Codex
         .Codex => .Claude
+        .Acp => .Claude
     }
 }
 
@@ -333,7 +335,11 @@ priv fn world_faults(w: World) -> Vec<str> {
     if (shown & queued) != 0 { faults.push("the transcript shows a prompt that waits in the queue") }
     if (w.started & ~shown) != 0 { faults.push("a started prompt is not in the transcript") }
     if t.session_id != "" && t.session_id != session_of(t.provider) { faults.push("the thread has the session of the other provider") }
-    if s.parked_session != "" && s.parked_session != session_of(other(t.provider)) { faults.push("the parked session is not the other provider's") }
+    for p in s.parked {
+        if p.session_id != session_of(p.provider) { faults.push("a kept session is not its provider's") }
+        if p.provider == t.provider && p.agent == t.agent { faults.push("the thread keeps a session for the provider that it uses") }
+    }
+    if s.parked.len() > 1 { faults.push("the thread keeps two sessions with two providers") }
     faults
 }
 

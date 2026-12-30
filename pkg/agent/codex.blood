@@ -96,20 +96,33 @@ priv fn codex_request(mut w: Wire, v: std.json.Value, p: std.json.Value, permiss
     let id = member(v, "id")
     let rid = id.as_str() ?? id.encode()
     let tool_id = field(p, "itemId")
-    let title = line_title(field(p, "command"))
+    let command = field(p, "command")
+    let title = line_title(command)
+    // The bar shows what the request is for, in text for a person: the reason of Codex,
+    // then the command, the change to the files as a diff, or the permissions as lines.
+    // The JSON text of the item stays in the tool card.
     let detail = field(p, "reason")
     let input = member(p, "permissions").encode()
     if permissions {
         title = "Additional permissions"
-        detail.push("\n$input")
+        detail.push("\n${input_text(member(p, "permissions"))}")
     } else if w.tools.get_view(tool_id) is .Some(call) {
         if title == "" { title = call.title.clone() }
-        detail.push("\n${call.input_json}")
-    } else {
-        detail.push("\n${p.encode()}")
+        let item = std.json.Value.parse(call.input_json) ?? std.json.Value.Null
+        if command == "" { command = field(item, "command") }
+        let folder = field(item, "cwd")
+        let patch = codex_patch(w.cwd, member(item, "changes"))
+        if patch != "" { detail.push("\n$patch") }
+        else if command != "" {
+            detail.push("\n$command")
+            // A command in a different folder than the thread says where it runs.
+            if folder != "" && folder != w.cwd { detail.push("\nin $folder") }
+        }
+    } else if command != "" {
+        detail.push("\n$command")
     }
     if title == "" { title = "Approve tool" }
-    let approval = suture.model.Approval { request_id: rid, tool_id, title, detail: std.text.trim(detail) }
+    let approval = suture.model.Approval { request_id: rid, tool_id, title, detail: detail_text(detail) }
     request(mut w, Request { approval, kind: if permissions { .Permissions } else { .Tool }, wire_id: id.encode(), input })
 }
 

@@ -1,0 +1,103 @@
+/// The ACP agents that Suture knows by name, with their start commands.
+namespace suture.agent
+
+/// One agent that speaks the Agent Client Protocol, and the command that starts it.
+@derive(Eq, Show)
+pub struct Known {
+    /// The id of the agent in the ACP registry, or the name of the npm adapter.
+    pub id: str,
+    pub name: str,
+    /// The name of the program on the PATH.
+    pub program: str,
+    pub args: Vec<str> = [],
+}
+
+priv fn agent(id: str, name: str, program: str, args: Vec<str>) -> Known {
+    Known { id: id.clone(), name: name.clone(), program: program.clone(), args: args.clone() }
+}
+
+/// The agents of the ACP registry that a person installs as a program with a known name.
+/// The ids, the names and the arguments are from the registry that T3 Code reads,
+/// https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json, on 2026-12-30.
+/// The registry starts an agent from a download or from `npx`. This list has the same
+/// command with the name of the installed program in place of the download. An agent whose
+/// program name the registry does not give is not here: add it to `agents.json`.
+pub fn registry_agents() -> Vec<Known> {
+    [
+        agent("amp-acp", "Amp", "amp-acp", []),
+        agent("antigravity-acp", "Google Antigravity", "antigravity", ["acp", "--process-per-session"]),
+        agent("auggie", "Auggie CLI", "auggie", ["--acp"]),
+        agent("autohand", "Autohand Code", "autohand", ["--acp"]),
+        agent("claude-acp", "Claude Agent", "claude-agent-acp", []),
+        agent("cline", "Cline", "cline", ["--acp"]),
+        agent("codebuddy-code", "Codebuddy Code", "codebuddy", ["--acp"]),
+        agent("cortex-code", "Cortex Code", "cortex", ["acp", "serve"]),
+        agent("corust-agent", "Corust Agent", "corust-agent-acp", []),
+        agent("crow-cli", "crow-cli", "crow-cli", ["acp"]),
+        agent("cursor", "Cursor", "cursor-agent", ["acp"]),
+        agent("devin", "Devin", "devin", ["acp"]),
+        agent("factory-droid", "Factory Droid", "droid", ["exec", "--output-format", "acp-daemon"]),
+        agent("gemini", "Gemini CLI", "gemini", ["--acp"]),
+        agent("github-copilot-cli", "GitHub Copilot", "copilot", ["--acp"]),
+        agent("goose", "goose", "goose", ["acp"]),
+        agent("grok-build", "Grok Build", "grok", ["agent", "stdio"]),
+        agent("harn", "Harn", "harn", ["serve", "acp"]),
+        agent("junie", "Junie", "junie", ["--acp=true"]),
+        agent("kilo", "Kilo", "kilo", ["acp"]),
+        agent("kimchi", "Kimchi", "kimchi", ["--mode", "acp"]),
+        agent("kimi-code", "Kimi Code", "kimi", ["acp"]),
+        agent("kiro", "Kiro CLI", "kiro-cli", ["acp"]),
+        agent("mistral-vibe", "Mistral Vibe", "vibe-acp", []),
+        agent("muse-code", "Muse Code", "muse", ["acp"]),
+        agent("opencode", "OpenCode", "opencode", ["acp"]),
+        agent("qoder", "Qoder CLI", "qodercli", ["--acp"]),
+        agent("qwen-code", "Qwen Code", "qwen", ["--acp"]),
+        agent("sigit", "siGit Code", "sigit", []),
+        agent("stakpak", "Stakpak", "stakpak", ["acp"]),
+        agent("vtcode", "VT Code", "vtcode", ["acp"]),
+    ]
+}
+
+/// The npm package that puts ACP in front of the Claude Code program. It uses the sign-in
+/// that `claude` has. `npx` downloads the package at the first start, and the version is
+/// fixed so that a new release does not run before a person reads it.
+///
+/// The Codex adapter (`@zed-industries/codex-acp`) is not in this list. On macOS each start
+/// of it reads the keychain item of the Codex program and shows a password dialog, and each
+/// prompt failed with a model error in the real runs. A person can add it in `agents.json`.
+pub fn npm_adapters() -> Vec<Known> {
+    [
+        agent("claude-code-acp", "Claude Code (ACP)", "npx", ["-y", "@zed-industries/claude-code-acp@0.16.2"]),
+    ]
+}
+
+/// True when `program` is a file that the PATH of this process finds. A name with a `/` is
+/// a path, and is not looked up.
+pub fn on_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if program == "" { return false }
+    if program.contains("/") { return std.sys.Fs.exists(program) ?? false }
+    let .Some(path) = std.sys.Env.var("PATH") else { return false }
+    for dir in path.split(":") {
+        if dir == "" { continue }
+        if std.sys.Fs.exists(std.path.join(dir, program)) ?? false { return true }
+    }
+    false
+}
+
+/// The known agents that this computer can start: each registry agent whose program is on
+/// the PATH, then the npm adapters when `npx` is on the PATH.
+pub fn known_on_path() -> Vec<Known> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Known> = []
+    for k in registry_agents() {
+        if on_path(k.program) { out.push(k.clone()) }
+    }
+    if on_path("npx") {
+        for k in npm_adapters() { out.push(k.clone()) }
+    }
+    out
+}
+
+/// The start command of a known agent.
+pub fn Known.command(k: Known) -> Command {
+    Command { program: k.program.clone(), args: k.args.clone() }
+}

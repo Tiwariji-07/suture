@@ -1,0 +1,102 @@
+/// The ACP agents of the window: which agents the provider picker offers, and the name and
+/// the start command of each.
+namespace suture
+
+/// The provider picker shows each choice in the row under the text while it has at most
+/// this many. With more, it is one button with a menu.
+pub const PICKER_ROW_MAX: u64 = 4
+
+/// One choice of the provider picker.
+@derive(Eq, Show)
+pub struct ProviderChoice {
+    pub provider: suture.model.Provider
+    /// The id of the ACP agent. Empty for Claude and Codex.
+    pub agent: str = ""
+    pub name: str
+}
+
+/// Reads the agent list of the data folder, then adds each known agent that this computer
+/// can start: the agents of the ACP registry whose program is on the PATH, and the two npm
+/// adapters when `npx` is on the PATH. An entry of the file wins over a known agent with
+/// the same id. `detect` is false for a run that must not depend on the computer.
+pub fn App.load_agents(mut app: App, detect: bool) needs { std.sys.Fs, std.sys.Env } {
+    app.agents = []
+    if !app.data.is_empty() {
+        match try suture.store.load_agents(app.data) {
+            .Ok(list) => {
+                for e in list.errors { app.warn("agents.json: ${first_line(e.message, 120)}") }
+                app.agents = list.agents.clone()
+            }
+            // The file stays as it is, so that the user can repair it.
+            .Err(e) => app.warn(store_line("Could not load", e))
+        }
+    }
+    if !detect { return }
+    for k in suture.agent.known_on_path() {
+        if app.find_agent(k.id) is .Some(_) { continue }
+        app.agents.push(suture.store.Agent { id: k.id.clone(), name: k.name.clone(), command: k.program.clone(), args: k.args.clone() })
+    }
+}
+
+/// The place of the agent with `id` in the list of agents.
+pub fn App.find_agent(app: App, id: str) -> Option<u64> {
+    for i in 0..app.agents.len() {
+        if app.agents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The name that the window shows for a provider. For an ACP agent it is the name in the
+/// list of agents, or the id of an agent that the list no longer has.
+pub fn App.agent_name(app: App, provider: suture.model.Provider, agent: str) -> str {
+    if provider != .Acp { return provider_name(provider) }
+    if app.find_agent(agent) is .Some(i) { return one_line(app.agents[i].name) }
+    if agent.is_empty() { provider_name(provider) } else { agent.clone() }
+}
+
+/// The name of the agent of a thread.
+pub fn App.thread_agent_name(app: App, t: suture.model.Thread) -> str {
+    app.agent_name(t.provider, t.agent)
+}
+
+/// The start command of the ACP agent with `id`. `.None` for Claude and Codex, and for an
+/// agent that the list does not have.
+pub fn App.agent_start(app: App, id: str) -> Option<AgentStart> {
+    if id.is_empty() { return .None }
+    let .Some(i) = app.find_agent(id) else { return .None }
+    let a = app.agents[i]
+    .Some(AgentStart { id: a.id.clone(), command: suture.agent.Command { program: a.command.clone(), args: a.args.clone() } })
+}
+
+/// The choices of the provider picker: Claude, Codex, then the ACP agents. The agent of
+/// the thread `t` is a choice also when the list no longer has it, so that the picker
+/// shows what the thread uses.
+pub fn App.provider_choices(app: App, t: suture.model.Thread) -> Vec<ProviderChoice> {
+    let out: Vec<ProviderChoice> = [
+        ProviderChoice { provider: .Claude, name: provider_name(.Claude) },
+        ProviderChoice { provider: .Codex, name: provider_name(.Codex) },
+    ]
+    for a in app.agents {
+        out.push(ProviderChoice { provider: .Acp, agent: a.id.clone(), name: one_line(a.name) })
+    }
+    if t.provider == .Acp && app.find_agent(t.agent) is .None {
+        out.push(ProviderChoice { provider: .Acp, agent: t.agent.clone(), name: app.thread_agent_name(t) })
+    }
+    out
+}
+
+/// True when the picker is one button with a menu.
+pub fn App.picker_is_menu(app: App, t: suture.model.Thread) -> bool {
+    app.provider_choices(t).len() > PICKER_ROW_MAX
+}
+
+/// The start command of an agent in one line, for the menu of the picker.
+pub fn App.agent_command_text(app: App, id: str) -> str {
+    let .Some(i) = app.find_agent(id) else { return "not in the list of agents" }
+    let out = app.agents[i].command.clone()
+    for arg in app.agents[i].args {
+        out.push(" ")
+        out.push(arg)
+    }
+    first_line(out, 80)
+}

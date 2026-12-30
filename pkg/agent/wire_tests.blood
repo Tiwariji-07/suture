@@ -249,3 +249,61 @@ test "Codex tool cards have short names and no item type" {
         assert call.title == title
     }
 }
+
+test "the detail of an approval request is text for a person and not JSON" {
+    provide { std.sys.Host } {
+        let want_new = "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+hi"
+        let want_edit = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hi\n+hello"
+        for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+            for kind in ["create", "edit"] {
+                let w = recorded(p, kind)?
+                let seen = 0u64
+                for ev in w.events {
+                    if ev is .ApprovalRequested { approval } {
+                        seen = seen + 1
+                        if kind == "create" { assert approval.detail == want_new }
+                        else if p == .Claude { assert approval.detail == want_edit }
+                        else { assert approval.detail.starts_with("--- a/hello.txt\n+++ b/hello.txt\n@@ ") }
+                        assert !approval.detail.contains("{")
+                        assert !approval.detail.contains("fileChange")
+                    }
+                }
+                assert seen == 1
+            }
+        }
+    }
+}
+
+test "a Codex command request shows the reason, the command and its folder" {
+    let w = Wire { provider: .Codex, cwd: "/Users/dev/project" }
+    decode_line(mut w, r#"{"method":"item/started","params":{"item":{"id":"a","type":"commandExecution","command":"/bin/zsh -lc 'rm -rf build'","cwd":"/Users/dev/other","commandActions":[],"status":"inProgress"}}}"#)
+    decode_line(mut w, r#"{"method":"item/commandExecution/requestApproval","id":4,"params":{"threadId":"t","turnId":"u","itemId":"a","reason":"The command writes outside the workspace."}}"#)
+    let a = w.pending[0].approval.clone()
+    assert a.title == "/bin/zsh -lc 'rm -rf build'"
+    assert a.detail == "The command writes outside the workspace.\n/bin/zsh -lc 'rm -rf build'\nin /Users/dev/other"
+    assert !a.detail.contains("commandExecution")
+    // A request for a command that has no item, with two lines.
+    let bare = Wire { provider: .Codex, cwd: "/Users/dev/project" }
+    decode_line(mut bare, r#"{"method":"item/commandExecution/requestApproval","id":"5","params":{"itemId":"zz","command":"echo hi\necho ok"}}"#)
+    assert bare.pending[0].approval.title == "echo hi"
+    assert bare.pending[0].approval.detail == "echo hi\necho ok"
+    // A request for permissions shows them as lines.
+    let more = Wire { provider: .Codex }
+    decode_line(mut more, r#"{"method":"item/permissions/requestApproval","id":6,"params":{"itemId":"b","reason":"Needs the network.","permissions":{"network":{"enabled":true},"fileSystem":{"write":["/tmp/a","/tmp/b"]}}}}"#)
+    assert more.pending[0].approval.title == "Additional permissions"
+    assert more.pending[0].approval.detail == "Needs the network.\nnetwork.enabled: true\nfileSystem.write[0]: /tmp/a\nfileSystem.write[1]: /tmp/b"
+}
+
+test "a Claude Code request for a command or an unknown tool shows text" {
+    let w = Wire { provider: .Claude, cwd: "/Users/dev/project" }
+    decode_line(mut w, r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"make test\nmake lint","description":"Run the checks"},"tool_use_id":"t1"}}"#)
+    assert w.pending[0].approval.title == "make test"
+    assert w.pending[0].approval.detail == "make test\nmake lint"
+    let other = Wire { provider: .Claude }
+    decode_line(mut other, r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://example.com","prompt":"Read it","limit":3,"skip":null},"tool_use_id":"t2"}}"#)
+    assert other.pending[0].approval.detail == "url: https://example.com\nprompt: Read it\nlimit: 3"
+    // The answer to Claude Code still has the input as JSON.
+    assert decide(mut other, "r2", true)
+    let reply = std.json.Value.parse_bytes(other.output.view_of())?
+    assert field(member(member(member(reply, "response"), "response"), "updatedInput"), "url") == "https://example.com"
+}

@@ -617,7 +617,7 @@ test "the provider picker follows the rules for a switch" {
         assert app.threads[0].provider == .Codex
         assert app.threads[0].model == ""
         assert app.threads[0].session_id == ""
-        assert app.threads[0].turn.parked_session == "claude-1"
+        assert app.threads[0].turn.parked_for(.Claude, "") == "claude-1"
         assert app.provider == .Codex
     }
 }

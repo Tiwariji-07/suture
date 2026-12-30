@@ -260,6 +260,9 @@ pub const QUEUE_BUTTON: f32 = 24.0
 
 // Approval bar.
 pub const APPROVAL_PAD: f32 = 12.0
+// The menu of the provider picker.
+pub const PICKER_MENU_PAD: f32 = 6.0
+pub const PICKER_ROW_H: f32 = 30.0
 pub const APPROVAL_GAP: f32 = 10.0
 pub const BUTTON_H: f32 = 28.0
 pub const BUTTON_PAD_X: f32 = 12.0

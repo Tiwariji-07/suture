@@ -89,3 +89,48 @@ test "a thread keeps its project folder, its base commit and an interrupted tool
     assert old.project == ""
     assert old.base_commit == ""
 }
+
+test "a tool call that is reported again replaces its card" {
+    let t = Thread.new(1, "demo", .Acp)
+    t.push_user("write it")
+    t.apply(AgentEvent.ToolStarted { call: ToolCall { id: "t1", name: "Write", title: "Write" } })
+    t.apply(AgentEvent.TextDelta { text: "ok" })
+    t.apply(AgentEvent.ToolStarted { call: ToolCall { id: "t1", name: "Write", title: "hi.txt", status: .Running } })
+    assert t.messages[1].parts.len() == 2
+    assert t.messages[1].parts[0] == Part.Tool { call: ToolCall { id: "t1", name: "Write", title: "hi.txt", status: .Running } }
+    t.apply(AgentEvent.ToolStarted { call: ToolCall { id: "t2", name: "Bash", title: "ls" } })
+    assert t.messages[1].parts.len() == 3
+}
+
+test "the agent says whether it can load an earlier session" {
+    let t = Thread.new(1, "demo", .Acp)
+    assert t.loads_sessions
+    t.apply(AgentEvent.SessionLoad { supported: false })
+    assert !t.loads_sessions
+    t.apply(AgentEvent.SessionLoad { supported: true })
+    assert t.loads_sessions
+}
+
+test "a thread keeps one session for each agent that it does not use" {
+    let s = TurnState {}
+    assert s.parked_for(.Claude, "") == ""
+    s.park(.Claude, "", "c1")
+    s.park(.Acp, "gemini", "g1")
+    s.park(.Acp, "opencode", "")
+    s.park(.Claude, "", "c2")
+    assert s.parked.len() == 2
+    assert s.parked_for(.Claude, "") == "c2"
+    assert s.parked_for(.Acp, "gemini") == "g1"
+    assert s.parked_for(.Acp, "opencode") == ""
+    assert s.unpark(.Acp, "gemini") == "g1"
+    assert s.unpark(.Acp, "gemini") == ""
+    assert s.parked.len() == 1
+}
+
+test "a thread of an earlier version decodes with the defaults of the new fields" {
+    let old = r#"{"id":7,"title":"old","provider":"Claude","model":"","cwd":"/w","session_id":"s","status":"Idle","messages":[],"approval":null,"error":"","turn":{"run":"Idle","queue":[],"last_request":null,"outcome":"NoTurn","next_id":1,"parked_session":"other"}}"#
+    let t = std.json.decode<Thread>(old)?
+    assert t.agent == ""
+    assert t.loads_sessions
+    assert t.turn.parked.len() == 0
+}

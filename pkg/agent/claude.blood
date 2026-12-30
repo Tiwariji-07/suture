@@ -49,7 +49,8 @@ priv fn claude_request(mut w: Wire, v: std.json.Value) {
     let input = member(q, "input")
     claude_tool(mut w, id, name, input)
     let title = if w.tools.get_view(id) is .Some(call) { call.title.clone() } else { name.clone() }
-    let approval = suture.model.Approval { request_id: rid, tool_id: id, title, detail: input.encode() }
+    // The bar shows what the tool does. The JSON text of the input stays in the tool card.
+    let approval = suture.model.Approval { request_id: rid, tool_id: id, title, detail: detail_text(input_detail(w.cwd, input)) }
     request(mut w, Request { approval, wire_id, kind: .Claude, input: input.encode() })
 }
 

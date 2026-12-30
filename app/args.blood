@@ -14,8 +14,11 @@ pub struct Args {
     pub cwd: Option<str> = .None
     /// `--data DIR`: the data folder for this run. It also turns storage on for `--screenshot`.
     pub data: Option<str> = .None
-    /// `--provider NAME`: the provider of the first new thread, `claude` or `codex`.
+    /// `--provider NAME`: the provider of the first new thread: `claude`, `codex`, or the
+    /// id of an ACP agent.
     pub provider: Option<suture.model.Provider> = .None
+    /// The id of the ACP agent of `--provider`. Empty for `claude` and `codex`.
+    pub agent: str = ""
     /// `--worktree`: the first new thread starts in a new worktree.
     pub worktree: bool = false
     /// `--replay PATH`: play a recording of an agent in place of a real agent.
@@ -85,7 +88,7 @@ pub struct Args {
     pub error: Option<str> = .None
 }
 
-pub const USAGE: str = "usage: suture [flags]\n  --cwd DIR          the folder of the first new thread (the default is the current folder)\n  --provider NAME    the provider of the first new thread: claude or codex\n  --worktree         the first new thread works in a new git worktree\n  --data DIR         keep threads and settings in DIR for this run\n                     (the default is $$SUTURE_HOME, or ~/Library/Application Support/Suture)\n  --demo             start with built-in threads and a built-in agent; saves nothing\n  --light, --dark    use this theme, not the theme of the settings\n  --changes          open the Changes panel; --split shows it side by side\n  --terminal         show the terminal panel and start the shell of the selected thread\n                     (--demo, --stress and --screenshot start no shell without it)\n  --term-run TEXT    with --terminal and --screenshot: type TEXT and Enter in the terminal\n  --play STEPS       with --screenshot: give the window inputs before the screenshot, with\n                     a ; between two steps: key:cmd+j  type:TEXT  click:terminal\n                     click:composer  click:terminal-button  click:start-shell\n                     click:send  click:stop  click:allow  click:deny  click:claude\n                     click:codex  click:queue-send:N  queue-edit:N  queue-up:N\n                     queue-down:N  queue-remove:N  queue-cancel:N (row N of the queue)\n                     drag:DY (the top edge of the terminal)  wait:MS  shot:PATH\n                     until:idle:MS  until:busy:MS  until:approval:MS  until:text:MS\n                     until:drained:MS (no prompt waits in the queue)\n                     (only wait and until let the agents work)\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit; saves nothing\n                     unless --data names a folder\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --ask-delete       show the delete question of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the selected thread\n  --queue TEXT       with --send: put TEXT in the queue behind that turn\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval requests of the turn that --send started\n  --wait MS          with --screenshot: let the agent work for at most MS first\n  --stop-after MS    with --wait: stop the turn after MS\n  --replay PATH      play a recording of an agent in place of a real agent\n  --diff-of DIR      read the diff of DIR against the commit of --base (the default is\n                     HEAD), write the result to the file of --out, and exit;\n                     --detach does the work in a process of its own\n  --time-changes     with --screenshot: print the time that the Changes panel needs\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
+pub const USAGE: str = "usage: suture [flags]\n  --cwd DIR          the folder of the first new thread (the default is the current folder)\n  --provider NAME    the provider of the first new thread: claude, codex or the id of an ACP agent\n  --worktree         the first new thread works in a new git worktree\n  --data DIR         keep threads and settings in DIR for this run\n                     (the default is $$SUTURE_HOME, or ~/Library/Application Support/Suture)\n  --demo             start with built-in threads and a built-in agent; saves nothing\n  --light, --dark    use this theme, not the theme of the settings\n  --changes          open the Changes panel; --split shows it side by side\n  --terminal         show the terminal panel and start the shell of the selected thread\n                     (--demo, --stress and --screenshot start no shell without it)\n  --term-run TEXT    with --terminal and --screenshot: type TEXT and Enter in the terminal\n  --play STEPS       with --screenshot: give the window inputs before the screenshot, with\n                     a ; between two steps: key:cmd+j  type:TEXT  click:terminal\n                     click:composer  click:terminal-button  click:start-shell\n                     click:send  click:stop  click:allow  click:deny  click:claude\n                     click:codex  click:queue-send:N  queue-edit:N  queue-up:N\n                     queue-down:N  queue-remove:N  queue-cancel:N (row N of the queue)\n                     drag:DY (the top edge of the terminal)  wait:MS  shot:PATH\n                     until:idle:MS  until:busy:MS  until:approval:MS  until:text:MS\n                     until:drained:MS (no prompt waits in the queue)\n                     (only wait and until let the agents work)\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit; saves nothing\n                     unless --data names a folder\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --ask-delete       show the delete question of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the selected thread\n  --queue TEXT       with --send: put TEXT in the queue behind that turn\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval requests of the turn that --send started\n  --wait MS          with --screenshot: let the agent work for at most MS first\n  --stop-after MS    with --wait: stop the turn after MS\n  --replay PATH      play a recording of an agent in place of a real agent\n  --diff-of DIR      read the diff of DIR against the commit of --base (the default is\n                     HEAD), write the result to the file of --out, and exit;\n                     --detach does the work in a process of its own\n  --time-changes     with --screenshot: print the time that the Changes panel needs\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
 
 /// Reads a decimal number. Gives `.None` for an empty text or for a character that is no digit.
 pub fn parse_number(text: str) -> Option<u64> {
@@ -155,8 +158,11 @@ pub fn parse_args(words: Vec<str>) -> Args {
                     a.provider = .Some(.Claude)
                 } else if val == "codex" {
                     a.provider = .Some(.Codex)
+                } else if (suture.store.Agent { id: val.clone(), name: "x", command: "x" }).fault() == "" {
+                    a.provider = .Some(.Acp)
+                    a.agent = val
                 } else {
-                    a.error = .Some("--provider needs claude or codex")
+                    a.error = .Some("--provider needs claude, codex or the id of an ACP agent")
                     return a
                 }
             } else if w == "--size" {
@@ -267,7 +273,15 @@ pub fn start_app(a: Args, cwd: str, home: str, data: str) -> App
         app.open = demo_open()
     } else {
         let wanted = app.load(a.theme_flag)
-        if a.provider is .Some(provider) { app.provider = provider }
+        // A recording plays the same on each computer, so that run looks for no program.
+        app.load_agents(a.replay is .None)
+        if a.provider is .Some(provider) {
+            app.provider = provider
+            app.agent = a.agent.clone()
+            if provider == .Acp && app.find_agent(a.agent) is .None {
+                app.warn("The agent \"${a.agent}\" is not in the list of agents")
+            }
+        }
         // The root folder is what a program gets when no folder started it. It is no project.
         let start = if a.cwd is .Some(dir) { clean_path(dir) } else if cwd == "/" { "" } else { clean_path(cwd) }
         app.cwd = start.clone()
@@ -279,7 +293,10 @@ pub fn start_app(a: Args, cwd: str, home: str, data: str) -> App
             }
             if found is .Some(i) {
                 app.selected = i
-                if a.provider is .Some(provider) { app.threads[i].provider = provider }
+                if a.provider is .Some(provider) {
+                    app.threads[i].provider = provider
+                    app.threads[i].agent = a.agent.clone()
+                }
             } else {
                 app.open_thread(start)
             }

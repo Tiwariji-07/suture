@@ -26,7 +26,21 @@ priv struct Run {
     driver: suture.agent.Driver
     /// True after `drain` reported that the driver lost its process.
     lost: bool = false
+    /// The id of the ACP agent of the driver. Empty for Claude and Codex.
+    agent: str = ""
 }
+
+/// The ACP agent of a turn: its id in the agent list and its start command.
+@derive(Eq, Show)
+pub struct AgentStart {
+    pub id: str
+    pub command: suture.agent.Command
+}
+
+/// The window keeps at most this many processes of ACP agents that can load a session and
+/// have no turn. A process of an agent that cannot load a session always stays, because
+/// its session ends with it.
+pub const MAX_KEPT_AGENTS: u64 = 2
 
 /// A descriptor that the loop must watch, and the thread that it belongs to.
 @derive(Copy, Eq, Show)
@@ -54,6 +68,10 @@ pub struct Drained {
 pub struct Turns {
     pub mode: AgentMode = .Canned
     priv runs: Vec<Run> = []
+    /// The processes of ACP agents whose turn ended, oldest first. The next turn of the
+    /// thread uses its process again: the agent then needs no start and no load of the
+    /// session. The rules do not see these drivers.
+    priv kept: Vec<Run> = []
     pub canned: Canned = Canned {}
     /// Counts the interrupts. The timer of an interrupt carries its number, so that the
     /// timer of an old interrupt ends no later turn.
@@ -76,6 +94,22 @@ pub fn Turns.active(ts: Turns, thread_id: u64) -> bool {
 /// The number of drivers that the window holds.
 pub fn Turns.count(ts: Turns) -> u64 { ts.runs.len() + ts.canned.live.len() }
 
+priv fn Turns.find_kept(ts: Turns, thread_id: u64) -> Option<u64> {
+    for i in 0..ts.kept.len() {
+        if ts.kept[i].thread_id == thread_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Ends the agent process that waits for the next turn of the thread with `thread_id`.
+/// Call it when the thread goes away or changes its agent.
+pub fn Turns.forget(mut ts: Turns, thread_id: u64) needs { suture.agent.Native } {
+    if ts.find_kept(thread_id) is .Some(i) {
+        ts.kept[i].driver.close()
+        drop_at(mut ts.kept, i)
+    }
+}
+
 /// True when the timer has work: a canned turn streams and does not wait for the user.
 pub fn Turns.streaming(ts: Turns) -> bool { ts.canned.streaming() }
 
@@ -90,26 +124,47 @@ pub fn Turns.watches(ts: Turns) -> Vec<Watch> {
 }
 
 /// Starts a driver for one turn of the thread with `thread_id`, in the folder `cwd`. Gives
-/// what the driver said when it does not start. It never fails the app.
+/// what the driver said when it does not start. It never fails the app. `acp` is the agent
+/// for the provider `.Acp`, and `name` is the name of the agent for the user.
 pub fn Turns.open(
     mut ts: Turns, thread_id: u64, cwd: str, provider: suture.model.Provider, model: str, session_id: str, prompt: str,
+    acp: Option<AgentStart>, name: str,
 ) -> Option<str> needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     // The rules start no turn while the window holds a driver.
     if ts.active(thread_id) { return .Some("a turn of this thread is in progress") }
+    let agent = if acp is .Some(a) { a.id.clone() } else { "" }
+    if ts.find_kept(thread_id) is .Some(i) {
+        // The process of the last turn takes the prompt when it is the same agent with
+        // the same session, and it lives.
+        let same = ts.mode == .Live && provider == .Acp && ts.kept[i].agent == agent && ts.kept[i].driver.session() == session_id
+        if same && ts.kept[i].driver.prompt(prompt) {
+            let .Ok(run) = try ts.kept.remove(i) else { return .Some("the agent process is gone") }
+            ts.runs.push(run)
+            return .None
+        }
+        ts.forget(thread_id)
+    }
     let started = match ts.mode {
         .Canned => {
             ts.canned.start(thread_id, prompt)
             return .None
         }
-        .Live => try suture.agent.start(provider, cwd, model, session_id, prompt)
+        .Live => {
+            if provider == .Acp {
+                let .Some(a) = acp else { return .Some("$name is not in the list of agents") }
+                try suture.agent.start_acp(a.command, cwd, session_id, prompt)
+            } else {
+                try suture.agent.start(provider, cwd, model, session_id, prompt)
+            }
+        }
         .Replay { path, interval_ms } => try suture.agent.fake(path, interval_ms)
     }
     match move started {
         .Ok(driver) => {
-            ts.runs.push(Run { thread_id, driver })
+            ts.runs.push(Run { thread_id, driver, agent })
             .None
         }
-        .Err(e) => .Some("${provider_name(provider)} did not start (${e})")
+        .Err(e) => .Some("$name did not start (${e})")
     }
 }
 
@@ -154,24 +209,55 @@ pub fn Turns.stop_is_current(ts: Turns, thread_id: u64, n: u64) -> bool {
     ts.active(thread_id) && ts.marks.contains(StopMark { thread: thread_id, n })
 }
 
-/// Ends the driver of the thread with `thread_id`: its process and its descriptors.
+/// Ends the driver of the thread with `thread_id`: its process and its descriptors. The
+/// process of an ACP agent that can take a next prompt stays, with no descriptor to watch.
 pub fn Turns.close(mut ts: Turns, thread_id: u64) needs { suture.agent.Native } {
     ts.marks.retain { m => m.thread != thread_id }
     ts.canned.stop(thread_id)
-    if ts.find(thread_id) is .Some(i) {
+    let .Some(i) = ts.find(thread_id) else { return }
+    if !ts.runs[i].driver.reusable() {
         ts.runs[i].driver.close()
         drop_at(mut ts.runs, i)
+        return
+    }
+    let .Ok(run) = try ts.runs.remove(i) else { return }
+    ts.forget(thread_id)
+    ts.kept.push(run)
+    // An agent that can load its session needs no process between two turns. A few stay,
+    // so that the next prompt starts at once, and the oldest of the others ends.
+    let loaders = 0u64
+    for k in ts.kept {
+        if k.driver.loads_sessions() { loaders += 1 }
+    }
+    let at = 0u64
+    while loaders > MAX_KEPT_AGENTS && at < ts.kept.len() {
+        if ts.kept[at].driver.loads_sessions() {
+            ts.kept[at].driver.close()
+            drop_at(mut ts.kept, at)
+            loaders -= 1
+        } else {
+            at += 1
+        }
     }
 }
 
-/// Ends each driver. Call it before the app ends.
+/// The longest time that the end of the app waits for the agent processes to end.
+pub const CLOSE_WAIT_MS: u64 = 3000
+
+/// Ends each driver, and waits until the agent processes and their children ended. Call it
+/// before the app ends: a process that is still there after `CLOSE_WAIT_MS` is killed.
 pub fn Turns.close_all(mut ts: Turns) needs { suture.agent.Native } {
     while ts.runs.len() > 0 {
         ts.runs[0].driver.close()
         drop_at(mut ts.runs, 0)
     }
+    while ts.kept.len() > 0 {
+        ts.kept[0].driver.close()
+        drop_at(mut ts.kept, 0)
+    }
     ts.canned.live.clear()
     ts.marks.clear()
+    let _ = suture.agent.settle(CLOSE_WAIT_MS)
 }
 
 /// One step of the timer for the canned turns: the events that they give.

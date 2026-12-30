@@ -8,10 +8,10 @@ Suture is one native process with one window. It starts agent CLIs as child proc
 |---|---|---|---|
 | `app/` | `suture` | The window: sidebar, chat column, queue, composer, panels, theme. Owns the `Runner` loop and all app state. It gives each user action and each driver event to `suture.turns` and runs the effects. | every package below |
 | `pkg/model/` | `suture.model` | Threads, messages, tool calls, the turn state of a thread (`TurnState`: run, queue, outcome), `AgentEvent` and the reducer `Thread.apply`. A thread also holds its project folder and the commit that its changes start from. Pure. | nothing |
-| `pkg/agent/` | `suture.agent` | Drivers that start Claude Code and Codex, and translate their wire formats into `AgentEvent`. A driver says how its turn ended: with a result, lost, or interrupted. | `suture.model` |
+| `pkg/agent/` | `suture.agent` | Drivers that start Claude Code, Codex and agents that speak the Agent Client Protocol (ACP), and translate their wire formats into `AgentEvent`. A driver says how its turn ended: with a result, lost, or interrupted. It also has the list of the ACP agents that Suture knows by name. | `suture.model` |
 | `pkg/mdview/` | `suture.mdview` | Draws Markdown into a `ui.View`: headings, lists, inline styles, links, code blocks with colors. An option makes a single line break a new line. The caller gives a rule for links, and a link that the rule refuses draws as plain text. | none of ours |
 | `pkg/turns/` | `suture.turns` | The thread and turn rules, ported from T3 Code: what a send, a stop, a queue command, an approval answer and an agent event do in each thread state. Pure. | `suture.model` |
-| `pkg/store/` | `suture.store` | Saves and loads threads with their turn state, and the settings: theme, selection, provider, projects, terminal height and the delivery choice. | `suture.model` |
+| `pkg/store/` | `suture.store` | Saves and loads threads with their turn state, and the settings: theme, selection, provider, projects, terminal height and the delivery choice. Reads the list of ACP agents, `agents.json`. | `suture.model` |
 | `pkg/gitx/` | `suture.gitx` | Git worktrees for threads, the checked out commit, the diff of a folder against a base commit, and unified diff text parsed into hunks and lines. | none of ours |
 | `pkg/diffview/` | `suture.diffview` | Draws a parsed diff into a `ui.View`. | `suture.gitx` |
 | `pkg/termview/` | `suture.termview` | A terminal panel on `pkg/pty`, `pkg/vt` and `pkg/ui/terminal`. | none of ours |
@@ -79,15 +79,33 @@ The end of the message list shows how the last turn ended, from `thread.turn.out
 
 A driver is a value that the window owns, one for each running thread. Every driver has these operations, with the same names and meanings:
 
-- `start(provider, cwd, model, session_id, prompt)` starts a turn and returns the driver, or fails.
+- `start(provider, cwd, model, session_id, prompt)` starts a turn and returns the driver, or fails. An ACP agent starts with `start_acp(command, cwd, session_id, prompt)`.
 - `fd()` gives the descriptor to watch.
 - `drain()` reads what is ready without blocking and returns the events.
 - `answer(request_id, allow)` answers an approval request.
-- `interrupt()` asks the current turn to stop. The CLI gets a stop signal. The turn ends when the output of the CLI ends, and it gives no other event before that.
+- `interrupt()` asks the current turn to stop. The CLI gets a stop signal. The turn ends when the output of the CLI ends, and it gives no other event before that. An ACP agent gets the cancel notice of the protocol in place of the signal. Its turn ends when it answers the prompt, and its process stays.
 - `end()` says how the turn ended: with a result of the CLI, lost (the process ended with no result), or interrupted.
-- `close()` ends the child process and releases the descriptors.
+- `close()` ends the child process with all its own children, and releases the descriptors. `suture.agent.settle(ms)` waits until those processes ended. The window calls it when it closes, so no agent process stays behind the app.
 
 A second implementation, the fake driver, replays a recorded stream from a file with no child process. The window uses it for tests, screenshots and demo mode.
+
+## ACP agents
+
+A thread has a provider: `Claude`, `Codex` or `Acp`. For `Acp`, `Thread.agent` is the id of the agent in the list of agents. The window builds that list when it starts, in this order:
+
+1. The entries of `agents.json` in the data folder. A person edits this file by hand. Each entry has an `id`, a `name`, a `command` and its `args`. An entry that is not valid gives one warning in the sidebar, and the other entries load.
+2. The agents of the ACP registry that T3 Code reads, when the program of the agent is on the PATH. `suture.agent.registry_agents()` has the list.
+3. The two npm packages that put ACP in front of Claude Code and Codex, when `npx` is on the PATH.
+
+The window builds the list from files and from the PATH only. It starts no agent to read its abilities. An agent starts when a thread that uses it sends a prompt.
+
+An entry of the file wins over a known agent with the same id. The command of an agent runs with no shell. The program and each argument are separate values from the list to `posix_spawnp`.
+
+An ACP process can take more than one prompt, and its start is slow: an npm adapter needs about 9 seconds before it takes the first prompt. So the window keeps the process of an ACP agent after its turn (`Driver.reusable()`), and the next turn of the thread sends its prompt to that process (`Driver.prompt()`). The rules see none of this. For them the driver is closed after each turn. The window keeps at most two such processes of agents that can load a session, and ends the oldest. A process of an agent that cannot load a session always stays until the thread goes away, the thread changes its agent or the app ends, because its session ends with it.
+
+An agent says in `initialize` whether it can load an earlier session. The driver reports that as the event `SessionLoad`, and the thread keeps it in `Thread.loads_sessions`. `suture.turns.capabilities` reads it: an agent that cannot load a session cannot continue a stopped turn in a new process, so the rules do not stop its turn for a steer (rules S11, S12 and S13). After a start of the app, such an agent starts a new session, and the reply of that turn has the line "The agent could not continue the earlier session, so this turn starts a new one" (rule E8).
+
+A thread keeps one session id for each agent that it used (`TurnState.parked`). A change back to an agent continues the session of that agent.
 
 ## Panels
 

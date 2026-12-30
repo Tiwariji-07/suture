@@ -142,7 +142,7 @@ priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
         v.text_box("title", if asking { "Delete this thread?" } else { one_line(app.threads[i].title) }, .Fill, .Fixed(20.0), title)
         if !asking {
             let meta = v.style(ui.Style { color: .Some(p.label), font: font_small() })
-            v.text("provider", provider_name(app.threads[i].provider), meta)
+            v.text("provider", app.thread_agent_name(app.threads[i]), meta)
         }
         if selected {
             let del = if asking {

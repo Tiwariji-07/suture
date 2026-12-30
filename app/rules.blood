@@ -67,10 +67,11 @@ pub fn App.feed(mut app: App, i: u64, move input: suture.turns.Input, mut cmds: 
         let effects = suture.turns.step(mut app.threads[i], move next)
         for effect in move effects {
             match move effect {
-                .StartTurn { provider, model, session_id, prompt } => {
+                .StartTurn { provider, model, session_id, prompt, agent } => {
                     out.started = true
                     let cwd = app.threads[i].cwd.clone()
-                    if app.turns.open(id, cwd, provider, model, session_id, prompt) is .Some(message) {
+                    let name = app.agent_name(provider, agent)
+                    if app.turns.open(id, cwd, provider, model, session_id, prompt, app.agent_start(agent), name) is .Some(message) {
                         work.push(.StartFailed { message })
                     }
                 }

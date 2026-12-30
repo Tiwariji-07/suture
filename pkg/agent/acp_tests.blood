@@ -1,0 +1,801 @@
+namespace suture.agent
+
+priv const ACP_CWD: str = "/Users/dev/project"
+
+priv fn acp_wire(session: str) -> Wire {
+    let w = Wire { provider: .Acp, cwd: ACP_CWD.clone(), session: session.clone(), prompt: "do it" }
+    acp_begin(mut w)
+    w
+}
+
+/// The messages that the client queued, and an empty queue after the call.
+priv fn acp_sent(mut w: Wire) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let text = w.output.to_str() ?? ""
+    for line in std.text.lines(text) {
+        if line == "" { continue }
+        out.push(std.json.Value.parse(line) ?? std.json.Value.Null)
+    }
+    w.output.clear()
+    out
+}
+
+priv fn acp_fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.lines(std.sys.Fs.read_text("pkg/agent/testdata/acp-$name.jsonl")?)
+}
+
+/// Plays a recording into a new wire and answers each permission request with `allow`.
+/// Returns the wire and the answers that the client wrote.
+priv fn acp_play(name: str, session: str, allow: bool) -> (Wire, Vec<std.json.Value>) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let w = acp_wire(session)
+    let answers: Vec<std.json.Value> = []
+    for line in acp_fixture(name)? {
+        w.output.clear()
+        decode_line(mut w, line)
+        if w.pending.len() == 0 { continue }
+        let id = w.pending[0].approval.request_id.clone()
+        w.output.clear()
+        assert !decide(mut w, "wrong", allow)
+        assert decide(mut w, id, allow)
+        assert !decide(mut w, id, allow)
+        let sent = acp_sent(mut w)
+        for answer in move sent { answers.push(answer) }
+    }
+    (w, answers)
+}
+
+/// A permission request for the session `s` with the given list of options.
+priv fn acp_ask(options: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"c1\",\"title\":\"Run tests\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"make test\",\"timeout\":5}},\"options\":$options}}"
+}
+
+/// A `session/update` notice for the session `s`. `body` is the inside of the update object.
+priv fn acp_update_line(body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{$body}}}"
+}
+
+/// Drains a replay driver until it has events. The replay timer needs a moment.
+priv fn acp_drained(mut d: Driver) -> Vec<suture.model.AgentEvent> needs { Native } {
+    for _ in 0..20000000 {
+        let events = d.drain()
+        if events.len() > 0 { return events }
+    }
+    []
+}
+
+priv fn acp_text(events: Vec<suture.model.AgentEvent>) -> str {
+    let text = ""
+    for ev in events {
+        if ev is .TextDelta { text: chunk } { text.push(chunk) }
+    }
+    text
+}
+
+/// The tool cards as the thread shows them after the events.
+priv fn acp_cards(events: Vec<suture.model.AgentEvent>) -> Vec<suture.model.ToolCall> {
+    let t = suture.model.Thread.new(1, "t", .Acp)
+    t.push_user("p")
+    for ev in events { t.apply(ev.clone()) }
+    let out: Vec<suture.model.ToolCall> = []
+    for part in t.messages[1].parts {
+        if part is .Tool { call } { out.push(call.clone()) }
+    }
+    out
+}
+
+test "acp: initialize has the protocol version and declares no file system and no terminal" {
+    let w = acp_wire("")
+    let sent = acp_sent(mut w)
+    assert sent.len() == 1
+    assert field(sent[0], "jsonrpc") == "2.0"
+    assert field(sent[0], "method") == "initialize"
+    assert member(sent[0], "id").as_u64() == .Some(1)
+    let p = member(sent[0], "params")
+    assert member(p, "protocolVersion").as_u64() == .Some(1)
+    let caps = member(p, "clientCapabilities")
+    assert member(member(caps, "fs"), "readTextFile").as_bool() == .Some(false)
+    assert member(member(caps, "fs"), "writeTextFile").as_bool() == .Some(false)
+    assert member(caps, "terminal").as_bool() == .Some(false)
+    assert field(member(p, "clientInfo"), "name") == "suture"
+}
+
+test "acp: a text-only turn starts a session, sends the prompt and completes" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-text")?
+        let _ = acp_sent(mut w)
+        decode_line(mut w, lines[0])
+        let new = acp_sent(mut w)
+        assert new.len() == 1
+        assert field(new[0], "method") == "session/new"
+        assert field(member(new[0], "params"), "cwd") == ACP_CWD
+        assert member(member(new[0], "params"), "mcpServers").is_array()
+        assert w.events == [suture.model.AgentEvent.SessionLoad { supported: true }]
+        decode_line(mut w, lines[1])
+        let prompt = acp_sent(mut w)
+        assert prompt.len() == 1
+        assert field(prompt[0], "method") == "session/prompt"
+        assert member(prompt[0], "id").as_u64() == .Some(3)
+        assert field(member(prompt[0], "params"), "sessionId") == "sess-1"
+        let block = member(member(prompt[0], "params"), "prompt").at(0)?
+        assert field(block, "type") == "text"
+        assert field(block, "text") == "do it"
+        for i in 2..lines.len() { decode_line(mut w, lines[i]) }
+        // The agent sends an empty first chunk, which gives no event.
+        assert w.events == [
+            suture.model.AgentEvent.SessionLoad { supported: true },
+            suture.model.AgentEvent.SessionStarted { session_id: "sess-1" },
+            suture.model.AgentEvent.TextDelta { text: "ready" },
+            suture.model.AgentEvent.TurnCompleted,
+        ]
+        assert w.done
+        assert w.end == .Result
+        assert w.acp.phase == .Idle
+        assert w.output.len() == 0
+    }
+}
+
+test "acp: a tool call with its result is one card with the command and the output" {
+    provide { std.sys.Host } {
+        let (w, answers) = acp_play("claude-bash", "", true)?
+        assert answers.len() == 0
+        let cards = acp_cards(w.events)
+        assert cards.len() == 1
+        assert cards[0].name == "Bash"
+        assert cards[0].title == "echo hi"
+        assert cards[0].status == .Done
+        assert cards[0].output == "hi"
+        assert cards[0].diff == ""
+        assert field(std.json.Value.parse(cards[0].input_json)?, "command") == "echo hi"
+        assert w.events[w.events.len() - 1] is .TurnCompleted
+    }
+}
+
+test "acp: the placeholder of a tool call and its detail are the same card" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-bash")?
+        // Up to the first message of the call: it has no input and the title "Terminal".
+        for i in 0..3 { decode_line(mut w, lines[i]) }
+        let first = acp_cards(w.events)
+        assert first.len() == 1
+        assert first[0].title == "Terminal"
+        assert first[0].status == .Pending
+        // The second message has the same id and the command.
+        decode_line(mut w, lines[3])
+        let second = acp_cards(w.events)
+        assert second.len() == 1
+        assert second[0].id == first[0].id
+        assert second[0].title == "echo hi"
+    }
+}
+
+test "acp: an allowed file creation answers with the allow once option and shows the new file" {
+    provide { std.sys.Host } {
+        let (w, answers) = acp_play("claude-create", "", true)?
+        assert answers.len() == 1
+        assert field(answers[0], "jsonrpc") == "2.0"
+        assert member(answers[0], "id").as_u64() == .Some(0)
+        let outcome = member(member(answers[0], "result"), "outcome")
+        assert field(outcome, "outcome") == "selected"
+        // The agent also offers "allow_always". Suture never sends it.
+        assert field(outcome, "optionId") == "allow"
+        let asked = 0u64
+        for ev in w.events {
+            if ev is .ApprovalRequested { approval } {
+                asked = asked + 1
+                assert approval.request_id == "0"
+                assert approval.tool_id == "tool-1"
+                assert approval.title == "Write hi.txt"
+                assert approval.detail == "--- /dev/null\n+++ b/hi.txt\n@@ -0,0 +1 @@\n+hi"
+            }
+        }
+        assert asked == 1
+        let cards = acp_cards(w.events)
+        assert cards.len() == 1
+        assert cards[0].name == "Write"
+        assert cards[0].title == "hi.txt"
+        assert cards[0].status == .Done
+        assert cards[0].output == "File created successfully at: /Users/dev/project/hi.txt"
+        assert cards[0].diff == "--- /dev/null\n+++ b/hi.txt\n@@ -0,0 +1 @@\n+hi\n"
+        assert acp_text(w.events) == "Created `hi.txt` with the word \"hi\"."
+        assert w.events[w.events.len() - 1] is .TurnCompleted
+    }
+}
+
+test "acp: a file edit gives a diff with the line numbers of the file" {
+    provide { std.sys.Host } {
+        let (w, answers) = acp_play("claude-edit", "", true)?
+        assert answers.len() == 1
+        let cards = acp_cards(w.events)
+        assert cards.len() == 2
+        assert cards[0].name == "Read"
+        assert cards[0].title == "hello.txt"
+        assert cards[0].status == .Done
+        // The agent puts a code fence around the text of the file. The card has the text.
+        assert cards[0].output == "     1→hi\n     2→"
+        assert cards[1].name == "Edit"
+        assert cards[1].title == "hello.txt"
+        assert cards[1].status == .Done
+        assert cards[1].diff == "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,1 +1,1 @@\n-hi\n+hello\n"
+        for ev in w.events {
+            if ev is .ApprovalRequested { approval } {
+                assert approval.title == "Edit `hello.txt`"
+                assert approval.detail == "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hi\n+hello"
+            }
+        }
+    }
+}
+
+test "acp: a denied approval answers with the reject once option and the card is denied" {
+    provide { std.sys.Host } {
+        let (w, answers) = acp_play("claude-deny", "", false)?
+        assert answers.len() == 1
+        let outcome = member(member(answers[0], "result"), "outcome")
+        assert field(outcome, "outcome") == "selected"
+        assert field(outcome, "optionId") == "reject"
+        let cards = acp_cards(w.events)
+        assert cards.len() == 1
+        assert cards[0].status == .Denied
+        // The file was not written, so the card shows no change.
+        assert cards[0].diff == ""
+        assert cards[0].output.starts_with("The user doesn't want to proceed")
+        assert w.events[w.events.len() - 1] is .TurnCompleted
+    }
+}
+
+test "acp: Allow never sends allow always, and Deny takes the nearest option" {
+    let cases: Vec<(str, bool, str)> = [
+        // Only "always" options: Allow runs nothing, and Deny is "reject always".
+        (r#"[{"optionId":"aa","name":"Always","kind":"allow_always"},{"optionId":"ra","name":"Never","kind":"reject_always"}]"#, true, r#"{"outcome":"cancelled"}"#),
+        (r#"[{"optionId":"aa","name":"Always","kind":"allow_always"},{"optionId":"ra","name":"Never","kind":"reject_always"}]"#, false, r#"{"outcome":"selected","optionId":"ra"}"#),
+        // No reject option at all.
+        (r#"[{"optionId":"a1","name":"Yes","kind":"allow_once"}]"#, false, r#"{"outcome":"cancelled"}"#),
+        (r#"[{"optionId":"a1","name":"Yes","kind":"allow_once"}]"#, true, r#"{"outcome":"selected","optionId":"a1"}"#),
+        // Options that are not valid, and an option id that needs JSON escapes.
+        (r#"[7,{"kind":"allow_once"},{"optionId":5,"kind":"allow_once"},{"optionId":"say \"yes\"","kind":"allow_once"}]"#, true, r#"{"outcome":"selected","optionId":"say \"yes\""}"#),
+        ("null", true, r#"{"outcome":"cancelled"}"#),
+    ]
+    for c in cases {
+        let w = acp_wire("")
+        w.session = "s"
+        w.acp.phase = .Prompt
+        w.output.clear()
+        decode_line(mut w, acp_ask(c.0))
+        assert w.pending.len() == 1
+        let approval = w.pending[0].approval.clone()
+        // The request id is a string here: the answer has it as a string.
+        assert approval.request_id == "p1"
+        assert approval.title == "Run tests"
+        assert approval.detail == "make test"
+        assert decide(mut w, "p1", c.1)
+        let sent = acp_sent(mut w)
+        assert sent.len() == 1
+        assert member(sent[0], "id").as_str() == .Some("p1")
+        assert member(member(sent[0], "result"), "outcome").encode() == c.2
+    }
+}
+
+test "acp: a cancel sends the cancel notice, closes open requests and ends as interrupted" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-cancel")?
+        for i in 0..5 { decode_line(mut w, lines[i]) }
+        assert acp_text(w.events) == "\n\nLet me load"
+        // A permission request that is open when the user stops the turn.
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"c1","title":"Write a"},"options":[{"optionId":"allow","kind":"allow_once"}]}}"#)
+        assert w.pending.len() == 1
+        let before = w.events.len()
+        w.output.clear()
+        acp_cancel(mut w)
+        let sent = acp_sent(mut w)
+        assert sent.len() == 2
+        assert field(sent[0], "method") == "session/cancel"
+        assert sent[0].get_view("id") is .None
+        assert field(member(sent[0], "params"), "sessionId") == "sess-1"
+        assert member(sent[1], "id").as_u64() == .Some(9)
+        assert field(member(member(sent[1], "result"), "outcome"), "outcome") == "cancelled"
+        assert w.pending.len() == 0
+        assert !decide(mut w, "9", true)
+        // What the agent writes between the cancel and its answer gives no event.
+        decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}}}"#)
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"c2"},"options":[]}}"#)
+        assert w.events.len() == before
+        assert field(member(member(acp_sent(mut w)[0], "result"), "outcome"), "outcome") == "cancelled"
+        assert !w.done
+        decode_line(mut w, lines[5])
+        assert w.done
+        assert w.end == .Interrupted
+        assert w.events.len() == before + 1
+        assert w.events[before] == suture.model.AgentEvent.Failed { message: "Interrupted" }
+        // The process and its session can take the next prompt.
+        assert w.acp.phase == .Idle
+    }
+}
+
+test "acp: a turn that the agent ends in the normal way after a cancel is still interrupted" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-text")?
+        for i in 0..3 { decode_line(mut w, lines[i]) }
+        acp_cancel(mut w)
+        decode_line(mut w, lines[4])
+        assert w.end == .Interrupted
+        assert w.events[w.events.len() - 1] == suture.model.AgentEvent.Failed { message: "Interrupted" }
+    }
+}
+
+test "acp: a line that arrives in two reads is one message" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("pkg/agent/testdata/acp-claude-create.jsonl")?
+        let whole = acp_wire("")
+        let bytes: [u8] = text
+        feed(mut whole, bytes)
+        // Each cut point of the first 700 bytes, which has the first two lines and a
+        // character of three bytes is not there; the edit recording has one.
+        for cut in [1u64, 2, 100, 457, 458, 459, 600, bytes.len() - 1] {
+            let w = acp_wire("")
+            feed(mut w, bytes[0..cut])
+            feed(mut w, bytes[cut..bytes.len()])
+            assert w.events == whole.events
+            assert w.partial.len() == 0
+        }
+        let edit = std.sys.Fs.read_text("pkg/agent/testdata/acp-claude-edit.jsonl")?
+        let all = acp_wire("")
+        let raw: [u8] = edit
+        feed(mut all, raw)
+        // One byte for each read cuts each character of more than one byte.
+        let slow = acp_wire("")
+        for i in 0..raw.len() { feed(mut slow, raw[i..i + 1]) }
+        assert slow.events == all.events
+        assert all.pending.len() == 1
+    }
+}
+
+test "acp: an unknown notice, an unknown update and bad lines give no event and do not end the turn" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-text")?
+        decode_line(mut w, lines[0])
+        decode_line(mut w, lines[1])
+        let before = w.events.clone()
+        w.output.clear()
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"vendor/telemetry","params":{"x":1}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"hologram_update","content":{"type":"text","text":"x"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":5,"size":10}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}"#,
+            // An update of a different session.
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}"#,
+            // Fields of the wrong type.
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":7}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":"x"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"tool_call","toolCallId":7}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":"x"}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update"}"#,
+            r#"{"jsonrpc":"2.0","method":7}"#,
+            // A response that the client did not ask for, and a response with no id.
+            r#"{"jsonrpc":"2.0","id":77,"result":{"stopReason":"end_turn"}}"#,
+            r#"{"jsonrpc":"2.0","id":"3","result":{"stopReason":"end_turn"}}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"x"}}"#,
+            // No JSON object.
+            "npm warn deprecated",
+            "[1,2,3]",
+            "\"text\"",
+            "{\"jsonrpc\":",
+            "",
+        ] {
+            decode_line(mut w, line)
+        }
+        let invalid: [u8] = [123u8, 34, 255, 254, 34, 125]
+        decode_line(mut w, invalid)
+        assert w.events == before
+        assert !w.done
+        assert w.output.len() == 0
+        // The turn goes on.
+        for i in 2..lines.len() { decode_line(mut w, lines[i]) }
+        assert acp_text(w.events) == "ready"
+        assert w.events[w.events.len() - 1] is .TurnCompleted
+    }
+}
+
+test "acp: a request for a method that Suture does not have gets the error method not found" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-text")?
+        decode_line(mut w, lines[0])
+        decode_line(mut w, lines[1])
+        let before = w.events.len()
+        w.output.clear()
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":4,"method":"fs/read_text_file","params":{"sessionId":"sess-1","path":"/etc/passwd"}}"#)
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":"t-1","method":"terminal/create","params":{"sessionId":"sess-1","command":"rm"}}"#)
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":0,"method":"vendor/unknown"}"#)
+        let sent = acp_sent(mut w)
+        assert sent.len() == 3
+        assert member(sent[0], "id").as_u64() == .Some(4)
+        assert member(sent[1], "id").as_str() == .Some("t-1")
+        assert member(sent[2], "id").as_u64() == .Some(0)
+        for reply in sent {
+            assert field(reply, "jsonrpc") == "2.0"
+            assert member(member(reply, "error"), "code").as_i64() == .Some(-32601)
+            assert field(member(reply, "error"), "message") == "Method not found"
+            assert reply.get_view("result") is .None
+        }
+        assert w.events.len() == before
+        assert !w.done
+    }
+}
+
+test "acp: an agent that needs a sign-in gives one failure that names the program of the agent" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("claude-text")?
+        decode_line(mut w, lines[0])
+        w.output.clear()
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#)
+        assert w.done
+        assert w.end == .Result
+        assert w.events == [
+            suture.model.AgentEvent.SessionLoad { supported: true },
+            suture.model.AgentEvent.Failed { message: "Claude Code needs a sign-in. Sign in with the program of the agent itself, then send the prompt again. The agent says: Run `claude /login` in the terminal" },
+        ]
+        // The client starts no sign-in, and the process cannot take a prompt.
+        assert w.output.len() == 0
+        assert w.acp.phase != .Idle
+        // An agent that names no sign-in method, and asks at the prompt.
+        let bare = acp_wire("")
+        decode_line(mut bare, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+        decode_line(mut bare, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)
+        decode_line(mut bare, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}"#)
+        assert bare.events[bare.events.len() - 1] == suture.model.AgentEvent.Failed { message: "The agent needs a sign-in. Sign in with the program of the agent itself, then send the prompt again." }
+        let failed = 0u64
+        for ev in bare.events {
+            if ev is .Failed { .. } { failed = failed + 1 }
+        }
+        assert failed == 1
+    }
+}
+
+test "acp: a child that exits early loses the turn, also in the middle of a line" {
+    provide { std.sys.Host } {
+        // Before the first answer.
+        let none = acp_wire("")
+        eof(mut none)
+        assert none.done
+        assert none.end == .Lost
+        assert none.events == [suture.model.AgentEvent.Failed { message: "Agent exited before the turn completed" }]
+        // After a part of the reply, with half a line in the buffer.
+        let w = acp_wire("")
+        let text = std.sys.Fs.read_text("pkg/agent/testdata/acp-claude-text.jsonl")?
+        let bytes: [u8] = text
+        feed(mut w, bytes[0..bytes.len() - 30])
+        assert !w.done
+        eof(mut w)
+        assert w.end == .Lost
+        assert acp_text(w.events) == "ready"
+        assert w.events[w.events.len() - 1] == suture.model.AgentEvent.Failed { message: "Agent exited before the turn completed" }
+        assert w.acp.phase == .Closed
+        // After an interrupt that had no prompt to cancel, the end of the process is the stop.
+        let stopped = acp_wire("")
+        stopped.stopping = true
+        eof(mut stopped)
+        assert stopped.end == .Interrupted
+    }
+}
+
+test "acp: an earlier session is loaded and its replay gives no event" {
+    provide { std.sys.Host } {
+        let w = acp_wire("sess-1")
+        let lines = acp_fixture("claude-load")?
+        let _ = acp_sent(mut w)
+        decode_line(mut w, lines[0])
+        let load = acp_sent(mut w)
+        assert load.len() == 1
+        assert field(load[0], "method") == "session/load"
+        assert field(member(load[0], "params"), "sessionId") == "sess-1"
+        assert field(member(load[0], "params"), "cwd") == ACP_CWD
+        // The agent replays the old turn: a user message, a tool call and a reply. It also
+        // can ask for a permission in that time, which is not for the user.
+        for i in 1..5 { decode_line(mut w, lines[i]) }
+        assert w.events == [suture.model.AgentEvent.SessionLoad { supported: true }]
+        decode_line(mut w, lines[5])
+        let prompt = acp_sent(mut w)
+        assert field(prompt[0], "method") == "session/prompt"
+        assert field(member(prompt[0], "params"), "sessionId") == "sess-1"
+        for i in 6..lines.len() { decode_line(mut w, lines[i]) }
+        assert w.events[1] == suture.model.AgentEvent.SessionStarted { session_id: "sess-1" }
+        assert acp_text(w.events) == "I created the file hi.txt."
+        assert acp_cards(w.events).len() == 0
+        assert w.events[w.events.len() - 1] is .TurnCompleted
+    }
+}
+
+test "acp: an agent that cannot load a session starts a new one" {
+    let w = acp_wire("old-session")
+    let _ = acp_sent(mut w)
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false},"agentInfo":{"name":"mini"}}}"#)
+    let sent = acp_sent(mut w)
+    assert field(sent[0], "method") == "session/new"
+    assert w.events == [suture.model.AgentEvent.SessionLoad { supported: false }]
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"new-session"}}"#)
+    assert w.events[1] == suture.model.AgentEvent.SessionStarted { session_id: "new-session" }
+    assert field(member(acp_sent(mut w)[0], "params"), "sessionId") == "new-session"
+    // No word about `loadSession` is the same as false.
+    let quiet = acp_wire("old-session")
+    decode_line(mut quiet, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    assert quiet.events == [suture.model.AgentEvent.SessionLoad { supported: false }]
+}
+
+test "acp: a session that the agent cannot load any more continues as a new session" {
+    let w = acp_wire("gone")
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#)
+    w.output.clear()
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"Resource not found"}}"#)
+    assert !w.done
+    assert field(acp_sent(mut w)[0], "method") == "session/new"
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fresh"}}"#)
+    assert w.events[1] == suture.model.AgentEvent.SessionStarted { session_id: "fresh" }
+    assert field(acp_sent(mut w)[0], "method") == "session/prompt"
+}
+
+test "acp: the next turn uses the same process and session, with a new request id" {
+    provide { std.sys.Host } {
+        let (w, _) = acp_play("claude-text", "", true)?
+        assert w.done
+        // What the agent writes between two turns gives no event, and a request gets an answer.
+        w.events.clear()
+        decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"idle"}}}}"#)
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"c"},"options":[]}}"#)
+        // The answer of the old prompt, sent a second time.
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)
+        assert w.events.len() == 0
+        assert field(member(member(acp_sent(mut w)[0], "result"), "outcome"), "outcome") == "cancelled"
+        acp_next_turn(mut w, "and now?")
+        assert !w.done
+        assert w.end == .Open
+        let sent = acp_sent(mut w)
+        assert sent.len() == 1
+        assert field(sent[0], "method") == "session/prompt"
+        assert member(sent[0], "id").as_u64() == .Some(4)
+        assert field(member(sent[0], "params"), "sessionId") == "sess-1"
+        assert field(member(member(sent[0], "params"), "prompt").at(0)?, "text") == "and now?"
+        // The answer of the first prompt does not end the second turn.
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)
+        assert !w.done
+        decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"again"}}}}"#)
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#)
+        assert w.events == [
+            suture.model.AgentEvent.SessionLoad { supported: true },
+            suture.model.AgentEvent.SessionStarted { session_id: "sess-1" },
+            suture.model.AgentEvent.TextDelta { text: "again" },
+            suture.model.AgentEvent.TurnCompleted,
+        ]
+    }
+}
+
+test "acp: thought text and a plan" {
+    let w = acp_wire("")
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)
+    w.events.clear()
+    decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Think. "}}}}"#)
+    decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[{"content":"Read the file","priority":"high","status":"completed"},{"content":"Change it\nin place","priority":"medium","status":"in_progress"},{"content":"Run the tests","priority":"low","status":"pending"},{"content":7}]}}}"#)
+    assert w.events[0] == suture.model.AgentEvent.ThinkingDelta { text: "Think. " }
+    assert w.events[1] == suture.model.AgentEvent.ToolStarted { call: suture.model.ToolCall {
+        id: "plan", name: "Plan", title: "1 of 3 steps done",
+        output: "[x] Read the file\n[>] Change it\n[ ] Run the tests\n", status: .Done,
+    } }
+    // The next plan replaces the card.
+    decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[{"content":"Read the file","status":"completed"},{"content":"Change it","status":"completed"}]}}}"#)
+    let cards = acp_cards(w.events)
+    assert cards.len() == 1
+    assert cards[0].title == "2 of 2 steps done"
+    // A plan with no entry gives no card.
+    let n = w.events.len()
+    decode_line(mut w, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[]}}}"#)
+    assert w.events.len() == n
+}
+
+test "acp: tool names, titles and the end states of a tool call" {
+    let w = acp_wire("")
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)
+    w.events.clear()
+    // A search with a title that names the folder of the thread, in code marks.
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call","toolCallId":"a","kind":"search","status":"in_progress","title":"grep `TODO` in /Users/dev/project/src""#))
+    // A command as a list of words, a move with two places, a fetch and a kind that is not known.
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call","toolCallId":"b","kind":"execute","title":"Run","rawInput":{"command":["git","status"]}"#))
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call","toolCallId":"c","kind":"move","title":"Move","locations":[{"path":"/private/Users/dev/project/a.txt"},{"path":"/Users/dev/project/b.txt"}]"#))
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call","toolCallId":"d","kind":"fetch","title":"https://example.com/a\nsecond line""#))
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call","toolCallId":"e","kind":"teleport""#))
+    // An update for a call that the client did not see makes its card.
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call_update","toolCallId":"f","status":"failed","rawOutput":{"error":"no such file"}"#))
+    let cards = acp_cards(w.events)
+    assert cards.len() == 6
+    assert cards[0].name == "Search"
+    assert cards[0].title == "grep TODO in src"
+    assert cards[0].status == .Running
+    assert cards[1].name == "Bash"
+    assert cards[1].title == "git status"
+    assert cards[1].status == .Pending
+    assert cards[2].name == "Move"
+    assert cards[2].title == "a.txt"
+    assert cards[3].name == "Fetch"
+    assert cards[3].title == "https://example.com/a"
+    assert cards[4].name == "Tool"
+    assert cards[4].title == "Tool"
+    assert cards[5].status == .Failed
+    assert cards[5].output == "{\"error\":\"no such file\"}"
+    // An update with the same state gives no event, and a new state gives an update.
+    let n = w.events.len()
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call_update","toolCallId":"a","_meta":{"x":1}"#))
+    assert w.events.len() == n
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a.txt:1"}},{"type":"content","content":{"type":"image","data":"AAAA"}},{"type":"terminal","terminalId":"t"},{"type":"content","content":{"type":"text","text":"b.txt:9"}}]"#))
+    assert w.events[n] == suture.model.AgentEvent.ToolUpdated { id: "a", status: .Done, output: "a.txt:1\nb.txt:9", diff: "" }
+    // A change of two files is one patch, shown when the tool is done.
+    decode_line(mut w, acp_update_line(r#""sessionUpdate":"tool_call","toolCallId":"g","kind":"edit","status":"completed","title":"Patch","content":[{"type":"diff","path":"/Users/dev/project/a.txt","oldText":"one\n","newText":"two\n"},{"type":"diff","path":"/Users/dev/project/new.txt","newText":"n\n"}]"#))
+    let last = acp_cards(w.events)
+    assert last[6].title == "a.txt"
+    assert last[6].diff == "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+n\n"
+}
+
+test "acp: text that is very long is cut, and a line that is too long is dropped" {
+    let w = acp_wire("")
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)
+    w.events.clear()
+    let long = ""
+    for _ in 0..30000 { long.push("0123456789") }
+    decode_line(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"a\",\"kind\":\"other\",\"title\":\"$long\",\"status\":\"completed\",\"rawOutput\":\"$long\"}}}")
+    let cards = acp_cards(w.events)
+    assert cards[0].title.len() == ACP_MAX_TITLE + 3
+    assert cards[0].output.len() == ACP_MAX_OUTPUT + 3
+    // A line of more than the limit, in reads of one megabyte, and a good line after it.
+    let chunk = std.bytes.Bytes.new()
+    chunk.resize(1048576, 120)
+    let n = w.events.len()
+    for _ in 0..20 {
+        feed(mut w, chunk.view_of())
+        assert w.partial.len() <= ACP_MAX_LINE
+    }
+    assert w.acp.skipping
+    assert w.partial.len() == 0
+    let tail: [u8] = "xxx\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"after\"}}}}\n"
+    feed(mut w, tail)
+    assert !w.acp.skipping
+    assert w.events.len() == n + 1
+    assert w.events[n] == suture.model.AgentEvent.TextDelta { text: "after" }
+    assert !w.done
+}
+
+test "acp: an agent of a different protocol version, and the other ends of a prompt" {
+    let old = acp_wire("")
+    decode_line(mut old, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"agentInfo":{"name":"future","title":"Future Agent"}}}"#)
+    assert old.events == [suture.model.AgentEvent.Failed { message: "Future Agent speaks version 2 of the Agent Client Protocol. Suture speaks version 1." }]
+    let cases: Vec<(str, str)> = [
+        (r#""result":{"stopReason":"max_tokens"}"#, "The agent stopped: it reached the token limit of the model"),
+        (r#""result":{"stopReason":"max_turn_requests"}"#, "The agent stopped: it reached its limit of model requests in one turn"),
+        (r#""result":{"stopReason":"refusal"}"#, "The agent refused the prompt"),
+        (r#""result":{"stopReason":"cancelled"}"#, "The agent cancelled the turn"),
+        (r#""result":{"stopReason":"nap"}"#, "The agent stopped: nap"),
+        (r#""result":null"#, "The agent stopped: "),
+        (r#""error":{"code":-32603,"message":"Internal error","data":{"details":"Query closed"}}"#, "The agent failed: Internal error (Query closed)"),
+    ]
+    for c in cases {
+        let w = acp_wire("")
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+        decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)
+        decode_line(mut w, "{\"jsonrpc\":\"2.0\",\"id\":3,${c.0}}")
+        assert w.done
+        assert w.end == .Result
+        assert w.events[w.events.len() - 1] == suture.model.AgentEvent.Failed { message: c.1.clone() }
+        assert w.acp.phase == .Idle
+    }
+    // A session that does not start.
+    let w = acp_wire("")
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    decode_line(mut w, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error"}}"#)
+    assert w.events[w.events.len() - 1] == suture.model.AgentEvent.Failed { message: "The agent did not start a session: Internal error" }
+    let empty = acp_wire("")
+    decode_line(mut empty, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    decode_line(mut empty, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)
+    assert empty.events[empty.events.len() - 1] == suture.model.AgentEvent.Failed { message: "The agent did not return a session id" }
+}
+
+test "acp: the replay driver plays a recording of an ACP agent and waits for the answer" {
+    provide { std.sys.Host, Native } {
+        let d = fake("pkg/agent/testdata/acp-claude-create.jsonl", 0)?
+        let first = acp_drained(mut d)
+        assert first[first.len() - 1] is .ApprovalRequested { .. }
+        assert !d.reusable()
+        assert d.answer("0", true)
+        let rest = acp_drained(mut d)
+        assert rest[rest.len() - 1] is .TurnCompleted
+        assert d.end() == .Result
+        // A replay has no process, so it takes no second prompt.
+        assert !d.reusable()
+        assert !d.prompt("again")
+        d.close()
+    }
+}
+
+test "acp: a start command needs a program and has a limit of arguments" {
+    provide { std.sys.Host, Native } {
+        assert (try start_acp(Command { program: "" }, "/tmp", "", "p")) is .Err(_)
+        let many: Vec<str> = []
+        for i in 0..31 { many.push("$i") }
+        assert (try start_acp(Command { program: "true", args: many }, "/tmp", "", "p")) is .Err(_)
+        assert (try start_with_bin(.Acp, "/tmp", "", "", "p", "")) is .Err(_)
+    }
+}
+
+test "known agents: the list offers what the PATH finds, and the npm adapters with npx" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert known_on_path().len() == 0
+        std.sys.Fs.make_dir_all("/opt/tools")?
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/opt/tools/gemini", "")?
+        std.sys.write_text("/opt/tools/opencode", "")?
+        // No PATH: nothing is found.
+        assert !on_path("gemini")
+        std.sys.Env.Test.set("PATH", "/usr/bin::/opt/tools")
+        assert on_path("gemini")
+        assert !on_path("copilot")
+        assert !on_path("")
+        assert on_path("/opt/tools/gemini")
+        assert !on_path("tools/gemini")
+        let found = known_on_path()
+        assert found.len() == 2
+        assert found[0].id == "gemini"
+        assert found[0].command() == Command { program: "gemini", args: ["--acp"] }
+        assert found[1].id == "opencode"
+        std.sys.write_text("/usr/bin/npx", "")?
+        let with_npx = known_on_path()
+        assert with_npx.len() == 3
+        assert with_npx[2] == Known { id: "claude-code-acp", name: "Claude Code (ACP)", program: "npx", args: ["-y", "@zed-industries/claude-code-acp@0.16.2"] }
+        // The Codex adapter is not a built-in agent: its start shows a keychain dialog.
+        for k in with_npx { assert k.id != "codex-acp" }
+    }
+}
+
+test "known agents: each entry has an id of its own, a program and arguments in the limit" {
+    let all = registry_agents()
+    for k in npm_adapters() { all.push(k.clone()) }
+    assert all.len() > 30
+    let ids: Set<str> = Set.new()
+    for k in all {
+        assert k.id != "" && k.name != "" && k.program != ""
+        assert !k.program.contains("/") && !k.program.contains(" ")
+        assert k.args.len() <= MAX_ARGS
+        assert ids.insert(k.id.clone())
+    }
+}
+
+test "acp: a prompt that the Codex adapter cannot run fails with the cause from its API" {
+    provide { std.sys.Host } {
+        let (w, _) = acp_play("codex-failed", "", true)?
+        assert w.done
+        assert w.end == .Result
+        assert w.events == [
+            suture.model.AgentEvent.SessionLoad { supported: true },
+            suture.model.AgentEvent.SessionStarted { session_id: "sess-1" },
+            suture.model.AgentEvent.TextDelta { text: "Model metadata for `gpt-6.1-sol` not found. Defaulting to fallback metadata; this can degrade performance and cause issues." },
+            suture.model.AgentEvent.Failed { message: "Codex failed: Internal error (The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.)" },
+        ]
+        // The session of the process is still there for a next prompt.
+        assert w.acp.phase == .Idle
+    }
+}
+
+test "acp: a cancel through the Codex adapter ends as interrupted" {
+    provide { std.sys.Host } {
+        let w = acp_wire("")
+        let lines = acp_fixture("codex-cancel")?
+        for i in 0..3 { decode_line(mut w, lines[i]) }
+        acp_cancel(mut w)
+        decode_line(mut w, lines[3])
+        assert w.end == .Interrupted
+        assert w.events[w.events.len() - 1] == suture.model.AgentEvent.Failed { message: "Interrupted" }
+    }
+}

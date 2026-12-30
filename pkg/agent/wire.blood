@@ -1,13 +1,16 @@
 namespace suture.agent
 
 @derive(Copy, Eq)
-priv enum RequestKind { Claude, Tool, Permissions }
+priv enum RequestKind { Claude, Tool, Permissions, Acp }
 
 priv struct Request {
     approval: suture.model.Approval,
     kind: RequestKind,
     wire_id: str,
+    // ACP: the id of the option for Allow, as JSON text. Empty when the agent has none.
     input: str,
+    // ACP: the id of the option for Deny, as JSON text. Empty when the agent has none.
+    reject: str = "",
 }
 
 /// How the turn of a driver ended.
@@ -44,6 +47,7 @@ priv struct Wire {
     sent: u64 = 0,
     tools: Map<str, suture.model.ToolCall> = Map.new(),
     streamed: bool = false,
+    acp: Acp = Acp {},
 }
 
 priv fn field(v: std.json.Value, key: str) -> str {
@@ -58,6 +62,80 @@ priv fn member(v: std.json.Value, key: str) -> std.json.Value {
 priv fn line_title(s: str) -> str {
     let end = std.num.min(std.text.find(s, "\n") ?? s.len(), std.text.find(s, "\r") ?? s.len())
     std.text.trim(s[0..end])
+}
+
+/// The first `max` bytes of `s`, cut between two characters.
+priv fn cut_text(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let out = s[0..s.floor_char_boundary(max)].clone()
+    out.push("…")
+    out
+}
+
+// The approval bar shows the detail of a request in one box. It has a limit.
+priv const MAX_DETAIL: u64 = 20000
+
+/// The detail of an approval request: text for a person, with no space at its ends.
+priv fn detail_text(text: str) -> str {
+    cut_text(std.text.trim(text), MAX_DETAIL)
+}
+
+// Adds `name: value` lines for one JSON value. A member of an object gets the name
+// `outer.inner`, and an item of a list gets `name[2]`. A value too deep is JSON text.
+priv fn input_lines(name: str, value: std.json.Value, depth: u64, mut out: str) {
+    if value.is_null() { return }
+    if depth < 4 {
+        if value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let inner = if name == "" { keys[i].clone() } else { "$name.${keys[i]}" }
+                input_lines(inner, values[i], depth + 1, mut out)
+            }
+            return
+        }
+        if value.is_array() {
+            for i in 0..value.len() {
+                if value.at_view(i) is .Some(item) { input_lines("$name[$i]", item, depth + 1, mut out) }
+            }
+            return
+        }
+    }
+    let text = value.as_str() ?? value.encode()
+    if text == "" { return }
+    if out != "" { out.push("\n") }
+    if name == "" { out.push(text) } else { out.push("$name: $text") }
+}
+
+/// The input of a tool as lines that a person can read: `key: value` for each member. The
+/// approval bar shows this in place of JSON text.
+priv fn input_text(input: std.json.Value) -> str {
+    let out = ""
+    input_lines("", input, 0, mut out)
+    out
+}
+
+/// What a tool of Claude Code wants to do, for the approval bar: the command, the change
+/// to the file as a diff, or the input as lines.
+priv fn input_detail(cwd: str, input: std.json.Value) -> str {
+    let command = member(input, "command")
+    if command.is_str() { return command.as_str() ?? "" }
+    let path = relative(cwd, field(input, "file_path"))
+    if path != "" {
+        let content = member(input, "content")
+        if content.is_str() { return unified("", content.as_str() ?? "", "/dev/null", "b/$path") }
+        let old = member(input, "old_string")
+        let new = member(input, "new_string")
+        if old.is_str() && new.is_str() {
+            // The tool gives the changed part of the file. A part with no line end is a line.
+            let before = old.as_str() ?? ""
+            let after = new.as_str() ?? ""
+            if !std.text.ends_with(before, "\n") && !std.text.ends_with(after, "\n") {
+                before.push("\n")
+                after.push("\n")
+            }
+            return unified(before, after, "a/$path", "b/$path")
+        }
+    }
+    input_text(input)
 }
 
 priv fn send(mut w: Wire, line: str) {
@@ -124,7 +202,9 @@ priv fn decide(mut w: Wire, request_id: str, allow: bool) -> bool {
             w.tools.with_value_mut(i) { mut call => call.status = .Denied }
         }
     }
-    if r.kind == .Claude {
+    if r.kind == .Acp {
+        acp_decide(mut w, r, allow)
+    } else if r.kind == .Claude {
         let choice = if allow { "{\"behavior\":\"allow\",\"updatedInput\":${r.input}}" }
             else { r#"{"behavior":"deny","message":"Denied by user"}"# }
         send(mut w, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${r.wire_id},\"response\":$choice}}")
@@ -143,13 +223,39 @@ priv fn decide(mut w: Wire, request_id: str, allow: bool) -> bool {
 }
 
 priv fn decode_line(mut w: Wire, bytes: [u8]) {
-    if w.done || bytes.len() == 0 { return }
+    if bytes.len() == 0 { return }
+    // An ACP process lives after its turn, so its lines are read to the end.
+    if w.provider == .Acp {
+        // A line of an ACP agent that is no JSON object is dropped. The agent is not trusted,
+        // and one bad line must not end the turn.
+        let v = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+        if v.is_object() { acp_line(mut w, v) }
+        return
+    }
+    if w.done { return }
     let v = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
     if !v.is_object() { finish(mut w, "Invalid JSON from agent"); return }
     match w.provider {
         .Claude => claude_line(mut w, v)
         .Codex => codex_line(mut w, v)
+        .Acp => {}
     }
+}
+
+// The longest line that the driver keeps from an ACP agent. A longer line is dropped, so
+// that an agent cannot make the app hold memory without limit.
+priv const ACP_MAX_LINE: u64 = 16777216
+
+// Adds bytes of a line that has no end yet. When an ACP line gets too long, the driver
+// drops it, and all bytes up to the next newline.
+priv fn keep_partial(mut w: Wire, bytes: [u8]) {
+    if w.acp.skipping { return }
+    if w.provider == .Acp && w.partial.len() + bytes.len() > ACP_MAX_LINE {
+        w.partial.clear()
+        w.acp.skipping = true
+        return
+    }
+    w.partial.push_bytes(bytes)
 }
 
 // Keep bytes until the newline. A read may end inside a UTF-8 character.
@@ -157,20 +263,26 @@ priv fn feed(mut w: Wire, bytes: [u8]) {
     let start = 0u64
     for i in 0..bytes.len() {
         if bytes[i] != 10 { continue }
-        if w.partial.len() == 0 {
+        if w.acp.skipping {
+            // The end of a line that was too long.
+            w.acp.skipping = false
+        } else if w.partial.len() == 0 {
             decode_line(mut w, bytes[start..i])
         } else {
-            w.partial.push_bytes(bytes[start..i])
+            keep_partial(mut w, bytes[start..i])
             let line = std.mem.replace(mut w.partial, std.bytes.Bytes.new())
-            decode_line(mut w, line.view_of())
+            if !w.acp.skipping { decode_line(mut w, line.view_of()) }
+            w.acp.skipping = false
         }
         start = i + 1
-        if w.done { return }
+        // The stream of Claude Code and Codex ends with the turn. An ACP stream goes on.
+        if w.done && w.provider != .Acp { return }
     }
-    w.partial.push_bytes(bytes[start..bytes.len()])
+    keep_partial(mut w, bytes[start..bytes.len()])
 }
 
 priv fn eof(mut w: Wire) {
+    w.acp.phase = .Closed
     if w.partial.len() > 0 && !w.stopping {
         let line = std.mem.replace(mut w.partial, std.bytes.Bytes.new())
         decode_line(mut w, line.view_of())

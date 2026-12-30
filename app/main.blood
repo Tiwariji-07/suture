@@ -574,6 +574,16 @@ priv fn run_play(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, 
     settle(mut r, mut app, a, mut st, 4)
 }
 
+/// The node of choice `i` of the provider picker: a pill in the row under the text, or a
+/// row of the menu when the picker is a menu.
+priv fn play_choice_id(app: App, i: u64) -> ui.Id {
+    let composer = ui.key("root").child("main").child("composer")
+    if app.has_thread() && app.picker_is_menu(app.threads[app.selected]) {
+        return composer.child("picker-menu").child("choice").index(i)
+    }
+    composer.child("card").child("bar").child("provider").index(i)
+}
+
 /// The node that a click step of `--play` aims at.
 priv fn play_target_id(app: App, thread: u64, target: PlayTarget) -> ui.Id {
     let main = ui.key("root").child("main")
@@ -588,8 +598,10 @@ priv fn play_target_id(app: App, thread: u64, target: PlayTarget) -> ui.Id {
         .Stop => card.child("bar").child("stop")
         .Allow => actions.child("allow")
         .Deny => actions.child("deny")
-        .Codex => card.child("bar").child("provider").index(1)
-        .Claude => card.child("bar").child("provider").index(0)
+        .Codex => play_choice_id(app, 1)
+        .Claude => play_choice_id(app, 0)
+        .Picker => card.child("bar").child("picker")
+        .Choice { row } => play_choice_id(app, row - 1)
         .Queue { control, row } => {
             let queue = messages_id(thread).child("lane").child("column").child("queue")
             // The row counts from 1. A row that the queue does not have gives no place.

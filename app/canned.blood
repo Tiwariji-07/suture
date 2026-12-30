@@ -196,6 +196,10 @@ priv fn step(mut t: CannedTurn) -> suture.model.AgentEvent {
             t.at += 1
             .SessionStarted { session_id }
         }
+        .SessionLoad { supported } => {
+            t.at += 1
+            .SessionLoad { supported }
+        }
         .TurnCompleted => .TurnCompleted
         .Failed { message } => .Failed { message }
     }

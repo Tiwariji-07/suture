@@ -86,10 +86,15 @@ test "policy: a driver that cannot restart a turn takes input after the turn" {
 test "policy: a session is reused when provider and model stay" {
     let t = suture.model.Thread.new(1, "t", .Codex)
     t.model = "gpt-5.1-codex"
-    assert decide_session_transition(t, .Codex, "gpt-5.1-codex") == .Reuse
-    assert decide_session_transition(t, .Codex, "other-model") == .SwitchModel
-    assert decide_session_transition(t, .Claude, "gpt-5.1-codex") == .OtherSession
-    assert decide_session_transition(t, .Claude, "opus") == .OtherSession
+    assert decide_session_transition(t, .Codex, "", "gpt-5.1-codex") == .Reuse
+    assert decide_session_transition(t, .Codex, "", "other-model") == .SwitchModel
+    assert decide_session_transition(t, .Claude, "", "gpt-5.1-codex") == .OtherSession
+    assert decide_session_transition(t, .Claude, "", "opus") == .OtherSession
+    // Two ACP agents are two providers.
+    let a = suture.model.Thread.new(2, "", .Acp)
+    a.agent = "gemini"
+    assert decide_session_transition(a, .Acp, "gemini", "") == .Reuse
+    assert decide_session_transition(a, .Acp, "opencode", "") == .OtherSession
 }
 
 // T3 Code: `CAPABILITY_REJECTION_MESSAGES` in UserFacingErrors.ts.

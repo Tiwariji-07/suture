@@ -88,7 +88,11 @@ pub enum Msg {
     ResumeQueue
     /// The timer of notice number `n` ended.
     NoticeDone { n: u64 }
-    PickProvider { provider: suture.model.Provider }
+    /// Picks Claude, Codex, or the ACP agent with the id `agent` for the selected thread
+    /// and for the next new thread.
+    PickProvider { provider: suture.model.Provider, agent: str = "" }
+    /// Opens or closes the menu of the provider picker.
+    TogglePicker
     /// Asks the loop for the folder picker. The loop answers with `FolderPicked`.
     PickFolder
     /// The folder that the user picked. An empty thread moves there. If the selected
@@ -154,6 +158,13 @@ pub struct App {
     pub collapsed: Vec<str> = []
     /// Provider of the next new thread.
     pub provider: suture.model.Provider = .Claude
+    /// The id of the ACP agent of the next new thread, when `provider` is `.Acp`.
+    pub agent: str = ""
+    /// The ACP agents that the provider picker offers: the agent list of the data folder,
+    /// then the known agents that this computer can start.
+    pub agents: Vec<suture.store.Agent> = []
+    /// True while the menu of the provider picker is open.
+    pub picker_open: bool = false
     /// Working directory of the next new thread.
     pub cwd: str = ""
     /// Home folder of the user, which a path shows as `~`. Empty when it is not known.
@@ -230,6 +241,7 @@ pub struct App {
 /// Adds an empty thread in `app.cwd` and selects it. Saves nothing.
 pub fn App.new_thread(mut app: App) {
     let t = suture.model.Thread.new(app.next_id, NEW_THREAD_TITLE, app.provider)
+    t.agent = if app.provider == .Acp { app.agent.clone() } else { "" }
     t.cwd = app.cwd.clone()
     t.model = app.default_model.clone()
     app.next_id += 1
@@ -340,6 +352,8 @@ priv fn App.delete_thread(mut app: App, id: u64, mut cmds: ui.Cmds<Msg>) needs {
     let was = if app.has_thread() { app.threads[app.selected].id } else { 0u64 }
     // The rules end a turn in progress and close its driver (rule T8).
     let _ = app.feed(i, .Close, mut cmds)
+    // The process of an ACP agent that waits for the next turn of the thread ends too.
+    app.turns.forget(id)
     if app.queue_edit is .Some(edit) {
         if edit.thread == id { app.end_queue_edit() }
     }
@@ -511,21 +525,28 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 if shown.n == n { app.notice = .None }
             }
         }
-        .PickProvider { provider } => {
-            // The rules refuse the other provider while a turn runs (rule P3). The model
-            // of a thread belongs to its provider, so the other provider starts with its
-            // default model.
+        .PickProvider { provider, agent } => {
+            // The rules refuse a different provider while a turn runs (rule P3). The model
+            // of a thread belongs to its provider, so a different provider starts with its
+            // default model. Two ACP agents are two providers.
+            app.picker_open = false
             let refused = false
             if app.has_thread() {
-                let same = app.threads[app.selected].provider == provider
-                let model = if same { app.threads[app.selected].model.clone() } else { "" }
-                refused = app.act(.Select { provider, model }, mut cmds).refused
+                let t = app.threads[app.selected]
+                let same = t.provider == provider && t.agent == agent
+                let model = if same { t.model.clone() } else { "" }
+                let id = t.id
+                refused = app.act(.Select { provider, model, agent: agent.clone() }, mut cmds).refused
+                // The process of the agent that the thread used before has no next turn.
+                if !refused && !same { app.turns.forget(id) }
             }
             if !refused {
                 app.provider = provider
+                app.agent = agent
                 app.save_settings()
             }
         }
+        .TogglePicker => app.picker_open = !app.picker_open
         .PickFolder => app.pick_request = true
         .FolderPicked { path } => {
             app.use_folder(path)

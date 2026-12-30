@@ -7,6 +7,12 @@ priv struct Options {
     allow: bool = false,
     session: str = "",
     interval: u64 = 0,
+    /// `acp`: the program of the agent and its arguments, from the words after `--`.
+    command: Vec<str> = [],
+    /// `--cancel`: stop the turn at its first text or tool event.
+    cancel: bool = false,
+    /// `--then PROMPT`: a second turn in the same process, when the driver can take one.
+    then: str = "",
 }
 
 priv fn parse(args: [str]) -> Option<Options> {
@@ -14,11 +20,26 @@ priv fn parse(args: [str]) -> Option<Options> {
     let approval: Option<bool> = .None
     let session = ""
     let interval = 0u64
+    let command: Vec<str> = []
+    let cancel = false
+    let then = ""
     let i = 0u64
     while i < args.len() {
         let word = args[i]
         i = i + 1
-        if word == "--allow" || word == "--deny" {
+        if word == "--" {
+            // The rest is the start command of an ACP agent, one value for each word.
+            while i < args.len() {
+                command.push(args[i].clone())
+                i = i + 1
+            }
+        } else if word == "--cancel" {
+            cancel = true
+        } else if word == "--then" {
+            if i == args.len() { return .None }
+            then = args[i].clone()
+            i = i + 1
+        } else if word == "--allow" || word == "--deny" {
             if approval is .Some(_) { return .None }
             approval = .Some(word == "--allow")
         } else if word == "--resume" || word == "--interval-ms" {
@@ -32,18 +53,25 @@ priv fn parse(args: [str]) -> Option<Options> {
         } else { words.push(word.clone()) }
     }
     if words.len() != 3 { return .None }
-    if words[0] != "claude" && words[0] != "codex" && words[0] != "fake" { return .None }
-    .Some(Options { kind: words[0].clone(), cwd: words[1].clone(), prompt: words[2].clone(), allow: approval ?? false, session, interval })
+    if words[0] != "claude" && words[0] != "codex" && words[0] != "fake" && words[0] != "acp" { return .None }
+    if (words[0] == "acp") != (command.len() > 0) { return .None }
+    .Some(Options { kind: words[0].clone(), cwd: words[1].clone(), prompt: words[2].clone(), allow: approval ?? false, session, interval, command, cancel, then })
 }
 
 priv fn run(opts: Options) -> u8 needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let driver = if opts.kind == "fake" {
         suture.agent.fake(opts.prompt, opts.interval)?
+    } else if opts.kind == "acp" {
+        let args: Vec<str> = []
+        for i in 1..opts.command.len() { args.push(opts.command[i].clone()) }
+        suture.agent.start_acp(suture.agent.Command { program: opts.command[0].clone(), args }, opts.cwd, opts.session, opts.prompt)?
     } else {
         let provider: suture.model.Provider = if opts.kind == "claude" { .Claude } else { .Codex }
         suture.agent.start(provider, opts.cwd, "", opts.session, opts.prompt)?
     }
     defer driver.close()
+    let cancel = opts.cancel
+    let then = opts.then.clone()
     while true {
         let batch = std.os.poll_batch(driver.fd(), std.os.POLLIN)
         try {
@@ -61,8 +89,19 @@ priv fn run(opts: Options) -> u8 needs { suture.agent.Native, std.sys.Env, std.s
                 .ApprovalRequested { approval } => {
                     if !driver.answer(approval.request_id, opts.allow) { return 1 }
                 }
-                .TurnCompleted => { return 0 }
+                .TurnCompleted => {
+                    if then == "" { return 0 }
+                    // The process of an ACP agent takes the next prompt in its session.
+                    if !driver.prompt(then) { std.sys.Stdio.eprintln("probe: the driver cannot take a second prompt"); return 1 }
+                    then = ""
+                }
                 .Failed { .. } => { return 1 }
+                .TextDelta { .. } | .ThinkingDelta { .. } | .ToolStarted { .. } => {
+                    if cancel {
+                        cancel = false
+                        driver.interrupt()
+                    }
+                }
                 _ => {}
             }
         }
@@ -73,9 +112,12 @@ priv fn run(opts: Options) -> u8 needs { suture.agent.Native, std.sys.Env, std.s
 pub fn main() -> u8 {
     provide { std.sys.Host, suture.agent.Native, std.os.Libc } {
         let .Some(opts) = parse(std.os.args()) else {
-            std.sys.Stdio.eprintln("usage: probe claude|codex|fake <cwd> <prompt-or-fixture> [--allow|--deny] [--resume ID] [--interval-ms N]")
+            std.sys.Stdio.eprintln("usage: probe claude|codex|fake <cwd> <prompt-or-fixture> [--allow|--deny] [--resume ID] [--interval-ms N] [--cancel]\n       probe acp <cwd> <prompt> [--allow|--deny] [--resume ID] [--cancel] [--then PROMPT] -- <program> [args...]")
             return 2
         }
-        try { run(opts)? } catch { err => { std.sys.Stdio.eprintln("probe: $err"); 1 } }
+        let code = try { run(opts)? } catch { err => { std.sys.Stdio.eprintln("probe: $err"); 1 } }
+        // `run` closed the driver. The agent process and its children end before the probe does.
+        let _ = suture.agent.settle(3000)
+        code
     }
 }

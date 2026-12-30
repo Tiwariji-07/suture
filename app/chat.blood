@@ -22,12 +22,14 @@ pub fn draw_header(app: App, p: Palette, mut v: ui.View<Msg>) {
             v.row("provider", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: chip }) { mut v =>
                 icon(mut v, "icon", provider_symbol(t.provider), 12.0, p.muted)
                 let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
-                v.text("name", provider_name(t.provider), label)
+                v.text("name", app.thread_agent_name(t), label)
             }
         }
         let meta = v.style(ui.Style { color: .Some(p.muted), font: font_mono_small() })
         if room >= HEADER_MODEL_MIN_W {
-            v.text("model", if t.model.is_empty() { "default model" } else { t.model }, meta)
+            // An ACP agent picks its own model, and the thread has no say in it.
+            let model = if t.provider == .Acp { "model of the agent" } else if t.model.is_empty() { "default model" } else { t.model.clone() }
+            v.text("model", model, meta)
         }
         if room >= HEADER_CWD_MIN_W {
             let worktree = app.is_worktree(t.cwd)
@@ -65,6 +67,7 @@ pub fn provider_symbol(provider: suture.model.Provider) -> str {
     match provider {
         .Claude => "sparkle"
         .Codex => "chevron.left.forwardslash.chevron.right"
+        .Acp => "cube"
     }
 }
 
@@ -245,7 +248,8 @@ priv fn draw_empty(app: App, p: Palette, mut v: ui.View<Msg>) {
         let title = v.style(ui.Style { color: .Some(p.fg), font: font_title() })
         v.text("title", "What do you want to do?", title)
         let sub = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
-        v.text("sub", if t.cwd.is_empty() { "Pick the folder that ${provider_name(t.provider)} works in." } else { "${provider_name(t.provider)} starts in this folder." }, sub)
+        let who = app.thread_agent_name(t)
+        v.text("sub", if t.cwd.is_empty() { "Pick the folder that ${who} works in." } else { "${who} starts in this folder." }, sub)
         v.spacer("gap2", .Fixed(1.0), .Fixed(4.0))
         let chip = v.style(ui.Style {
             radius: RADIUS, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent), pad: ui.Insets.xy(10.0, 0.0)

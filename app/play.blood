@@ -58,6 +58,11 @@ pub enum PlayTarget {
     /// `click:allow` and `click:deny`: the buttons of the approval bar.
     Allow
     Deny
+    /// `click:picker`: the button of the provider picker when it is a menu.
+    Picker
+    /// `click:choice:N`: row N of the menu of the provider picker, counted from 1. With
+    /// few choices, pill N of the picker.
+    Choice { row: u64 }
     /// `click:claude` and `click:codex`: the provider picker.
     Claude
     Codex
@@ -93,6 +98,12 @@ priv fn parse_target(arg: str) -> Option<PlayTarget> {
     if arg == "allow" { return .Some(.Allow) }
     if arg == "deny" { return .Some(.Deny) }
     if arg == "claude" { return .Some(.Claude) }
+    if arg == "picker" { return .Some(.Picker) }
+    if arg.starts_with("choice:") {
+        let .Some(row) = parse_number(arg[7..arg.len()]) else { return .None }
+        if row == 0 { return .None }
+        return .Some(.Choice { row })
+    }
     if arg == "codex" { return .Some(.Codex) }
     let colon = arg.find(":") ?? arg.len()
     if colon == arg.len() { return .None }

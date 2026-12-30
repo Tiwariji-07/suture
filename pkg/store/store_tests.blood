@@ -109,7 +109,7 @@ test "a save and load keep the prompt order, holds and stop in progress" {
         t.turn.next_id = 5
         save_thread("/data", t)?
         let json = std.sys.Fs.read_text("/data/threads/3.json")?
-        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 3
+        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == THREAD_VERSION
         assert load_thread("/data", 3)? == t
         assert list_threads("/data")?.threads == [t]
     }
@@ -141,5 +141,111 @@ test "a version two thread loads with no project folder and no base commit" {
         assert t.base_commit == ""
         assert t.turn.outcome == suture.model.TurnOutcome.Completed
         assert t.messages.len() == 1
+    }
+}
+
+test "a version three thread keeps the session of its other provider" {
+    provide { std.sys.MemFs } {
+        // Output of the version 3 writer: a Codex thread that used Claude before.
+        let old = r#"{"version":3,"data":{"id":9,"title":"old","provider":"Codex","model":"","cwd":"/w","project":"/w","base_commit":"","session_id":"codex-1","status":"Idle","messages":[],"approval":null,"error":"","turn":{"run":"Idle","queue":[],"last_request":null,"outcome":"Completed","next_id":1,"parked_session":"claude-1"}}}"#
+        std.sys.Fs.make_dir_all("/data/threads")?
+        std.sys.write_text("/data/threads/9.json", old)?
+        let t = load_thread("/data", 9)?
+        assert t.provider == .Codex
+        assert t.agent == ""
+        assert t.loads_sessions
+        assert t.session_id == "codex-1"
+        assert t.turn.parked == [suture.model.ParkedSession { provider: .Claude, session_id: "claude-1" }]
+        // The next save has the new version, and the kept session stays.
+        save_thread("/data", t)?
+        let json = std.sys.Fs.read_text("/data/threads/9.json")?
+        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 4
+        assert !json.contains("parked_session")
+        assert load_thread("/data", 9)? == t
+    }
+}
+
+test "a thread keeps its ACP agent and what the agent said about sessions" {
+    provide { std.sys.MemFs } {
+        let t = suture.model.Thread.new(5, "acp", .Acp)
+        t.agent = "gemini"
+        t.loads_sessions = false
+        t.session_id = "g2"
+        t.turn.park(.Claude, "", "c1")
+        t.turn.park(.Acp, "opencode", "o1")
+        save_thread("/data", t)?
+        assert load_thread("/data", 5)? == t
+    }
+}
+
+test "the settings keep the agent of the next thread, and version two loads" {
+    provide { std.sys.MemFs } {
+        let s = Settings { default_provider: .Acp, default_agent: "gemini" }
+        save_settings("/data", s)?
+        assert load_settings("/data")? == s
+        std.sys.write_text("/data/settings.json", r#"{"version":2,"data":{"theme":"dark","selected_thread":null,"default_provider":"Codex","default_model":"","projects":[],"terminal_height":0.0,"follow_up":"queue"}}"#)?
+        let old = load_settings("/data")?
+        assert old.default_provider == .Codex
+        assert old.default_agent == ""
+        assert old.follow_up == "queue"
+    }
+}
+
+test "the agent list is a file that a person can edit" {
+    provide { std.sys.MemFs } {
+        assert load_agents("/data")?.agents.len() == 0
+        let agents: Vec<Agent> = [
+            Agent { id: "gemini", name: "Gemini CLI", command: "gemini", args: ["--acp"] },
+            Agent { id: "my.agent_2", name: "Mine", command: "/opt/agents/mine" },
+        ]
+        save_agents("/data", agents)?
+        let text = std.sys.Fs.read_text("/data/agents.json")?
+        assert text.contains("\"agents\": [")
+        assert text.contains("\"command\": \"gemini\"")
+        let back = load_agents("/data")?
+        assert back.agents == agents
+        assert back.errors.len() == 0
+        // What a person writes: no version, no arguments.
+        std.sys.write_text("/data/agents.json", r#"{ "agents": [ { "id": "oc", "name": "OpenCode", "command": "opencode", "args": ["acp"] }, { "id": "x", "name": "X", "command": "x" } ] }"#)?
+        let hand = load_agents("/data")?
+        assert hand.agents.len() == 2
+        assert hand.agents[0].args == ["acp"]
+        assert hand.agents[1].args.len() == 0
+    }
+}
+
+test "an entry of the agent list that is not valid is left out with its reason" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/agents.json", r#"{"version":1,"agents":[
+            {"id":"ok","name":"Ok","command":"ok"},
+            {"id":"","name":"No id","command":"a"},
+            {"id":"sp ace","name":"Space","command":"a"},
+            {"id":"noname","name":" ","command":"a"},
+            {"id":"nocmd","name":"No command","command":""},
+            {"id":"ok","name":"Again","command":"b"},
+            {"id":"sh","name":"Shell text stays one value","command":"sh","args":["-c","echo $HOME; rm -rf /"]}
+        ]}"#)?
+        let list = load_agents("/data")?
+        assert list.agents.len() == 2
+        assert list.agents[0].name == "Ok"
+        assert list.agents[1].args == ["-c", "echo $$HOME; rm -rf /"]
+        assert list.errors.len() == 5
+        assert list.errors[0].message == "an agent has no id"
+        assert list.errors[4].message == "the id \"ok\" is there two times"
+        let many: Vec<str> = []
+        for i in 0..31 { many.push("$i") }
+        assert Agent { id: "m", name: "M", command: "m", args: many }.fault() == "the agent \"m\" has more than 30 arguments"
+    }
+}
+
+test "an agent list that is no JSON, or of a later version, gives an error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/agents.json", "{ agents: [")?
+        assert (try load_agents("/data")) is .Err(_)
+        std.sys.write_text("/data/agents.json", r#"{"version":2,"agents":[]}"#)?
+        let .Err(e) = try load_agents("/data") else { assert false; return }
+        assert e.message == "Unsupported version 2"
     }
 }

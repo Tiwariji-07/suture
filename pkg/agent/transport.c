@@ -5,12 +5,14 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/event.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct { int queue, input, output, pid; } Transport;
@@ -109,27 +111,94 @@ int suture_agent_write(const Transport *t, const void *src, size_t len) {
     return (int)n;
 }
 
-// Keep the process group owned until waitpid. Give the CLI time to persist
-// the turn after EOF. Never wait for a child on the window thread.
-static void reap(void *ctx) {
-    pid_t pid = (pid_t)(intptr_t)ctx;
-    for (int i = 0; i < 100; ++i) {
-        pid_t r = waitpid(pid, NULL, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) return;
-        usleep(20000);
+// The process groups of the drivers that were closed and have not ended yet. The app
+// reads this table before it exits, so that no child stays behind it.
+#define LIVE_MAX 64
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t live[LIVE_MAX];
+
+static void live_set(pid_t from, pid_t to) {
+    pthread_mutex_lock(&live_lock);
+    for (int i = 0; i < LIVE_MAX; ++i) {
+        if (live[i] == from) { live[i] = to; break; }
     }
-    kill(-pid, SIGKILL);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    pthread_mutex_unlock(&live_lock);
 }
 
-void suture_agent_close(const Transport *t, int cancel) {
+// True when no process of the group is left. The child is the leader of its group, and
+// its own children are in the same group: `npx` starts `npm exec`, which starts `node`,
+// which can start a native program. The end of the leader is not the end of the group.
+static int group_gone(pid_t pid, int *reaped) {
+    if (!*reaped) {
+        pid_t r = waitpid(pid, NULL, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) *reaped = 1;
+    }
+    return *reaped && kill(-pid, 0) < 0 && errno == ESRCH;
+}
+
+int suture_agent_group_alive(int pid) {
+    if (pid <= 0) return 0;
+    return !(kill(-pid, 0) < 0 && errno == ESRCH);
+}
+
+// Ends the whole process group of a closed driver. `how` is 0 for a CLI that ends by
+// itself when its input closes: it has two seconds to save the turn. `how` is 1 for a
+// turn that the caller cancels: the group has a stop signal already. `how` is 2 for a
+// program that lives after the end of its input, as an ACP agent does: the group gets a
+// stop signal after a short wait. A group that is still there after two seconds is killed.
+// Never wait for a child on the window thread.
+static void reap(void *ctx) {
+    pid_t pid = (pid_t)((intptr_t)ctx >> 2);
+    int how = (int)((intptr_t)ctx & 3), reaped = 0, gone = 0, sent = 0;
+    // The clock gives the limits. A sleep of this thread can be longer than its number.
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (;;) {
+        uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000;
+        if (how == 2 && !sent && ms >= 200) {
+            kill(-pid, SIGTERM);
+            sent = 1;
+        }
+        if ((gone = group_gone(pid, &reaped)) || ms >= 2200) break;
+        usleep(10000);
+    }
+    if (!gone) {
+        kill(-pid, SIGKILL);
+        if (!reaped) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    live_set(pid, 0);
+}
+
+static dispatch_group_t reapers(void) {
+    static dispatch_group_t group;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ group = dispatch_group_create(); });
+    return group;
+}
+
+void suture_agent_close(const Transport *t, int how) {
     if (t->queue >= 0) close(t->queue);
     if (t->input >= 0) close(t->input);
     if (t->output >= 0) close(t->output);
     if (t->pid > 0) {
-        if (cancel) kill(-t->pid, SIGTERM);
-        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), (void *)(intptr_t)t->pid, reap);
+        if (how == 1) kill(-t->pid, SIGTERM);
+        live_set(0, t->pid);
+        dispatch_group_async_f(reapers(), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+            (void *)(((intptr_t)t->pid << 2) | (how & 3)), reap);
     }
+}
+
+// Waits until the process groups of all closed drivers ended, for at most `ms`. A group
+// that is still there then is killed. Returns the number of groups that it killed. Call it
+// before the program exits: the work of `reap` stops with the process.
+int suture_agent_settle(int ms) {
+    int killed = 0;
+    if (!dispatch_group_wait(reapers(), dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC))) return 0;
+    pthread_mutex_lock(&live_lock);
+    for (int i = 0; i < LIVE_MAX; ++i) {
+        if (live[i] > 0 && kill(-live[i], SIGKILL) == 0) ++killed;
+    }
+    pthread_mutex_unlock(&live_lock);
+    return killed;
 }
 
 void suture_agent_stop(const Transport *t) {

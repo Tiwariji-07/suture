@@ -45,6 +45,7 @@ pub fn App.load(mut app: App, keep_theme: bool) -> Option<u64> needs { std.sys.F
         .Ok(s) => {
             if !keep_theme { app.dark = s.theme != "light" }
             app.provider = s.default_provider
+            app.agent = s.default_agent.clone()
             app.default_model = s.default_model.clone()
             app.projects = s.projects.clone()
             app.follow_up_steer = s.follow_up != "queue"
@@ -120,6 +121,7 @@ pub fn App.save_settings(mut app: App) needs { std.sys.Fs } {
         theme: if app.dark { "dark" } else { "light" }
         selected_thread: if app.has_thread() { .Some(app.threads[app.selected].id) } else { .None }
         default_provider: app.provider
+        default_agent: if app.provider == .Acp { app.agent.clone() } else { "" }
         default_model: app.default_model.clone()
         projects: app.projects.clone()
         terminal_height: app.terms.height

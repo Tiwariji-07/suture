@@ -1,0 +1,537 @@
+/// The client side of the Agent Client Protocol (ACP): JSON-RPC 2.0, one message for each
+/// line, on the stdin and stdout of the agent process. https://agentclientprotocol.com
+///
+/// Suture declares no file system ability and no terminal ability, so the agent reads,
+/// writes and runs commands with its own tools, and asks for permission through
+/// `session/request_permission`. All text of the agent is untrusted: a line that is no JSON
+/// object, a message with an unknown method and a field of the wrong type are dropped.
+namespace suture.agent
+
+/// The protocol version that this client speaks.
+priv const ACP_VERSION: u64 = 1
+/// The JSON-RPC error code of an agent that needs a sign-in.
+priv const ACP_AUTH_REQUIRED: i64 = -32000
+// Client request ids. A prompt after the first one of a process takes the next number.
+priv const ACP_ID_INITIALIZE: u64 = 1
+priv const ACP_ID_SESSION: u64 = 2
+priv const ACP_ID_FIRST_PROMPT: u64 = 3
+// Limits for text that the window shows in one piece.
+priv const ACP_MAX_TITLE: u64 = 200
+priv const ACP_MAX_OUTPUT: u64 = 200000
+
+/// Where the connection to an ACP agent is.
+@derive(Copy, Eq, Show)
+priv enum AcpPhase {
+    /// `initialize` is sent.
+    Initialize,
+    /// `session/new` or `session/load` is sent.
+    Session,
+    /// `session/prompt` is sent: the turn runs.
+    Prompt,
+    /// The turn ended. The process and its session wait for the next prompt.
+    Idle,
+    /// The output of the process ended.
+    Closed,
+}
+
+/// What the agent said about one tool call, joined from all its messages.
+priv struct AcpCall {
+    kind: str = "",
+    title: str = "",
+    path: str = "",
+    command: str = "",
+    input: str = "",
+    text: str = "",
+    raw_output: str = "",
+    patch: str = "",
+    new_file: bool = false,
+    status: suture.model.ToolStatus = .Pending,
+    denied: bool = false,
+}
+
+/// The ACP state of a `Wire`.
+priv struct Acp {
+    phase: AcpPhase = .Initialize,
+    /// The agent said in `initialize` that it can load an earlier session.
+    can_load: bool = false,
+    /// `session/load` is sent. The agent replays the session, and the driver drops the replay.
+    loading: bool = false,
+    /// The name of the agent from `initialize`.
+    name: str = "",
+    /// How the agent says a user signs in. Empty when it did not say.
+    sign_in: str = "",
+    /// The request id of the prompt that runs.
+    prompt_id: u64 = ACP_ID_FIRST_PROMPT,
+    calls: Map<str, AcpCall> = Map.new(),
+    /// A line was longer than `ACP_MAX_LINE`, and its end has not arrived.
+    skipping: bool = false,
+}
+
+priv fn acp_send(mut w: Wire, body: str) {
+    send(mut w, "{\"jsonrpc\":\"2.0\",$body}")
+}
+
+/// Queues `initialize`. `start_acp` calls it one time for each process.
+priv fn acp_begin(mut w: Wire) {
+    w.acp = Acp {}
+    acp_send(mut w, "\"id\":$ACP_ID_INITIALIZE,\"method\":\"initialize\",\"params\":{\"protocolVersion\":$ACP_VERSION,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"suture\",\"title\":\"Suture\",\"version\":\"0.1.0\"}}")
+}
+
+priv fn acp_new_session(mut w: Wire) {
+    w.acp.loading = false
+    w.session = ""
+    acp_send(mut w, "\"id\":$ACP_ID_SESSION,\"method\":\"session/new\",\"params\":{\"cwd\":${std.json.encode(w.cwd)},\"mcpServers\":[]}")
+}
+
+priv fn acp_prompt(mut w: Wire) {
+    w.acp.phase = .Prompt
+    let text = std.json.encode(w.prompt)
+    acp_send(mut w, "\"id\":${w.acp.prompt_id},\"method\":\"session/prompt\",\"params\":{\"sessionId\":${std.json.encode(w.session)},\"prompt\":[{\"type\":\"text\",\"text\":$text}]}")
+}
+
+/// Starts the next turn on a process whose last turn ended. The session stays.
+priv fn acp_next_turn(mut w: Wire, prompt: str) {
+    w.prompt = prompt.clone()
+    w.done = false
+    w.end = .Open
+    w.stopping = false
+    w.events.clear()
+    w.pending.clear()
+    w.tools = Map.new()
+    w.acp.calls = Map.new()
+    w.acp.prompt_id = w.acp.prompt_id + 1
+    w.events.push(.SessionLoad { supported: w.acp.can_load })
+    w.events.push(.SessionStarted { session_id: w.session.clone() })
+    acp_prompt(mut w)
+}
+
+/// Asks the agent to cancel the prompt that runs. The turn ends when the agent answers the
+/// prompt. The protocol says that the client answers each open permission request with
+/// `cancelled`.
+priv fn acp_cancel(mut w: Wire) {
+    w.stopping = true
+    acp_send(mut w, "\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(w.session)}}")
+    for r in std.mem.take(mut w.pending) {
+        acp_send(mut w, "\"id\":${r.wire_id},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+    }
+}
+
+priv fn acp_name(w: Wire) -> str {
+    if w.acp.name == "" { "The agent" } else { w.acp.name.clone() }
+}
+
+/// The text for an agent that needs a sign-in. Suture starts no sign-in: the methods of
+/// an agent can open a browser or ask for a key.
+priv fn acp_sign_in_text(w: Wire) -> str {
+    let name = acp_name(w)
+    let out = "$name needs a sign-in. Sign in with the program of the agent itself, then send the prompt again."
+    if w.acp.sign_in != "" { out.push(" The agent says: ${w.acp.sign_in}") }
+    out
+}
+
+priv fn acp_error_text(err: std.json.Value) -> str {
+    let message = line_title(field(err, "message"))
+    let data = member(err, "data")
+    let more = data.as_str() ?? field(data, "details")
+    if more == "" { more = field(data, "message") }
+    // The Codex adapter gives the answer of its API as JSON text. Its message is the cause.
+    let inner = field(member(std.json.Value.parse(more) ?? std.json.Value.Null, "error"), "message")
+    let detail = line_title(if inner != "" { inner } else { more })
+    let out = if message == "" { "Unknown error" } else { cut_text(message, ACP_MAX_TITLE) }
+    if detail != "" && detail != message { out.push(" (${cut_text(detail, ACP_MAX_TITLE)})") }
+    out
+}
+
+/// A response of the agent to a request of the client.
+priv fn acp_reply(mut w: Wire, v: std.json.Value) {
+    if w.done { return }
+    let .Some(id) = member(v, "id").as_u64() else { return }
+    if v.get_view("error") is .Some(err) {
+        if !err.is_null() {
+            acp_failed(mut w, id, err)
+            return
+        }
+    }
+    let reply = member(v, "result")
+    if id == ACP_ID_INITIALIZE && w.acp.phase == .Initialize {
+        if w.stopping { return }
+        let info = member(reply, "agentInfo")
+        let name = field(info, "title")
+        if name == "" { name = field(info, "name") }
+        w.acp.name = cut_text(line_title(name), 80)
+        let method = member(reply, "authMethods").at(0) ?? std.json.Value.Null
+        let how = field(method, "description")
+        if how == "" { how = field(method, "name") }
+        w.acp.sign_in = cut_text(line_title(how), ACP_MAX_TITLE)
+        let version = member(reply, "protocolVersion").as_u64() ?? 0
+        if version != ACP_VERSION {
+            finish(mut w, "${acp_name(w)} speaks version $version of the Agent Client Protocol. Suture speaks version $ACP_VERSION.")
+            return
+        }
+        w.acp.can_load = member(member(reply, "agentCapabilities"), "loadSession").as_bool() ?? false
+        w.events.push(.SessionLoad { supported: w.acp.can_load })
+        w.acp.phase = .Session
+        if w.session != "" && w.acp.can_load {
+            w.acp.loading = true
+            acp_send(mut w, "\"id\":$ACP_ID_SESSION,\"method\":\"session/load\",\"params\":{\"sessionId\":${std.json.encode(w.session)},\"cwd\":${std.json.encode(w.cwd)},\"mcpServers\":[]}")
+        } else {
+            // An agent that cannot load a session starts a new one. The turn rules tell
+            // the user, because the session id of the thread changes.
+            acp_new_session(mut w)
+        }
+    } else if id == ACP_ID_SESSION && w.acp.phase == .Session {
+        if w.stopping { return }
+        let key = if w.acp.loading { w.session.clone() } else { field(reply, "sessionId") }
+        w.acp.loading = false
+        if key == "" { finish(mut w, "${acp_name(w)} did not return a session id"); return }
+        session_started(mut w, key)
+        acp_prompt(mut w)
+    } else if id == w.acp.prompt_id && w.acp.phase == .Prompt {
+        w.acp.phase = .Idle
+        let reason = field(reply, "stopReason")
+        if w.stopping {
+            // The agent can end the turn in the normal way before it reads the cancel.
+            w.end = .Interrupted
+            finish(mut w, "Interrupted")
+            return
+        }
+        match reason {
+            "end_turn" => finish(mut w, "")
+            "cancelled" => finish(mut w, "${acp_name(w)} cancelled the turn")
+            "max_tokens" => finish(mut w, "${acp_name(w)} stopped: it reached the token limit of the model")
+            "max_turn_requests" => finish(mut w, "${acp_name(w)} stopped: it reached its limit of model requests in one turn")
+            "refusal" => finish(mut w, "${acp_name(w)} refused the prompt")
+            _ => finish(mut w, "${acp_name(w)} stopped: ${cut_text(line_title(reason), ACP_MAX_TITLE)}")
+        }
+    }
+}
+
+/// An error response of the agent.
+priv fn acp_failed(mut w: Wire, id: u64, err: std.json.Value) {
+    let code = member(err, "code").as_i64() ?? 0
+    let mine = id == ACP_ID_INITIALIZE || id == ACP_ID_SESSION || id == w.acp.prompt_id
+    if !mine { return }
+    if w.stopping {
+        if id == w.acp.prompt_id && w.acp.phase == .Prompt {
+            w.acp.phase = .Idle
+            w.end = .Interrupted
+            finish(mut w, "Interrupted")
+        }
+        return
+    }
+    if code == ACP_AUTH_REQUIRED {
+        finish(mut w, acp_sign_in_text(w))
+        return
+    }
+    if id == ACP_ID_SESSION && w.acp.phase == .Session && w.acp.loading {
+        // The agent no longer has the session, for example because its file is gone. The
+        // thread continues in a new session, and the turn rules tell the user.
+        acp_new_session(mut w)
+        return
+    }
+    if id == w.acp.prompt_id && w.acp.phase == .Prompt {
+        // The session of the process can still be good, so the process can take a prompt.
+        w.acp.phase = .Idle
+        finish(mut w, "${acp_name(w)} failed: ${acp_error_text(err)}")
+        return
+    }
+    finish(mut w, "${acp_name(w)} did not start a session: ${acp_error_text(err)}")
+}
+
+/// The name on the tool card, of the same kind as the tool names of Claude Code.
+priv fn acp_tool_name(call: AcpCall) -> str {
+    match call.kind {
+        "read" => "Read"
+        // A change with no old text makes a file, as the Claude tool `Write`.
+        "edit" => if call.new_file { "Write" } else { "Edit" }
+        "delete" => "Delete"
+        "move" => "Move"
+        "search" => "Search"
+        "execute" => "Bash"
+        "think" => "Think"
+        "fetch" => "Fetch"
+        "switch_mode" => "Mode"
+        _ => "Tool"
+    }
+}
+
+/// The title of the agent without the folder of the thread and without code marks.
+priv fn acp_clean_title(cwd: str, title: str) -> str {
+    let t = line_title(title)
+    if cwd != "" {
+        let prefix = if std.text.ends_with(cwd, "/") { cwd.clone() } else { "$cwd/" }
+        t = std.text.replace(t, "/private$prefix", "")
+        t = std.text.replace(t, prefix, "")
+    }
+    cut_text(t, ACP_MAX_TITLE)
+}
+
+/// One line for the card header: the file, the command, or the title of the agent.
+priv fn acp_tool_title(cwd: str, call: AcpCall) -> str {
+    let file = call.kind == "read" || call.kind == "edit" || call.kind == "delete" || call.kind == "move"
+    if file && call.path != "" { return cut_text(line_title(relative(cwd, call.path)), ACP_MAX_TITLE) }
+    if call.kind == "execute" && call.command != "" { return cut_text(line_title(call.command), ACP_MAX_TITLE) }
+    let title = std.text.replace(acp_clean_title(cwd, call.title), "`", "")
+    if title == "" { acp_tool_name(call) } else { title }
+}
+
+/// Text without the code fence that some agents put around tool output.
+priv fn acp_unfence(text: str) -> str {
+    let t = std.text.trim(text)
+    if t.len() < 6 || !std.text.starts_with(t, "```") || !std.text.ends_with(t, "```") { return text.clone() }
+    let start = (std.text.find(t, "\n") ?? t.len())
+    if start + 1 > t.len() - 3 { return text.clone() }
+    let body = t[start + 1..t.len() - 3]
+    if std.text.ends_with(body, "\n") { body[0..body.len() - 1].clone() } else { body.clone() }
+}
+
+/// Reads the `content` list of a tool call: its text, and its file changes as one patch.
+priv fn acp_content(cwd: str, items: std.json.Value, mut call: AcpCall) {
+    let text = ""
+    let patch = ""
+    let new_file = false
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        match field(item, "type") {
+            "content" => {
+                let block = member(item, "content")
+                if field(block, "type") == "text" {
+                    if text != "" { text.push("\n") }
+                    text.push(acp_unfence(field(block, "text")))
+                }
+            }
+            "diff" => {
+                let path = relative(cwd, field(item, "path"))
+                if path == "" { continue }
+                let old = member(item, "oldText")
+                let new = field(item, "newText")
+                if old.is_str() {
+                    let before = old.as_str() ?? ""
+                    // An agent can give the changed part of a file and not the whole file.
+                    // When neither text ends with a line end, that is no fact about the file.
+                    if !std.text.ends_with(before, "\n") && !std.text.ends_with(new, "\n") {
+                        before.push("\n")
+                        new.push("\n")
+                    }
+                    patch.push(unified(before, new, "a/$path", "b/$path"))
+                } else {
+                    new_file = true
+                    patch.push(unified("", new, "/dev/null", "b/$path"))
+                }
+                if call.path == "" { call.path = field(item, "path") }
+            }
+            // A terminal of the client. Suture declares none, so the agent has none.
+            _ => {}
+        }
+    }
+    call.text = text
+    if patch != "" {
+        call.patch = patch
+        call.new_file = new_file
+    }
+}
+
+priv fn acp_status(s: str, old: suture.model.ToolStatus) -> suture.model.ToolStatus {
+    match s {
+        "pending" => .Pending
+        "in_progress" => .Running
+        "completed" => .Done
+        "failed" => .Failed
+        _ => old
+    }
+}
+
+/// Joins one `tool_call`, `tool_call_update` or the tool call of a permission request into
+/// what the driver knows of the call, and gives the event for the card. The first message
+/// of a call can be a placeholder with no input, and a later one has the file or the
+/// command: `ToolStarted` with the id of a card replaces that card.
+priv fn acp_tool(mut w: Wire, u: std.json.Value) {
+    let id = field(u, "toolCallId")
+    if id == "" { return }
+    let call = w.acp.calls.remove(id) ?? AcpCall {}
+    if field(u, "kind") != "" { call.kind = field(u, "kind") }
+    if field(u, "title") != "" { call.title = field(u, "title") }
+    let place = member(u, "locations").at(0) ?? std.json.Value.Null
+    if field(place, "path") != "" { call.path = field(place, "path") }
+    if u.get_view("rawInput") is .Some(input) {
+        if !input.is_null() {
+            call.input = cut_text(input.encode(), ACP_MAX_OUTPUT)
+            let command = member(input, "command")
+            if command.is_str() { call.command = command.as_str() ?? "" }
+            // Codex gives the command as a list of words.
+            if command.is_array() {
+                let words: Vec<str> = []
+                for i in 0..command.len() {
+                    if command.at_view(i) is .Some(word) { words.push(word.as_str() ?? "") }
+                }
+                call.command = std.text.join(words, " ")
+            }
+        }
+    }
+    call.status = acp_status(field(u, "status"), call.status)
+    if u.get_view("content") is .Some(items) {
+        if items.is_array() { acp_content(w.cwd, items, mut call) }
+    }
+    if u.get_view("rawOutput") is .Some(out) {
+        if out.is_str() { call.raw_output = out.as_str() ?? "" }
+        else if !out.is_null() { call.raw_output = out.encode() }
+    }
+    // The Claude Code adapter adds the result of the tool with the real line numbers.
+    let exact = claude_patch(w.cwd, member(member(member(u, "_meta"), "claudeCode"), "toolResponse"))
+    if exact != "" { call.patch = exact }
+
+    let status: suture.model.ToolStatus = if call.denied && (call.status == .Failed || call.status == .Pending) { .Denied } else { call.status }
+    let output = cut_text(if call.text != "" { call.text } else { call.raw_output }, ACP_MAX_OUTPUT)
+    let card = suture.model.ToolCall {
+        id: id.clone(), name: acp_tool_name(call), title: acp_tool_title(w.cwd, call),
+        input_json: call.input.clone(), output,
+        // The card shows a change only after the tool made it.
+        diff: if status == .Done { call.patch.clone() } else { "" },
+        status,
+    }
+    w.acp.calls.insert(id.clone(), call)
+    let old = w.tools.lookup(id)
+    if old == .Some(card.clone()) { return }
+    let same_head = if old is .Some(o) { o.name == card.name && o.title == card.title && o.input_json == card.input_json } else { false }
+    w.tools.insert(id.clone(), card.clone())
+    if same_head {
+        w.events.push(.ToolUpdated { id, status: card.status, output: card.output.clone(), diff: card.diff.clone() })
+    } else {
+        w.events.push(.ToolStarted { call: card })
+    }
+}
+
+/// The plan of the agent as one card. Each plan message has the full list, and replaces
+/// the card.
+priv fn acp_plan(mut w: Wire, u: std.json.Value) {
+    let entries = member(u, "entries")
+    let lines = ""
+    let done = 0u64
+    let total = 0u64
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at_view(i) else { continue }
+        let text = cut_text(line_title(field(entry, "content")), ACP_MAX_TITLE)
+        if text == "" { continue }
+        total = total + 1
+        let mark = match field(entry, "status") {
+            "completed" => { done = done + 1; "[x]" }
+            "in_progress" => "[>]"
+            _ => "[ ]"
+        }
+        lines.push("$mark $text\n")
+        if total == 200 { break }
+    }
+    if total == 0 { return }
+    let call = suture.model.ToolCall {
+        id: "plan", name: "Plan", title: "$done of $total steps done", output: lines,
+        // The card is a list and not a tool that runs, so the end of the turn does not
+        // mark it as interrupted.
+        status: .Done,
+    }
+    w.events.push(.ToolStarted { call })
+}
+
+priv fn acp_update(mut w: Wire, p: std.json.Value) {
+    // The agent replays the session while it loads it, and the thread has that text.
+    if w.acp.loading || w.stopping || w.done || w.acp.phase != .Prompt { return }
+    if field(p, "sessionId") != w.session { return }
+    let u = member(p, "update")
+    match field(u, "sessionUpdate") {
+        "agent_message_chunk" => {
+            let content = member(u, "content")
+            if field(content, "type") == "text" && field(content, "text") != "" {
+                w.events.push(.TextDelta { text: field(content, "text") })
+            }
+        }
+        "agent_thought_chunk" => {
+            let content = member(u, "content")
+            if field(content, "type") == "text" && field(content, "text") != "" {
+                w.events.push(.ThinkingDelta { text: field(content, "text") })
+            }
+        }
+        "tool_call" | "tool_call_update" => acp_tool(mut w, u)
+        "plan" => acp_plan(mut w, u)
+        // The commands, the mode, the usage and each update that this client does not know.
+        _ => {}
+    }
+}
+
+/// A request of the agent to the client.
+priv fn acp_request(mut w: Wire, v: std.json.Value, method: str) {
+    let id = member(v, "id")
+    let wire_id = id.encode()
+    if method != "session/request_permission" {
+        // Suture declares no file system and no terminal, and has no other client method.
+        acp_send(mut w, "\"id\":$wire_id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}")
+        return
+    }
+    let p = member(v, "params")
+    let call = member(p, "toolCall")
+    let tool_id = field(call, "toolCallId")
+    let open = !w.done && !w.stopping && !w.acp.loading && w.acp.phase == .Prompt && field(p, "sessionId") == w.session
+    if !open || tool_id == "" {
+        acp_send(mut w, "\"id\":$wire_id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+        return
+    }
+    acp_tool(mut w, call)
+    // Allow is the option "allow once", and Deny is the option "reject once". Suture never
+    // sends "allow always": the user allowed one call. An agent that offers no "allow once"
+    // gets `cancelled` for Allow, which runs nothing. An agent that offers no "reject once"
+    // gets "reject always" for Deny, the nearest option that also runs nothing, and
+    // `cancelled` when it has neither.
+    let allow = ""
+    let reject = ""
+    let reject_always = ""
+    let options = member(p, "options")
+    for i in 0..options.len() {
+        let .Some(option) = options.at_view(i) else { continue }
+        let .Some(key) = option.get_view("optionId") else { continue }
+        if !key.is_str() { continue }
+        match field(option, "kind") {
+            "allow_once" => { if allow == "" { allow = key.encode() } }
+            "reject_once" => { if reject == "" { reject = key.encode() } }
+            "reject_always" => { if reject_always == "" { reject_always = key.encode() } }
+            _ => {}
+        }
+    }
+    if reject == "" { reject = reject_always }
+    let title = ""
+    let detail = ""
+    if w.acp.calls.get_view(tool_id) is .Some(known) {
+        title = acp_clean_title(w.cwd, known.title)
+        if title == "" { title = "${acp_tool_name(known)} ${acp_tool_title(w.cwd, known)}" }
+        detail = if known.patch != "" { known.patch.clone() }
+            else if known.command != "" { known.command.clone() }
+            else { input_text(member(call, "rawInput")) }
+    }
+    if title == "" { title = "Approve tool" }
+    let approval = suture.model.Approval {
+        request_id: id.as_str() ?? wire_id.clone(), tool_id,
+        title, detail: detail_text(detail),
+    }
+    request(mut w, Request { approval, kind: .Acp, wire_id, input: allow, reject })
+}
+
+/// Writes the answer of the user to a permission request.
+priv fn acp_decide(mut w: Wire, r: Request, allow: bool) {
+    let id = r.approval.tool_id
+    if !allow {
+        if w.acp.calls.index_of_opt(id) is .Some(i) {
+            w.acp.calls.with_value_mut(i) { mut call => call.denied = true }
+        }
+    }
+    let option = if allow { r.input.clone() } else { r.reject.clone() }
+    let outcome = if option == "" { r#"{"outcome":"cancelled"}"# } else { "{\"outcome\":\"selected\",\"optionId\":$option}" }
+    acp_send(mut w, "\"id\":${r.wire_id},\"result\":{\"outcome\":$outcome}")
+}
+
+priv fn acp_line(mut w: Wire, v: std.json.Value) {
+    let method = field(v, "method")
+    if method == "" { acp_reply(mut w, v); return }
+    let has_id = if v.get_view("id") is .Some(id) { !id.is_null() } else { false }
+    if has_id { acp_request(mut w, v, method); return }
+    if method == "session/update" {
+        if v.get_view("params") is .Some(p) { acp_update(mut w, p) }
+    }
+    // Each other notice is not for this client.
+}

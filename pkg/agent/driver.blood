@@ -15,7 +15,9 @@ pub extern service Native {
     fn read(t: Transport, mut bytes: [u8]) -> i32 = "suture_agent_read"
     fn write(t: Transport, bytes: [u8]) -> i32 = "suture_agent_write"
     fn stop(t: Transport) = "suture_agent_stop"
-    fn close(t: Transport, cancel: i32) = "suture_agent_close"
+    fn close(t: Transport, how: i32) = "suture_agent_close"
+    fn settle(ms: i32) -> i32 = "suture_agent_settle"
+    fn group_alive(pid: i32) -> i32 = "suture_agent_group_alive"
 }
 
 /// One owner per turn. Call close before dropping the driver.
@@ -41,8 +43,9 @@ priv fn binary(provider: suture.model.Provider, path: str) -> str needs { std.sy
 }
 
 pub fn start_with_bin(provider: suture.model.Provider, cwd: str, model: str, session_id: str, prompt: str, path: str) -> Driver needs { Native, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    // An ACP agent has no fixed program: `start_acp` takes its command.
+    if provider == .Acp { fail std.sys.io(.Invalid, "acp") }
     let program = binary(provider, path)
-    if !std.sys.allows_native_spawn() { fail std.sys.io(.Denied, program) }
     let w = Wire { provider, cwd: cwd.clone(), session: session_id.clone(), model: model.clone(), prompt: prompt.clone() }
     let args: Vec<str> = [program.clone()]
     if provider == .Claude {
@@ -57,6 +60,38 @@ pub fn start_with_bin(provider: suture.model.Provider, cwd: str, model: str, ses
         args.push("--stdio")
         send(mut w, r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"suture","version":"0.1.0"}}}"#)
     }
+    spawn(move w, args, cwd)?
+}
+
+/// The start command of an ACP agent. The program and each argument are separate values,
+/// and no shell reads them. A program name with no `/` is looked up on the PATH.
+@derive(Eq, Show)
+pub struct Command {
+    pub program: str,
+    pub args: Vec<str> = [],
+}
+
+/// The most arguments that a start command can have.
+pub const MAX_ARGS: u64 = 30
+
+/// Starts an agent that speaks the Agent Client Protocol, and its first turn. With a
+/// session id, the driver loads that session when the agent can, and starts a new session
+/// when it cannot: `SessionStarted` then has a different id. The model is the choice of
+/// the agent.
+pub fn start_acp(command: Command, cwd: str, session_id: str, prompt: str) -> Driver needs { Native, std.sys.Process } fails { std.sys.IoError } {
+    if command.program == "" || command.args.len() > MAX_ARGS { fail std.sys.io(.Invalid, command.program) }
+    let w = Wire { provider: .Acp, cwd: cwd.clone(), session: session_id.clone(), prompt: prompt.clone() }
+    acp_begin(mut w)
+    let args: Vec<str> = [command.program.clone()]
+    for arg in command.args { args.push(arg.clone()) }
+    spawn(move w, args, cwd)?
+}
+
+// Starts `args[0]` with the other values as its arguments, in the folder `cwd`, and writes
+// what the wire has ready.
+priv fn spawn(move w: Wire, args: Vec<str>, cwd: str) -> Driver needs { Native, std.sys.Process } fails { std.sys.IoError } {
+    let program = args[0].clone()
+    if !std.sys.allows_native_spawn() { fail std.sys.io(.Denied, program) }
     let argv = std.bytes.Bytes.new()
     for arg in args {
         if std.text.contains(arg, "\0") { fail std.sys.io(.Invalid, program) }
@@ -73,14 +108,16 @@ pub fn start_with_bin(provider: suture.model.Provider, cwd: str, model: str, ses
     d
 }
 
-/// Replay either CLI's JSONL recording. A zero interval plays all ready
-/// records together. A positive interval delays each record by that many ms.
+/// Replay a JSONL recording of Claude Code, of Codex or of an ACP agent. A zero interval
+/// plays all ready records together. A positive interval delays each record by that many ms.
 pub fn fake(path: str, interval_ms: u64) -> Driver needs { Native, std.sys.Fs } fails { std.sys.IoError } {
     let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path), _ => ? }
     let lines = std.text.lines(text)
     if lines.len() == 0 { fail std.sys.io(.Invalid, path) }
     let first = std.json.Value.parse(lines[0]) ?? std.json.Value.Null
-    let provider: suture.model.Provider = if field(first, "type") != "" { .Claude } else { .Codex }
+    let provider: suture.model.Provider = if field(first, "type") != "" { .Claude }
+        else if field(first, "jsonrpc") != "" { .Acp }
+        else { .Codex }
     let d = Driver { wire: Wire { provider }, lines, interval: std.num.min(interval_ms, 2147483647).to_i32() }
     let rc = Native.timer(mut d.io, 1)
     if rc != 0 { Native.close(d.io, 0); fail std.sys.io_of(rc, path) }
@@ -129,8 +166,9 @@ pub fn Driver.drain(mut d: Driver) -> Vec<suture.model.AgentEvent> needs { Nativ
                 if count == 0 { eof(mut d.wire); break }
                 if count < 0 { lose(mut d.wire, "Could not read from agent"); break }
                 // After `interrupt`, the turn gives no more events. The output is read to
-                // its end, so that the end of the process shows.
-                if d.wire.stopping { continue }
+                // its end, so that the end of the process shows. An ACP agent answers the
+                // prompt that it cancelled, so its lines are still decoded.
+                if d.wire.stopping && d.wire.provider != .Acp { continue }
                 feed(mut d.wire, buf[0..count.to_u64()])
                 if d.wire.done { break }
             }
@@ -152,7 +190,8 @@ pub fn Driver.answer(mut d: Driver, request_id: str, allow: bool) -> bool needs 
 
 /// Asks the turn to stop. A CLI process gets a stop signal for its process group, and the
 /// turn ends when its output stream ends: `drain` then gives one `Failed` event, and `end`
-/// is `.Interrupted`. The turn gives no other event after this call: what the CLI writes
+/// is `.Interrupted`. An ACP agent whose prompt runs gets the cancel notice of the protocol
+/// in place of the signal, and the turn ends when the agent answers the prompt. The turn gives no other event after this call: what the CLI writes
 /// on its way out is dropped. A process that does not end keeps the turn open, so the
 /// caller sets its own time limit and then calls `close`. A replay has no process and ends
 /// at the next `drain`.
@@ -164,17 +203,81 @@ pub fn Driver.interrupt(mut d: Driver) needs { Native } {
         let _ = Native.timer(mut d.io, 1)
         return
     }
+    if d.wire.provider == .Acp && d.wire.acp.phase == .Prompt {
+        // The protocol has a cancel notice. The process stays, and its session with it.
+        acp_cancel(mut d.wire)
+        flush(mut d)
+        return
+    }
     d.wire.stopping = true
     // A line that is not complete yet belongs to the turn that stops.
-    d.wire.partial.clear()
+    if d.wire.provider != .Acp { d.wire.partial.clear() }
     Native.stop(d.io)
 }
+
+/// True when the process of an ACP agent can take the next prompt in the session that it
+/// has: its last turn ended with an answer of the agent, and its output is open. The
+/// caller can keep such a driver in place of `close`, and call `prompt` for the next turn.
+/// Always false for Claude Code, Codex and a replay.
+pub fn Driver.reusable(d: Driver) -> bool {
+    d.wire.provider == .Acp && d.io.pid != 0 && d.wire.done && d.wire.end != .Lost && d.wire.acp.phase == .Idle
+}
+
+/// Starts the next turn of a driver that is `reusable`, in the same process and session.
+/// False means that the process ended in the meantime: close the driver and start a new one.
+pub fn Driver.prompt(mut d: Driver, prompt: str) -> bool needs { Native } {
+    if !d.reusable() { return false }
+    // What the agent wrote after its last turn. It has no event for the thread.
+    let buf = [0u8; 16384]
+    while true {
+        let count = Native.read(d.io, mut buf)
+        if count == -2 { break }
+        if count <= 0 {
+            d.wire.acp.phase = .Closed
+            return false
+        }
+        feed(mut d.wire, buf[0..count.to_u64()])
+    }
+    acp_next_turn(mut d.wire, prompt)
+    flush(mut d)
+    // The turn has events before the agent writes: wake the loop for them.
+    if Native.timer(mut d.io, 1) != 0 { lose(mut d.wire, "Agent wake failed") }
+    true
+}
+
+/// True when the ACP agent of the driver said that it can load an earlier session. False
+/// for the other drivers, and before the agent answered.
+pub fn Driver.loads_sessions(d: Driver) -> bool { d.wire.provider == .Acp && d.wire.acp.can_load }
+
+/// The session id of the driver. Empty before the agent gave one.
+pub fn Driver.session(d: Driver) -> str { d.wire.session.clone() }
 
 /// How the turn ended. `.Open` while it is in progress.
 pub fn Driver.end(d: Driver) -> End { d.wire.end }
 
+/// Ends the child process and all its own children, and releases the descriptors. The
+/// processes end a short time after the call: `settle` waits for them.
 pub fn Driver.close(mut d: Driver) needs { Native } {
-    Native.close(d.io, if d.wire.done { 0 } else { 1 })
+    // Claude Code and Codex end by themselves when their input closes, and they get time
+    // to save a turn that is complete. An ACP agent lives after the end of its input, so
+    // its process group gets a stop signal. A turn that is not complete is cancelled.
+    let how = if !d.wire.done { 1 } else if d.wire.provider == .Acp { 2 } else { 0 }
+    Native.close(d.io, how)
     d.io = Transport {}
     d.wire.done = true
 }
+
+/// Waits until the processes of all closed drivers ended, for at most `ms` milliseconds,
+/// and kills the ones that are still there. Returns how many it killed. Call it before the
+/// program exits. A program that exits with no call can leave an agent process behind,
+/// because the work that ends a closed driver stops with the program.
+pub fn settle(ms: u64) -> u64 needs { Native } {
+    let killed = Native.settle(std.num.min(ms, 60000).to_i32())
+    std.num.max(killed, 0).to_u64()
+}
+
+/// The id of the process group of the driver. Zero for a replay and after `close`.
+pub fn Driver.process_group(d: Driver) -> i32 { d.io.pid }
+
+/// True while a process of the group `pid` exists.
+pub fn group_alive(pid: i32) -> bool needs { Native } { Native.group_alive(pid) != 0 }

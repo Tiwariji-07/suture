@@ -105,6 +105,8 @@ pub fn provider_name(p: suture.model.Provider) -> str {
     match p {
         .Claude => "Claude"
         .Codex => "Codex"
+        // `App.agent_name` gives the name of the agent. This is the name of the kind.
+        .Acp => "ACP agent"
     }
 }
 

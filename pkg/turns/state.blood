@@ -26,8 +26,9 @@ pub enum Input {
     CancelQueued { id: u64 },
     /// The user changed the text of a queued prompt.
     EditQueued { id: u64, text: str },
-    /// The user picked a provider and a model.
-    Select { provider: suture.model.Provider, model: str },
+    /// The user picked a provider and a model. `agent` is the id of the ACP agent when the
+    /// provider is `.Acp`, and empty for Claude and Codex.
+    Select { provider: suture.model.Provider, model: str, agent: str = "" },
     /// The window lets go of the thread: the user closed or deleted it. When the app exits,
     /// the window gives no input: it saves the thread, and the next start calls `recover`.
     Close,
@@ -45,7 +46,8 @@ pub enum Input {
 @derive(Eq)
 pub enum Effect {
     /// Call `suture.agent.start` with these values and the working directory of the thread.
-    StartTurn { provider: suture.model.Provider, model: str, session_id: str, prompt: str },
+    /// For the provider `.Acp`, `agent` is the id of the agent to start.
+    StartTurn { provider: suture.model.Provider, model: str, session_id: str, prompt: str, agent: str = "" },
     /// Call `driver.answer`. On a false result, give `Input.AnswerNotDelivered`.
     Answer { request_id: str, allow: bool },
     /// Call `driver.interrupt`, and give `Input.StopUnconfirmed` if the turn has not ended

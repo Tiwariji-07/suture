@@ -163,7 +163,10 @@ test "the flags for folders, data, agents and the Changes panel are read" {
     assert a.wait == 9000
     assert a.stop_after == 400
     assert parse_args(["--provider", "claude"]).provider == .Some(.Claude)
-    assert parse_args(["--provider", "other"]).error == .Some("--provider needs claude or codex")
+    // A name that is no built-in provider is the id of an ACP agent.
+    assert parse_args(["--provider", "other"]).provider == .Some(.Acp)
+    assert parse_args(["--provider", "other"]).agent == "other"
+    assert parse_args(["--provider", "no id"]).error == .Some("--provider needs claude, codex or the id of an ACP agent")
     assert parse_args(["--cwd"]).error == .Some("--cwd needs a value")
     assert parse_args(["--wait", "soon"]).error == .Some("--wait needs a number")
     // A theme flag is remembered, so that the settings do not change the theme.

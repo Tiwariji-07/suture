@@ -1,8 +1,9 @@
 namespace suture.model
 
-/// Which agent CLI runs a thread.
-@derive(Copy, Eq, Show, std.Json)
-pub enum Provider { Claude, Codex }
+/// Which agent CLI runs a thread. `Acp` is an agent that speaks the Agent Client Protocol:
+/// `Thread.agent` says which one.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Provider { Claude, Codex, Acp }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Role { User, Assistant }
@@ -69,6 +70,12 @@ pub struct Thread {
     pub id: u64,
     pub title: str,
     pub provider: Provider,
+    /// The id of the agent in the agent list, when `provider` is `.Acp`. Empty for Claude
+    /// and Codex, and on threads saved before version 4.
+    pub agent: str = "",
+    /// False after the agent said that it cannot load an earlier session. A new process of
+    /// such an agent starts a new session.
+    pub loads_sessions: bool = true,
     pub model: str = "",
     /// Working directory of the agent, usually a git worktree.
     pub cwd: str = "",
@@ -94,8 +101,12 @@ pub struct Thread {
 @derive(Eq, std.Json)
 pub enum AgentEvent {
     SessionStarted { session_id: str },
+    /// The agent said, in its first reply, whether it can load an earlier session.
+    SessionLoad { supported: bool },
     TextDelta { text: str },
     ThinkingDelta { text: str },
+    /// A new tool call. A call with the id of a card that the reply has replaces that card:
+    /// an agent can report a call before it knows the input.
     ToolStarted { call: ToolCall },
     ToolUpdated { id: str, status: ToolStatus, output: str, diff: str },
     ApprovalRequested { approval: Approval },
@@ -120,6 +131,7 @@ pub fn Thread.push_user(mut t: Thread, text: str) {
 pub fn Thread.apply(mut t: Thread, move ev: AgentEvent) {
     match move ev {
         .SessionStarted { session_id } => t.session_id = session_id
+        .SessionLoad { supported } => t.loads_sessions = supported
         .TextDelta { text } => {
             let m = t.assistant_tail()
             let n = t.messages[m].parts.len()
@@ -148,6 +160,14 @@ pub fn Thread.apply(mut t: Thread, move ev: AgentEvent) {
         }
         .ToolStarted { call } => {
             let m = t.assistant_tail()
+            for p in 0..t.messages[m].parts.len() {
+                if t.messages[m].parts[p] is .Tool { call: old } {
+                    if old.id == call.id {
+                        t.messages[m].parts[p] = Part.Tool { call }
+                        return
+                    }
+                }
+            }
             t.messages[m].parts.push(Part.Tool { call })
         }
         .ToolUpdated { id, status, output, diff } => {

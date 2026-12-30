@@ -19,6 +19,10 @@ pub const STOPPED_BY_USER: str = "Stopped by user"
 pub const FORCE_STOPPED_BY_USER: str = "Force stopped by user"
 /// T3 Code: the reason of the restart branch in `Orchestrator.dispatchMessage`.
 pub const STOPPED_FOR_NEW_MESSAGE: str = "Stopped to send a new message"
+/// The line in a reply whose turn could not continue the session of the thread: the agent
+/// cannot load a session, or it no longer has this one. Suture only: T3 Code keeps the
+/// process of such an agent and has no line.
+pub const NEW_SESSION_STARTED: str = "The agent could not continue the earlier session, so this turn starts a new one"
 /// T3 Code: `detail` in `ProviderRuntimeRecoveryService.ts`, with "the server" as the subject.
 pub const CANCELLED_BY_RESTART: str = "Cancelled because Suture restarted before the provider work completed."
 /// T3 Code: `DEFAULT_PROVIDER_FAILURE_MESSAGE` in `packages/provider-core/src/server/failure.ts`.
@@ -67,6 +71,8 @@ pub fn provider_display_name(provider: suture.model.Provider) -> str {
     match provider {
         .Claude => "Claude"
         .Codex => "Codex"
+        // The rules do not know the names of the agent list.
+        .Acp => "This agent"
     }
 }
 

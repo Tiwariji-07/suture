@@ -9,6 +9,7 @@ pub fn draw_composer(app: App, p: Palette, mut v: ui.View<Msg>) {
     v.col("composer", ui.Box { align: .Center, gap: 8.0, pad }) { mut v =>
         if app.notice_now() is .Some(line) { draw_notice(line, p, mut v) }
         if t.approval is .Some(approval) { draw_approval(approval, p, mut v) }
+        if app.picker_open && app.picker_is_menu(t) { draw_provider_menu(app, p, mut v) }
         // The card of a composer that edits a queued prompt has the color of that prompt.
         let edge = if app.editing(app.selected) is .Some(_) {
             ui.Color.over_srgb(p.raised, p.primary, 0.6)
@@ -337,8 +338,7 @@ priv fn draw_composer_bar(app: App, p: Palette, mut v: ui.View<Msg>) {
     let pad = ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: COMPOSER_PAD_BOTTOM }
     let room = v.vp().w - SIDEBAR_W - app.panel_w()
     v.row("bar", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
-        draw_provider_option(t.provider, .Claude, p, mut v)
-        draw_provider_option(t.provider, .Codex, p, mut v)
+        draw_provider_picker(app, p, mut v)
         fill(mut v, "gap")
         // The hint needs one line. A composer beside the Changes panel can be too small for it.
         if room >= HEADER_CWD_MIN_W + 120.0 {
@@ -382,20 +382,87 @@ priv fn draw_follow_up(steers: bool, p: Palette, mut v: ui.View<Msg>) {
 pub const STEER_SYMBOL: str = "arrow.turn.up.right"
 pub const QUEUE_SYMBOL: str = "text.badge.plus"
 
-/// One choice of the provider picker. The provider of the thread is the marked one.
-priv fn draw_provider_option(current: suture.model.Provider, option: suture.model.Provider, p: Palette, mut v: ui.View<Msg>) {
-    let on = current == option
+/// The provider picker: Claude, Codex and the ACP agents. With at most `PICKER_ROW_MAX`
+/// choices each one is a pill in the row. With more, the row has one button with the name
+/// of the agent of the thread, and `draw_provider_menu` shows the choices above the composer.
+priv fn draw_provider_picker(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    let choices = app.provider_choices(t)
+    if choices.len() <= PICKER_ROW_MAX {
+        for i in 0..choices.len() {
+            let c = choices[i]
+            draw_provider_option(i, c, t.provider == c.provider && t.agent == c.agent, p, mut v)
+        }
+        return
+    }
+    let open = app.picker_open
+    let base = ui.Style { radius: RADIUS, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent), pad: ui.Insets.xy(10.0, 0.0) }
+    let style = if open { v.style(ui.Style { bg: .Some(p.accent), ..base }) } else { v.style(base) }
+    v.row("picker", ui.Box { w: .Hug, h: .Fixed(CONTROL_H), align: .Center, gap: 6.0, style }) { mut v =>
+        v.on_click(Msg.TogglePicker)
+        icon(mut v, "icon", provider_symbol(t.provider), 13.0, p.fg)
+        let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+        v.text("name", app.thread_agent_name(t), label)
+        icon(mut v, "chevron", if open { "chevron.down" } else { "chevron.up" }, 9.0, p.muted)
+    }
+}
+
+/// One choice of the provider picker as a pill. The agent of the thread is the marked one.
+priv fn draw_provider_option(i: u64, choice: ProviderChoice, on: bool, p: Palette, mut v: ui.View<Msg>) {
     let pill = if on {
         v.style(ui.Style { bg: .Some(p.accent), radius: RADIUS, pad: ui.Insets.xy(10.0, 0.0) })
     } else {
         v.style(ui.Style { hover_bg: .Some(p.accent), radius: RADIUS, pad: ui.Insets.xy(10.0, 0.0) })
     }
     let ink = if on { p.fg } else { p.muted }
-    v.row_at("provider", if option == .Claude { 0u64 } else { 1u64 }, ui.Box { w: .Hug, h: .Fixed(CONTROL_H), align: .Center, gap: 6.0, style: pill }) { mut v =>
-        v.on_click(Msg.PickProvider { provider: option })
-        icon(mut v, "icon", provider_symbol(option), 13.0, ink)
+    v.row_at("provider", i, ui.Box { w: .Hug, h: .Fixed(CONTROL_H), align: .Center, gap: 6.0, style: pill }) { mut v =>
+        v.on_click(Msg.PickProvider { provider: choice.provider, agent: choice.agent.clone() })
+        icon(mut v, "icon", provider_symbol(choice.provider), 13.0, ink)
         let label = v.style(ui.Style { color: .Some(ink), font: if on { font_small_medium() } else { font_small() } })
-        v.text("name", provider_name(option), label)
+        v.text("name", choice.name, label)
+    }
+}
+
+/// The menu of the provider picker: one row for each choice, with a check mark at the agent
+/// of the thread, and one line that says where the list of agents is. It is a card above
+/// the composer, as the approval bar is.
+priv fn draw_provider_menu(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let t = app.threads[app.selected]
+    let choices = app.provider_choices(t)
+    let card = v.style(ui.Style {
+        bg: .Some(p.card), radius: RADIUS_XL, border_w: 1.0, border: .Some(p.border)
+        pad: ui.Insets.all(PICKER_MENU_PAD)
+    })
+    v.col("picker-menu", ui.Box { max_w: CHAT_MAX_W, gap: 1.0, style: card }) { mut v =>
+        let head = v.style(ui.Style { color: .Some(p.label), font: font_small_medium(), pad: ui.Insets.xy(8.0, 4.0) })
+        v.text("head", "Agent of this thread", head)
+        for i in 0..choices.len() {
+            let c = choices[i]
+            let on = t.provider == c.provider && t.agent == c.agent
+            let row = if on {
+                v.style(ui.Style { bg: .Some(p.accent), radius: RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
+            } else {
+                v.style(ui.Style { hover_bg: .Some(p.accent), radius: RADIUS, pad: ui.Insets.xy(8.0, 0.0) })
+            }
+            v.row_at("choice", i, ui.Box { h: .Fixed(PICKER_ROW_H), align: .Center, gap: 8.0, style: row }) { mut v =>
+                v.on_click(Msg.PickProvider { provider: c.provider, agent: c.agent.clone() })
+                icon(mut v, "icon", provider_symbol(c.provider), 13.0, if on { p.fg } else { p.muted })
+                let name = v.style(ui.Style { color: .Some(p.fg), font: if on { font_small_medium() } else { font_small() } })
+                v.text("name", c.name, name)
+                if c.provider == .Acp {
+                    // The command says which program runs. A long one is cut.
+                    let how = v.style(ui.Style { color: .Some(p.label), font: font_mono_small() })
+                    v.text_box("how", app.agent_command_text(c.agent), .Fill, .Fixed(16.0), how)
+                } else {
+                    fill(mut v, "gap")
+                }
+                if on { icon(mut v, "check", "checkmark", 11.0, p.fg) }
+            }
+        }
+        if !app.data.is_empty() {
+            let foot = v.style(ui.Style { color: .Some(p.label), font: font_small(), pad: ui.Insets.xy(8.0, 4.0) })
+            v.text_box("foot", "Add an agent in ${show_path(suture.store.agents_path(app.data), app.home)}", .Fill, .Hug, foot)
+        }
     }
 }
 

@@ -482,7 +482,7 @@ test "rule P2: another provider starts its own session, and a switch back contin
     assert step(mut t, .Select { provider: .Claude, model: "opus" }) == [Effect.SaveThread]
     assert t.provider == .Claude
     assert t.session_id == ""
-    assert t.turn.parked_session == "sess-1"
+    assert t.turn.parked_for(.Codex, "") == "sess-1"
     assert step(mut t, say("hello")) == [
         Effect.StartTurn { provider: .Claude, model: "opus", session_id: "", prompt: "hello" },
         Effect.SaveThread,
@@ -491,7 +491,8 @@ test "rule P2: another provider starts its own session, and a switch back contin
     let _ = step(mut t, completed())
     let _ = step(mut t, .Select { provider: .Codex, model: "" })
     assert t.session_id == "sess-1"
-    assert t.turn.parked_session == "claude-1"
+    assert t.turn.parked_for(.Claude, "") == "claude-1"
+    assert t.turn.parked.len() == 1
 }
 
 // Rule P3. T3 Code: `OrchestratorProviderSelectionBusyError`.
@@ -539,9 +540,183 @@ test "state: a state with every part survives JSON" {
         last_request: .Some(suture.model.ClosedRequest { id: "r1", status: .Expired }),
         outcome: .Interrupted { reason: "Stopped by user" },
         next_id: 5,
-        parked_session: "claude-1",
+        parked: [suture.model.ParkedSession { provider: .Claude, session_id: "claude-1" }],
     }
     let loaded = std.json.decode<suture.model.TurnState>(std.json.encode(s))?
     assert loaded == s
     assert std.json.decode<suture.model.TurnState>("{}")? == suture.model.TurnState {}
+}
+
+// ---- ACP agents ------------------------------------------------------------------------
+
+priv fn acp_thread(agent: str) -> suture.model.Thread {
+    let t = suture.model.Thread.new(1, "", .Acp)
+    t.agent = agent.clone()
+    t
+}
+
+/// A turn of an ACP agent that said that it cannot load a session.
+priv fn acp_busy(mut t: suture.model.Thread, session: str) {
+    running_turn(mut t, "first")
+    let _ = step(mut t, .Agent { event: .SessionLoad { supported: false } })
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: session.clone() } })
+}
+
+// T3 Code: `OrchestrationV2ProviderCapabilities.turns`, which each provider adapter fills
+// from what its agent can do.
+test "capabilities: an ACP agent continues a stopped turn only when it can load a session" {
+    assert capabilities(suture.model.Thread.new(1, "", .Claude)) == Capabilities {}
+    assert capabilities(suture.model.Thread.new(1, "", .Codex)) == Capabilities {}
+    let t = acp_thread("gemini")
+    // Before the first turn the agent said nothing, and the thread takes the usual abilities.
+    assert capabilities(t) == Capabilities {}
+    t.loads_sessions = false
+    assert capabilities(t) == Capabilities { restart_steering: false }
+    assert provider_switch_waits_for_turn(capabilities(t))
+    // The value is only for an ACP agent.
+    let claude = suture.model.Thread.new(1, "", .Claude)
+    claude.loads_sessions = false
+    assert capabilities(claude) == Capabilities {}
+}
+
+test "rule E7: what the agent says about sessions sets the abilities of the thread" {
+    let t = acp_thread("mini")
+    running_turn(mut t, "first")
+    assert capabilities(t).restart_steering
+    assert step(mut t, .Agent { event: .SessionLoad { supported: false } }).len() == 0
+    assert !t.loads_sessions
+    assert !capabilities(t).restart_steering
+    let _ = step(mut t, .Agent { event: .SessionLoad { supported: true } })
+    assert capabilities(t).restart_steering
+}
+
+test "rule S1: a turn of an ACP agent starts with the id of the agent" {
+    let t = acp_thread("gemini")
+    t.session_id = "g-1"
+    assert step(mut t, say("hello")) == [
+        Effect.StartTurn { provider: .Acp, model: "", session_id: "g-1", prompt: "hello", agent: "gemini" },
+        Effect.SaveThread,
+    ]
+}
+
+// Rule S11, with the abilities that `capabilities` gives and not with `step_with`.
+test "rule S11: a steer waits for an ACP agent that cannot load a session" {
+    let t = acp_thread("mini")
+    acp_busy(mut t, "m-1")
+    assert step(mut t, say_steer("also this")) == [Effect.SaveThread]
+    assert t.turn.run == .Running
+    assert queued(t) == ["also this"]
+    assert prompts(t) == ["first"]
+    assert started(step(mut t, completed())) == "also this"
+    // An agent that can load a session takes the steer as Claude and Codex do (rule S5).
+    let loads = acp_thread("gemini")
+    running_turn(mut loads, "first")
+    let _ = step(mut loads, .Agent { event: .SessionLoad { supported: true } })
+    assert step(mut loads, say_steer("also this")) == [Effect.Interrupt, Effect.SaveThread]
+    assert loads.turn.run == .Restarting { prompt: "also this" }
+}
+
+test "rule S12: a restart for an ACP agent that cannot load a session runs as the next turn" {
+    let t = acp_thread("mini")
+    acp_busy(mut t, "m-1")
+    let _ = step(mut t, say_queue("waiting"))
+    assert step(mut t, say_restart("replacement")) == [Effect.Interrupt, Effect.SaveThread]
+    assert t.turn.run == .Stopping { reason: .NewMessage }
+    assert queued(t) == ["replacement", "waiting"]
+    assert started(step(mut t, interrupted())) == "replacement"
+}
+
+test "rule S13: send now is refused for an ACP agent that cannot load a session" {
+    let t = acp_thread("mini")
+    acp_busy(mut t, "m-1")
+    let _ = step(mut t, say_queue("later"))
+    let id = t.turn.queue[0].id
+    let before = t.turn.clone()
+    let fx = step(mut t, .PromoteQueued { id })
+    assert fx == [Effect.Refused { refusal: .Unsupported { provider: .Acp, missing: .InterruptRestartSteering } }]
+    assert t.turn == before
+    let .Refused { refusal } = fx[0] else { assert false; return }
+    assert refusal.text() == "This agent cannot redirect an active run. Stop it first, then send the message."
+}
+
+// Suture only. T3 Code keeps the process of an agent and has no line for this.
+test "rule E8: a turn that could not continue the session of the thread says so in one line" {
+    let t = acp_thread("mini")
+    acp_busy(mut t, "m-1")
+    let _ = step(mut t, .Agent { event: .TextDelta { text: "one" } })
+    let _ = step(mut t, completed())
+    assert notices(t).len() == 0
+    // The next turn in the same process has the same session id: no line.
+    let _ = step(mut t, say("second"))
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: "m-1" } })
+    let _ = step(mut t, completed())
+    assert notices(t).len() == 0
+    // After a start of the app the agent has a new process and a new session.
+    let _ = step(mut t, say("third"))
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: "m-2" } })
+    let _ = step(mut t, .Agent { event: .TextDelta { text: "three" } })
+    assert t.session_id == "m-2"
+    assert notices(t) == ["The agent could not continue the earlier session, so this turn starts a new one"]
+    // The line is the first part of the reply of that turn.
+    assert t.messages[t.messages.len() - 1].parts[0] == suture.model.Part.Notice { text: NEW_SESSION_STARTED.clone() }
+    // Claude Code and Codex get no line.
+    let claude = suture.model.Thread.new(2, "", .Claude)
+    claude.session_id = "c-1"
+    running_turn(mut claude, "first")
+    let _ = step(mut claude, .Agent { event: .SessionStarted { session_id: "c-2" } })
+    assert notices(claude).len() == 0
+    assert claude.session_id == "c-2"
+}
+
+priv fn notices(t: suture.model.Thread) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in t.messages {
+        for part in m.parts {
+            if part is .Notice { text } { out.push(text.clone()) }
+        }
+    }
+    out
+}
+
+// Rule P2 for more than two agents. T3 Code: `rootProviderThreadsForProvider`.
+test "rule P2: a thread keeps one session for each agent that it used" {
+    let t = suture.model.Thread.new(1, "", .Claude)
+    t.session_id = "claude-1"
+    assert step(mut t, .Select { provider: .Acp, model: "", agent: "gemini" }) == [Effect.SaveThread]
+    assert t.provider == .Acp
+    assert t.agent == "gemini"
+    assert t.session_id == ""
+    running_turn(mut t, "first")
+    let _ = step(mut t, .Agent { event: .SessionLoad { supported: false } })
+    let _ = step(mut t, .Agent { event: .SessionStarted { session_id: "gemini-1" } })
+    let _ = step(mut t, completed())
+    assert !t.loads_sessions
+    // A different ACP agent is a different provider: it has its own session.
+    assert step(mut t, .Select { provider: .Acp, model: "", agent: "opencode" }) == [Effect.SaveThread]
+    assert t.agent == "opencode"
+    assert t.session_id == ""
+    // What the first agent said about sessions is not true for the second one.
+    assert t.loads_sessions
+    assert t.turn.parked_for(.Claude, "") == "claude-1"
+    assert t.turn.parked_for(.Acp, "gemini") == "gemini-1"
+    let _ = step(mut t, .Select { provider: .Acp, model: "", agent: "gemini" })
+    assert t.session_id == "gemini-1"
+    assert t.turn.parked_for(.Acp, "gemini") == ""
+    let _ = step(mut t, .Select { provider: .Claude, model: "" })
+    assert t.provider == .Claude
+    assert t.agent == ""
+    assert t.session_id == "claude-1"
+    assert t.turn.parked == [suture.model.ParkedSession { provider: .Acp, agent: "gemini", session_id: "gemini-1" }]
+    // The same agent again changes nothing (rule P4).
+    assert step(mut t, .Select { provider: .Claude, model: "" }).len() == 0
+}
+
+// Rule P3 for two ACP agents.
+test "rule P3: a change to a different ACP agent is refused while a turn runs" {
+    let t = acp_thread("gemini")
+    running_turn(mut t, "first")
+    assert step(mut t, .Select { provider: .Acp, model: "", agent: "opencode" }) == [
+        Effect.Refused { refusal: .SelectionBusy { thread_id: 1 } },
+    ]
+    assert t.agent == "gemini"
 }

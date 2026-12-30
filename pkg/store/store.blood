@@ -5,6 +5,8 @@ pub struct Settings {
     pub theme: str = "dark",
     pub selected_thread: Option<u64> = .None,
     pub default_provider: suture.model.Provider = .Claude,
+    /// The id of the ACP agent of the next new thread, when the provider is `.Acp`.
+    pub default_agent: str = "",
     pub default_model: str = "",
     pub projects: Vec<str> = [],
     /// Height of the terminal panel in points. Zero means that the user never changed it.
@@ -25,10 +27,13 @@ pub struct ThreadList {
 }
 
 // Versions 0 and 1 have no turn field. Version 2 has no project folder and no base commit.
-// The JSON decoder uses the defaults on Thread.
-priv const THREAD_VERSION: u64 = 3
-// Version 1 has no terminal height and no follow-up choice. The decoder uses the defaults.
-priv const SETTINGS_VERSION: u64 = 2
+// Version 3 has no ACP agent, and keeps one session id for the provider that the thread does
+// not use (`turn.parked_session`). The JSON decoder uses the defaults on Thread, and
+// `read_thread` converts the kept session id.
+priv const THREAD_VERSION: u64 = 4
+// Version 1 has no terminal height and no follow-up choice. Version 2 has no default agent.
+// The decoder uses the defaults.
+priv const SETTINGS_VERSION: u64 = 3
 
 @derive(std.Json)
 priv struct Record<T> {
@@ -40,14 +45,23 @@ priv fn io_error(e: std.sys.IoError) -> Error {
     Error { path: e.path.clone(), message: "${e.kind}" }
 }
 
-priv fn read_record<T: std.Json>(path: str, version: u64) -> T needs { std.sys.Fs } fails { Error } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_error(e) }
-    let record = std.json.decode_bytes<Record<T>>(bytes.view_of()) catch {
+priv fn read_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail io_error(e) }
+}
+
+priv fn decode_record<T: std.Json>(path: str, bytes: [u8], version: u64) -> Record<T> fails { Error } {
+    let record = std.json.decode_bytes<Record<T>>(bytes) catch {
         e => fail Error { path: path.clone(), message: "Invalid JSON at byte ${e.at}. Expected ${e.expected}." }
     }
     if record.version > version {
         fail Error { path: path.clone(), message: "Unsupported version ${record.version}" }
     }
+    record
+}
+
+priv fn read_record<T: std.Json>(path: str, version: u64) -> T needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bytes(path)?
+    let record = decode_record<T>(path, bytes.view_of(), version)?
     move record.data
 }
 
@@ -67,11 +81,26 @@ pub fn save_thread(dir: str, thread: suture.model.Thread) needs { std.sys.Fs } f
 }
 
 priv fn read_thread(path: str, name: str) -> suture.model.Thread needs { std.sys.Fs } fails { Error } {
-    let thread = read_record<suture.model.Thread>(path, THREAD_VERSION)?
+    let bytes = read_bytes(path)?
+    let record = decode_record<suture.model.Thread>(path, bytes.view_of(), THREAD_VERSION)?
+    let version = record.version
+    let thread = move record.data
     if name != "${thread.id}.json" {
         fail Error { path: path.clone(), message: "The thread ID does not match the file name." }
     }
+    if version < 4 { keep_old_session(mut thread, bytes.view_of()) }
     thread
+}
+
+// Before version 4 a thread had Claude or Codex, and `turn.parked_session` was the session
+// id of the one that it did not use.
+priv fn keep_old_session(mut thread: suture.model.Thread, bytes: [u8]) {
+    let root = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+    let .Some(data) = root.get_view("data") else { return }
+    let .Some(turn) = data.get_view("turn") else { return }
+    let .Some(id) = turn.get_view("parked_session") else { return }
+    let other: suture.model.Provider = if thread.provider == .Claude { .Codex } else { .Claude }
+    thread.turn.park(other, "", id.as_str() ?? "")
 }
 
 pub fn load_thread(dir: str, id: u64) -> suture.model.Thread needs { std.sys.Fs } fails { Error } {
@@ -112,4 +141,96 @@ pub fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { Error } 
     let exists = std.sys.Fs.exists(path) catch { e => fail io_error(e) }
     if !exists { return Settings {} }
     read_record<Settings>(path, SETTINGS_VERSION)?
+}
+
+/// One agent that speaks the Agent Client Protocol.
+@derive(Eq, Show, std.Json)
+pub struct Agent {
+    /// The name of the agent in a saved thread: letters, digits, `-`, `_` and `.`.
+    pub id: str,
+    /// The name that the window shows.
+    pub name: str,
+    /// The program to start. A name with no `/` is looked up on the PATH.
+    pub command: str,
+    /// The arguments of the program, one value each. No shell reads them.
+    pub args: Vec<str> = [],
+}
+
+/// The agents of `agents.json` that are valid, and one error for each entry that is not.
+pub struct AgentList {
+    pub agents: Vec<Agent> = [],
+    pub errors: Vec<Error> = [],
+}
+
+priv const AGENTS_FILE: str = "agents.json"
+priv const AGENTS_VERSION: u64 = 1
+/// `suture.agent` starts a program with at most this many arguments.
+pub const MAX_AGENT_ARGS: u64 = 30
+
+// The file is for a person to edit, so the list has the key `agents`.
+@derive(std.Json)
+priv struct AgentFile {
+    version: u64 = AGENTS_VERSION,
+    agents: Vec<Agent> = [],
+}
+
+/// The path of the agent list in the data folder `dir`.
+pub fn agents_path(dir: str) -> str { std.path.join(dir, AGENTS_FILE) }
+
+/// Why an entry of the agent list cannot be used. Empty when it can.
+pub fn Agent.fault(a: Agent) -> str {
+    if a.id == "" { return "an agent has no id" }
+    if a.id.len() > 64 { return "the id of an agent is longer than 64 bytes" }
+    for i in 0..a.id.len() {
+        let b = a.id.byte(i)
+        let word = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !word && b != 45 && b != 95 && b != 46 { return "the id \"${a.id}\" has a character that is not a letter, a digit, -, _ or ." }
+    }
+    if a.name.trim() == "" { return "the agent \"${a.id}\" has no name" }
+    if a.command.trim() == "" { return "the agent \"${a.id}\" has no command" }
+    if a.args.len() > MAX_AGENT_ARGS { return "the agent \"${a.id}\" has more than $MAX_AGENT_ARGS arguments" }
+    if a.command.contains("\0") { return "the command of the agent \"${a.id}\" has a NUL character" }
+    for arg in a.args {
+        if arg.contains("\0") { return "an argument of the agent \"${a.id}\" has a NUL character" }
+    }
+    ""
+}
+
+/// Reads the agent list of the data folder. An absent file is an empty list. An entry that
+/// is not valid, or that has the id of an earlier entry, is left out and gives one error.
+pub fn load_agents(dir: str) -> AgentList needs { std.sys.Fs } fails { Error } {
+    let path = agents_path(dir)
+    let out = AgentList {}
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_error(e) }
+    if !exists { return out }
+    let bytes = read_bytes(path)?
+    let file = std.json.decode_bytes<AgentFile>(bytes.view_of()) catch {
+        e => fail Error { path: path.clone(), message: "Invalid JSON at byte ${e.at}. Expected ${e.expected}." }
+    }
+    if file.version > AGENTS_VERSION {
+        fail Error { path: path.clone(), message: "Unsupported version ${file.version}" }
+    }
+    for a in move file.agents {
+        let fault = a.fault()
+        if fault == "" && (out.agents.any { b => b.id == a.id }) { fault = "the id \"${a.id}\" is there two times" }
+        if fault != "" {
+            out.errors.push(Error { path: path.clone(), message: fault })
+            continue
+        }
+        out.agents.push(a)
+    }
+    out
+}
+
+/// Writes the agent list of the data folder, in a form that a person can edit.
+pub fn save_agents(dir: str, agents: Vec<Agent>) needs { std.sys.Fs } fails { Error } {
+    let file = AgentFile { agents: agents.clone() }
+    let json = std.json.format_pretty(std.json.encode(file)) catch {
+        _ => fail Error { path: agents_path(dir), message: "The agent list did not encode." }
+    }
+    json.push("\n")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(agents_path(dir), json)?
+    } catch { e => fail io_error(e) }
 }

@@ -30,10 +30,17 @@ pub struct Capabilities {
     pub restart_steering: bool = true
 }
 
-/// What the drivers of `suture.agent` can do. Each one has `interrupt()` and starts every
-/// turn with a session id, and none has a call that steers a running turn.
-pub fn capabilities(_provider: suture.model.Provider) -> Capabilities {
-    Capabilities {}
+/// What the driver of a thread can do. Each driver of `suture.agent` has `interrupt()`, and
+/// none has a call that steers a running turn.
+///
+/// Claude Code and Codex continue a session from its id in a new process, so a stopped
+/// turn can continue with new input. An ACP agent says in `initialize` whether it can load
+/// a session (`Thread.loads_sessions`). One that cannot has its session only in its
+/// process: a stop that ends the process ends the session too. So Suture does not stop its
+/// turn to send a message, and the message waits for the end of the turn (rules S11, S12
+/// and S13).
+pub fn capabilities(thread: suture.model.Thread) -> Capabilities {
+    Capabilities { restart_steering: thread.provider != .Acp || thread.loads_sessions }
 }
 
 /// The mode of a `message.dispatch` command. T3 Code: `dispatchMode.type`.

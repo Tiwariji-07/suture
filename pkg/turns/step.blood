@@ -5,7 +5,7 @@ namespace suture.turns
 
 /// Applies `input` to a thread with the capabilities of its provider's driver.
 pub fn step(mut thread: suture.model.Thread, move input: Input) -> Vec<Effect> {
-    let caps = capabilities(thread.provider)
+    let caps = capabilities(thread)
     step_with(mut thread, move input, caps)
 }
 
@@ -30,7 +30,7 @@ pub fn step_with(
         .MoveQueued { id, before } => move_queued(mut thread.turn, id, before, mut out)
         .CancelQueued { id } => cancel_queued(mut thread.turn, id, mut out)
         .EditQueued { id, text } => edit_queued(mut thread.turn, id, text, mut out)
-        .Select { provider, model } => select(mut thread, provider, model, mut out)
+        .Select { provider, model, agent } => select(mut thread, provider, agent, model, mut out)
         .Close => close(mut thread, mut out)
         .Agent { event } => agent(mut thread, move event, mut out)
         .StartFailed { message } => {
@@ -286,6 +286,13 @@ priv fn agent(
         out.push(.SaveThread)
         return
     }
+    if event is .SessionStarted { session_id } {
+        // Suture: an ACP agent that cannot continue the session of the thread starts a new
+        // one, which did not see the earlier turns. One line of the reply says so.
+        if thread.provider == .Acp && thread.session_id != "" && session_id != thread.session_id {
+            thread.push_notice(NEW_SESSION_STARTED)
+        }
+    }
     thread.apply(move event)
 }
 
@@ -408,6 +415,7 @@ priv fn begin(mut thread: suture.model.Thread, move prompt: str, mut out: Vec<Ef
     thread.turn.outcome = .NoTurn
     out.push(.StartTurn {
         provider: thread.provider, model: thread.model.clone(), session_id: thread.session_id.clone(), prompt,
+        agent: thread.agent.clone(),
     })
 }
 
@@ -651,11 +659,12 @@ pub enum SessionTransition {
 
 /// T3 Code: `decideProviderSessionTransition`. A Suture driver takes the model at the start
 /// of each turn, which is the plan `apply_on_next_turn`. Suture has no runtime mode and
-/// does not move a thread to another folder, so `restart_and_resume` does not occur.
+/// does not move a thread to another folder, so `restart_and_resume` does not occur. Two
+/// ACP agents are two providers here: each has its own sessions.
 pub fn decide_session_transition(
-    thread: suture.model.Thread, provider: suture.model.Provider, model: str,
+    thread: suture.model.Thread, provider: suture.model.Provider, agent: str, model: str,
 ) -> SessionTransition {
-    if provider != thread.provider { return .OtherSession }
+    if provider != thread.provider || agent != thread.agent { return .OtherSession }
     if model != thread.model { return .SwitchModel }
     .Reuse
 }
@@ -663,10 +672,10 @@ pub fn decide_session_transition(
 /// T3 Code: the `thread.model-selection.set` and `provider.switch` cases of
 /// `Orchestrator.dispatchThreadMutation`.
 priv fn select(
-    mut thread: suture.model.Thread, provider: suture.model.Provider, model: str,
+    mut thread: suture.model.Thread, provider: suture.model.Provider, agent: str, model: str,
     mut out: Vec<Effect>,
 ) {
-    match decide_session_transition(thread, provider, model) {
+    match decide_session_transition(thread, provider, agent, model) {
         .Reuse => {}
         .SwitchModel => {
             // T3 Code: a model of the same provider applies on the next turn, also while a
@@ -682,10 +691,14 @@ priv fn select(
             }
             // T3 Code keeps one native thread for each provider (`rootProviderThreadsForProvider`)
             // and gives the new provider a summary of the turns it did not see. Suture keeps
-            // the session id of each provider and sends no summary.
-            let current = std.mem.replace(mut thread.session_id, thread.turn.parked_session.clone())
-            thread.turn.parked_session = current
+            // the session id of each provider and of each ACP agent, and sends no summary.
+            let current = std.mem.take(mut thread.session_id)
+            thread.turn.park(thread.provider, thread.agent, current)
+            thread.session_id = thread.turn.unpark(provider, agent)
             thread.provider = provider
+            thread.agent = agent.clone()
+            // What the new agent can do is not known before its first turn.
+            thread.loads_sessions = true
             thread.model = model.clone()
             out.push(.SaveThread)
         }

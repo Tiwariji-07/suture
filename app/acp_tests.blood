@@ -1,0 +1,275 @@
+/// Tests for the ACP agents in the window: the list of agents, the provider picker, the
+/// names, and a turn of an agent through the replay driver. No test starts an agent.
+namespace suture
+
+priv const ACP_CREATE: str = "pkg/agent/testdata/acp-claude-create.jsonl"
+
+priv fn acp_agent(id: str, name: str) -> suture.store.Agent {
+    suture.store.Agent { id: id.clone(), name: name.clone(), command: id.clone(), args: ["acp"] }
+}
+
+/// An app with one new thread and `n` ACP agents in its list.
+priv fn acp_app(n: u64) -> App {
+    let app = new_app()
+    for i in 0..n { app.agents.push(acp_agent("agent-$i", "Agent $i")) }
+    app
+}
+
+priv fn picker_bar() -> ui.Id { ui.key("root").child("main").child("composer").child("card").child("bar") }
+priv fn picker_menu() -> ui.Id { ui.key("root").child("main").child("composer").child("picker-menu") }
+
+// This test has no process service and no `suture.agent.Native`: `load_agents` asks for a
+// file system and the environment only, so the compiler shows that the list starts no
+// agent. An agent starts when a thread that uses it sends its first prompt.
+test "the agent list has the file of the data folder, then the known agents on the PATH" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/gemini", "")?
+        std.sys.write_text("/bin/opencode", "")?
+        std.sys.Env.Test.set("PATH", "/bin")
+        // The file changes the command of a known agent, and has one agent of the user.
+        std.sys.write_text("/data/agents.json", r#"{"version":1,"agents":[
+            {"id":"mine","name":"My agent","command":"/opt/mine","args":["--stdio"]},
+            {"id":"gemini","name":"Gemini (nightly)","command":"/opt/gemini-nightly","args":["--acp"]},
+            {"id":"bad id","name":"Bad","command":"x"}
+        ]}"#)?
+        let app = App { data: "/data" }
+        app.load_agents(true)
+        assert app.agents.len() == 3
+        assert app.agents[0].id == "mine"
+        assert app.agents[1].name == "Gemini (nightly)"
+        assert app.agents[1].command == "/opt/gemini-nightly"
+        assert app.agents[2] == suture.store.Agent { id: "opencode", name: "OpenCode", command: "opencode", args: ["acp"] }
+        assert app.warnings.len() == 1
+        assert app.warnings[0].starts_with("agents.json: the id \"bad id\"")
+        assert app.agent_start("mine") == .Some(AgentStart { id: "mine", command: suture.agent.Command { program: "/opt/mine", args: ["--stdio"] } })
+        assert app.agent_start("") is .None
+        assert app.agent_start("gone") is .None
+        // With `npx`, the npm adapter is at the end.
+        std.sys.write_text("/bin/npx", "")?
+        app.load_agents(true)
+        assert app.agents.len() == 4
+        assert app.agents[3].id == "claude-code-acp"
+        // A run that must not depend on the computer has the file only.
+        app.load_agents(false)
+        assert app.agents.len() == 2
+        // No data folder: the known agents only.
+        let bare = App {}
+        bare.load_agents(true)
+        assert bare.agents.len() == 3
+        assert bare.warnings.len() == 0
+    }
+}
+
+test "an agent list that does not load gives one warning and no agent of the file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/agents.json", "{ not json")?
+        let app = App { data: "/data" }
+        app.load_agents(true)
+        assert app.agents.len() == 0
+        assert app.warnings.len() == 1
+        assert app.warnings[0].starts_with("Could not load agents.json")
+    }
+}
+
+test "the names of the agents" {
+    let app = acp_app(1)
+    assert app.agent_name(.Claude, "") == "Claude"
+    assert app.agent_name(.Codex, "") == "Codex"
+    assert app.agent_name(.Acp, "agent-0") == "Agent 0"
+    // An agent that the list no longer has shows its id.
+    assert app.agent_name(.Acp, "gone") == "gone"
+    assert app.agent_name(.Acp, "") == "ACP agent"
+    assert app.agent_command_text("agent-0") == "agent-0 acp"
+    assert app.agent_command_text("gone") == "not in the list of agents"
+}
+
+test "the picker is a row of pills with at most four choices, and a menu with more" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = acp_app(2)
+        assert app.provider_choices(app.threads[0]).len() == 4
+        assert !app.picker_is_menu(app.threads[0])
+        let w = open_scene(app)
+        for i in 0..4u64 { assert w.rect_of(picker_bar().child("provider").index(i)) is .Some(_) }
+        assert w.rect_of(picker_bar().child("picker")) is .None
+        // The third pill is the first ACP agent.
+        input(mut w, mut app, .Activate { id: picker_bar().child("provider").index(2) })
+        assert app.threads[0].provider == .Acp
+        assert app.threads[0].agent == "agent-0"
+        input(mut w, mut app, .Activate { id: picker_bar().child("provider").index(1) })
+        assert app.threads[0].provider == .Codex
+        assert app.threads[0].agent == ""
+
+        let many = acp_app(3)
+        // The mode that starts a real process for a turn.
+        many.turns.mode = .Live
+        assert many.picker_is_menu(many.threads[0])
+        let m = open_scene(many)
+        assert m.rect_of(picker_bar().child("picker")) is .Some(_)
+        assert m.rect_of(picker_bar().child("provider").index(0)) is .None
+        assert m.rect_of(picker_menu()) is .None
+        input(mut m, mut many, .Activate { id: picker_bar().child("picker") })
+        assert many.picker_open
+        for i in 0..5u64 { assert m.rect_of(picker_menu().child("choice").index(i)) is .Some(_) }
+        // The menu shows the agents and starts none of them.
+        assert many.turns.count() == 0
+        assert m.rect_of(picker_menu().child("choice").index(5)) is .None
+        // A choice sets the agent and closes the menu.
+        input(mut m, mut many, .Activate { id: picker_menu().child("choice").index(4) })
+        assert many.threads[0].provider == .Acp
+        assert many.threads[0].agent == "agent-2"
+        // A pick starts no agent either.
+        assert many.turns.count() == 0
+        assert !many.picker_open
+        assert m.rect_of(picker_menu()) is .None
+        // A second click on the button closes the menu with no change.
+        input(mut m, mut many, .Activate { id: picker_bar().child("picker") })
+        input(mut m, mut many, .Activate { id: picker_bar().child("picker") })
+        assert !many.picker_open
+        assert many.threads[0].agent == "agent-2"
+    }
+}
+
+test "the agent of a thread is a choice also when the list no longer has it" {
+    let app = acp_app(0)
+    app.threads[0].provider = .Acp
+    app.threads[0].agent = "removed"
+    let choices = app.provider_choices(app.threads[0])
+    assert choices.len() == 3
+    assert choices[2] == ProviderChoice { provider: .Acp, agent: "removed", name: "removed" }
+}
+
+test "a pick of an ACP agent changes the thread, the next thread and the settings" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let data = dir.join("data")?
+        let app = acp_app(2)
+        app.data = data.clone()
+        app.threads[0].session_id = "claude-1"
+        act(mut app, .PickProvider { provider: .Acp, agent: "agent-1" })
+        assert app.threads[0].provider == .Acp
+        assert app.threads[0].agent == "agent-1"
+        assert app.threads[0].session_id == ""
+        assert app.threads[0].turn.parked_for(.Claude, "") == "claude-1"
+        assert app.provider == .Acp
+        assert app.agent == "agent-1"
+        assert suture.store.load_settings(data)?.default_agent == "agent-1"
+        // The next new thread has the agent.
+        app.new_thread()
+        assert app.threads[1].provider == .Acp
+        assert app.threads[1].agent == "agent-1"
+        // A different ACP agent is a different provider, with its own session (rule P2).
+        app.selected = 0
+        app.threads[0].session_id = "one-1"
+        act(mut app, .PickProvider { provider: .Acp, agent: "agent-0" })
+        assert app.threads[0].agent == "agent-0"
+        assert app.threads[0].session_id == ""
+        assert app.threads[0].turn.parked_for(.Acp, "agent-1") == "one-1"
+        // Back to Claude: no agent id stays, in the thread and in the settings.
+        act(mut app, .PickProvider { provider: .Claude })
+        assert app.threads[0].agent == ""
+        assert app.threads[0].session_id == "claude-1"
+        assert app.agent == ""
+        let saved = suture.store.load_settings(data)?
+        assert saved.default_provider == .Claude
+        assert saved.default_agent == ""
+        // A new start has the provider and the agent of the settings, and the saved thread.
+        act(mut app, .PickProvider { provider: .Acp, agent: "agent-0" })
+        let again = App { data: data.clone() }
+        let _ = again.load(false)
+        assert again.provider == .Acp
+        assert again.agent == "agent-0"
+        assert again.threads[0].provider == .Acp
+        assert again.threads[0].agent == "agent-0"
+        assert again.threads[0].turn.parked_for(.Acp, "agent-1") == "one-1"
+    }
+}
+
+test "a turn of an agent that the list does not have fails with the name of the agent" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = acp_app(0)
+        app.turns.mode = .Live
+        app.threads[0].provider = .Acp
+        app.threads[0].agent = "removed"
+        prompt(mut app, "hello")
+        // No process starts, and the turn ends as failed (rule E3).
+        assert app.turns.count() == 0
+        assert app.threads[0].status == .Failed
+        assert app.threads[0].error.contains("removed is not in the list of agents")
+    }
+}
+
+test "a turn of an ACP agent runs in the window: the approval bar, Allow and the end" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = acp_app(1)
+        app.turns.mode = .Replay { path: ACP_CREATE.clone(), interval_ms: 0 }
+        app.threads[0].provider = .Acp
+        app.threads[0].agent = "agent-0"
+        prompt(mut app, "Create hi.txt that contains the word hi")
+        pump(mut app, 1)
+        let t = app.threads[0]
+        assert t.status == .WaitingApproval
+        assert t.session_id == "sess-1"
+        assert t.loads_sessions
+        let .Some(approval) = t.approval else { assert false; return }
+        // The bar has the title of the request and the change, and no JSON text.
+        assert approval.title.starts_with("Write ")
+        assert approval.detail.contains("+hi")
+        assert !approval.detail.contains("{")
+        let w = open_scene(app)
+        let bar = ui.key("root").child("main").child("composer").child("approval")
+        assert w.rect_of(bar) is .Some(_)
+        input(mut w, mut app, .Activate { id: bar.child("actions").child("allow") })
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].turn.outcome == suture.model.TurnOutcome.Completed
+        let .Some(call) = tool_of(app.threads[0], "Write") else { assert false; return }
+        assert call.status == .Done
+        assert call.diff.contains("+hi")
+        // The placeholder and the detail of the call are one card.
+        let cards = 0u64
+        for part in app.threads[0].messages[1].parts {
+            if part is .Tool { .. } { cards += 1 }
+        }
+        assert cards == 1
+        assert app.turns.count() == 0
+    }
+}
+
+test "the header, the sidebar and the empty state show the name of the agent" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = acp_app(1)
+        app.threads[0].provider = .Acp
+        app.threads[0].agent = "agent-0"
+        assert app.thread_agent_name(app.threads[0]) == "Agent 0"
+        let w = open_scene(app)
+        let header = ui.key("root").child("main").child("header")
+        assert w.rect_of(header.child("provider").child("name")) is .Some(_)
+        // Both themes and a small window draw the picker and the menu.
+        let many = acp_app(6)
+        many.picker_open = true
+        for dark in [true, false] {
+            many.dark = dark
+            let m = open_scene(many)
+            assert m.rect_of(picker_menu().child("choice").index(7)) is .Some(_)
+        }
+    }
+}
+
+test "the flag for the provider takes the id of an ACP agent" {
+    let a = parse_args(["--provider", "claude-code-acp"])
+    assert a.provider == .Some(.Acp)
+    assert a.agent == "claude-code-acp"
+    assert a.error is .None
+    assert parse_args(["--provider", "codex"]).agent == ""
+    assert parse_args(["--provider", "not an id"]).error is .Some(_)
+}
+
+test "the play steps for the picker" {
+    assert parse_play("click:picker;click:choice:3") == Result.Ok([PlayStep.Click { target: .Picker }, PlayStep.Click { target: .Choice { row: 3 } }])
+    assert parse_play("click:choice:0") is .Err(_)
+    assert parse_play("click:choice:x") is .Err(_)
+}
