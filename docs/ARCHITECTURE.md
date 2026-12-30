@@ -10,6 +10,7 @@ Suture is one native process with one window. It starts agent CLIs as child proc
 | `pkg/model/` | `suture.model` | Threads, messages, tool calls, `AgentEvent` and the reducer `Thread.apply`. Pure. | nothing |
 | `pkg/agent/` | `suture.agent` | Drivers that start Claude Code and Codex, and translate their wire formats into `AgentEvent`. | `suture.model` |
 | `pkg/mdview/` | `suture.mdview` | Draws Markdown into a `ui.View`: headings, lists, inline styles, links, code blocks with colors. | none of ours |
+| `pkg/turns/` | `suture.turns` | The thread and turn rules, ported from T3 Code: what a send, a stop, an approval answer and an agent event do in each thread state. Pure. | `suture.model` |
 | `pkg/store/` | `suture.store` | Saves and loads threads. | `suture.model` |
 | `pkg/gitx/` | `suture.gitx` | Git worktrees for threads, and unified diff text parsed into hunks and lines. | none of ours |
 | `pkg/diffview/` | `suture.diffview` | Draws a parsed diff into a `ui.View`. | `suture.gitx` |
@@ -32,6 +33,12 @@ One turn looks like this:
 5. The window applies each event and redraws.
 6. `ApprovalRequested` stops the turn until the user answers. The window passes the answer to the driver, which writes it to the CLI.
 7. `TurnCompleted` or `Failed` ends the turn.
+
+## The turn rules
+
+`pkg/turns` decides, and the window acts. The window gives it a thread and a command (send, stop, answer an approval) or an agent event. It returns the changed thread and a list of effects, for example "start a turn with this prompt", "write this answer", "interrupt", "close the driver" and "save the thread". The window runs each effect with the driver and the store. The rules never touch a process, a file or the clock.
+
+These rules are a port of the thread and turn logic of T3 Code, with T3 Code's own test cases as the check.
 
 ## The driver interface
 
