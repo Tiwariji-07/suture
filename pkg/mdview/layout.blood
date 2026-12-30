@@ -1,0 +1,1010 @@
+/// Layout: turns a parsed block and a width into text runs and shapes at fixed positions.
+/// The view only paints the result, so a frame costs no measuring and no line breaking.
+namespace suture.mdview
+
+/// Which color of the theme a run or a shape takes.
+@derive(Copy, Eq, Show)
+pub enum Ink {
+    Text
+    Heading
+    Muted
+    Link
+    Code
+    Block
+    Label
+    Marker
+    CheckMark
+    Syntax { tone: syntax.Tone }
+}
+
+/// One line of text in one font and one color. `start..end` is a range of the layout text.
+/// `x` and `y` are the top left of its box in the block, and `w` is its advance.
+@derive(Copy)
+pub struct Run {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub start: u32
+    pub end: u32
+    pub size: f32
+    pub face: u8
+    pub ink: Ink
+}
+
+/// What a shape is. The view takes its color, radius and border from the theme.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    CodeSpan
+    CodeBlock
+    QuoteBar
+    Rule
+    TableLine
+    Strike
+    Disc
+    Ring
+    Square
+    BoxOpen
+    BoxDone
+}
+
+/// A rectangle behind or over the text.
+@derive(Copy)
+pub struct Deco {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub shape: Shape
+    pub ink: Ink
+}
+
+/// The area of a link. `link` is the index of its target in the block.
+@derive(Copy)
+pub struct Hit {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub link: u32
+}
+
+/// The place of a "copy code" button: its top right corner and the node of its code block.
+@derive(Copy)
+pub struct Button {
+    pub right: f32
+    pub y: f32
+    pub node: u32
+}
+
+/// Where layout of a code block can continue when more text arrives: after the complete lines.
+pub struct CodeResume {
+    pub on: bool
+    pub lexer: syntax.Lexer
+    /// Bytes of code text that are laid out, a whole number of lines.
+    pub done: u64
+    pub y: f32
+    pub runs: u64
+    pub top: f32
+    pub width: f32
+}
+
+pub fn CodeResume.none() -> CodeResume {
+    CodeResume { on: false, lexer: syntax.start(""), done: 0, y: 0.0, runs: 0, top: 0.0, width: 0.0 }
+}
+
+/// The laid out form of one block.
+pub struct BlockLayout {
+    pub h: f32
+    /// The margins that collapse with the blocks above and below.
+    pub above: f32
+    pub below: f32
+    pub runs: Vec<Run>
+    pub decos: Vec<Deco>
+    pub hits: Vec<Hit>
+    pub buttons: Vec<Button>
+    /// The text of all runs. A run that starts past the end of `text` is in `tail`: the last
+    /// line of a code block that still grows, kept apart so that it can change alone.
+    pub text: str
+    pub tail: str
+    /// True when the runs are in the order of `y`.
+    pub sorted: bool
+    /// True when the layout fits the block, the width and the sizes of the document.
+    pub valid: bool
+    pub resume: CodeResume
+}
+
+/// The text of run `r`.
+pub fn BlockLayout.run_text(lay: BlockLayout, r: Run) -> view str {
+    let n = lay.text.len()
+    let s = r.start.to_u64()
+    let e = r.end.to_u64()
+    if s >= n {
+        if e - n <= lay.tail.len() && s <= e { lay.tail[s - n..e - n] } else { lay.tail[0..0] }
+    } else if e <= n && s <= e {
+        lay.text[s..e]
+    } else {
+        lay.text[0..0]
+    }
+}
+
+pub fn BlockLayout.empty() -> BlockLayout {
+    BlockLayout { h: 0.0, above: 0.0, below: 0.0, runs: [], decos: [], hits: [], buttons: [], text: "", tail: "", sorted: true, valid: false, resume: CodeResume.none() }
+}
+
+/// The parameters of one piece of flowing text.
+@derive(Copy)
+priv struct FlowArgs {
+    x: f32
+    y: f32
+    w: f32
+    size: f32
+    line: f32
+    face: u8
+    ink: Ink
+    align: Align = .Left
+}
+
+/// A piece of a word: a range of block text in one font.
+@derive(Copy)
+priv struct WordPiece {
+    span: u32
+    start: u32
+    end: u32
+    w: f32
+    f: Sized
+    flags: u8
+    link: u32
+    ink: Ink
+    blank: bool
+}
+
+/// A piece that has its place in the current line.
+@derive(Copy)
+priv struct Placed {
+    x: f32
+    w: f32
+    span: u32
+    flags: u8
+    link: u32
+    ink: Ink
+    f: Sized
+}
+
+/// The state of line breaking, kept between paragraphs so that its buffers are reused.
+priv struct Flow {
+    word: Vec<WordPiece> = []
+    word_w: f32 = 0.0
+    pieces: Vec<Placed> = []
+    x: f32 = 0.0
+    ink_x: f32 = 0.0
+    y: f32 = 0.0
+    tail_pad: f32 = 0.0
+    last_span: u32 = NO_LINK
+    first_run: u64 = 0
+    lines: u64 = 0
+    widest: f32 = 0.0
+}
+
+/// An open quote or list while a block is laid out.
+@derive(Copy)
+priv struct Frame {
+    quote: bool
+    ordered: bool
+    tight: bool
+    /// Left edge and width of the content.
+    x: f32
+    w: f32
+    /// The top of the first leaf, when one is placed.
+    top: f32
+    has_top: bool
+    /// How deep the list is among lists of its kind: it selects the bullet.
+    level: u64
+    /// The item that waits for its marker.
+    pending: bool
+    number: u64
+    task: Task
+    items: u64
+}
+
+/// The output of the layout of one block, and the vertical cursor.
+priv struct Out {
+    lay: BlockLayout
+    y: f32 = 0.0
+    /// The margin below the last leaf, and the margins of the containers that opened after it.
+    pending: f32 = 0.0
+    carry: f32 = 0.0
+    top: bool = true
+    frames: Vec<Frame> = []
+    fl: Flow = Flow {}
+    last_y: f32 = 0.0
+    spans: Vec<syntax.Span> = []
+    breaks: Vec<u64> = []
+}
+
+@inline
+priv fn max32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline
+priv fn min32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+priv fn Out.push_run(mut o: Out, r: Run) {
+    if r.y < o.last_y { o.lay.sorted = false }
+    o.last_y = r.y
+    o.lay.runs.push(r)
+}
+
+/// Adds `text` to the layout text and a run for it. `base` is the y of the baseline.
+priv fn Out.text_run(mut o: Out, text: str, x: f32, base: f32, f: Sized, ink: Ink, m: Metrics) -> f32 {
+    let start = o.lay.text.len()
+    o.lay.text.push(text)
+    let w = m.width(f, text)
+    let asc = m.ascent(f)
+    let desc = m.descent(f)
+    let h = asc + desc + 2.0
+    o.push_run(Run { x, y: base - (asc - desc) / 2.0 - h / 2.0, w, h, start: start.to_u32(), end: o.lay.text.len().to_u32(), size: f.size, face: f.face, ink })
+    w
+}
+
+/// Starts a leaf with margin `above` and returns its top.
+priv fn Out.open(mut o: Out, above: f32) -> f32 {
+    let gap = max32(max32(o.pending, o.carry), above)
+    if o.top {
+        o.lay.above = max32(o.lay.above, gap)
+        o.top = false
+    } else {
+        o.y = o.y + gap
+    }
+    o.pending = 0.0
+    o.carry = 0.0
+    let n = o.frames.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if o.frames[i].has_top { break }
+        o.frames[i].top = o.y
+        o.frames[i].has_top = true
+    }
+    o.y
+}
+
+/// Ends a leaf of height `h` with margin `below`.
+priv fn Out.close(mut o: Out, h: f32, below: f32) {
+    o.y = o.y + h
+    o.pending = below
+}
+
+/// The left edge and the width for content at the current depth.
+priv fn Out.area(o: Out, width: f32) -> (f32, f32) {
+    let n = o.frames.len()
+    if n == 0 { (0.0, width) } else { (o.frames[n - 1].x, o.frames[n - 1].w) }
+}
+
+priv fn base_of(y: f32, line: f32, f: Sized, m: Metrics) -> f32 {
+    let asc = m.ascent(f)
+    y + (line - (asc + m.descent(f))) / 2.0 + asc
+}
+
+/// Draws the markers of the items that wait for one, on a line with baseline `base` whose
+/// box starts at `y`.
+priv fn Out.markers(mut o: Out, y: f32, base: f32, t: Theme, m: Metrics) {
+    let s = t.sizes
+    for i in 0..o.frames.len() {
+        let fr = o.frames[i]
+        if fr.quote || !fr.pending { continue }
+        o.frames[i].pending = false
+        let mid = y + s.line / 2.0
+        if !(fr.task is .None) {
+            let bx = fr.x - s.check - s.check_gap
+            let by = mid - s.check / 2.0
+            let done = fr.task is .Done
+            o.lay.decos.push(Deco { x: bx, y: by, w: s.check, h: s.check, shape: if done { .BoxDone } else { .BoxOpen }, ink: .Marker })
+            if done {
+                let f = m.font(t.faces.bold, s.check * 0.8)
+                let w = m.width(f, "✓")
+                let _ = o.text_run("✓", bx + (s.check - w) / 2.0, by + s.check * 0.82, f, .CheckMark, m)
+            }
+        } else if fr.ordered {
+            let f = m.font(t.faces.regular, s.text)
+            let label = "${fr.number}."
+            let w = m.width(f, label)
+            let _ = o.text_run(label, fr.x - w - s.text * 0.3, base, f, .Marker, m)
+        } else {
+            let d = s.text * 0.36
+            let shape: Shape = if fr.level == 0 { .Disc } else if fr.level == 1 { .Ring } else { .Square }
+            o.lay.decos.push(Deco { x: fr.x - s.text * 0.5 - d, y: mid - d / 2.0 + 0.5, w: d, h: d, shape, ink: .Marker })
+        }
+    }
+}
+
+/// The font of a span inside text with the base font of `a`.
+priv fn span_font(flags: u8, a: FlowArgs, t: Theme, m: Metrics) -> Sized {
+    if (flags & CODE) != 0 { return m.font(t.faces.mono, a.size * t.sizes.code_scale) }
+    let bold = (flags & BOLD) != 0
+    let italic = (flags & ITALIC) != 0
+    let face = if bold && italic { t.faces.bold_italic } else if bold { t.faces.bold } else if italic { t.faces.italic } else { a.face }
+    m.font(face, a.size)
+}
+
+priv fn code_pad(flags: u8, t: Theme) -> f32 {
+    if (flags & CODE) != 0 { t.sizes.code_pad_x } else { 0.0 }
+}
+
+/// Ends the current line: sets the vertical place of its runs and adds its shapes and link
+/// areas.
+priv fn finish_line(mut o: Out, a: FlowArgs, t: Theme, m: Metrics) {
+    let base_font = m.font(a.face, a.size)
+    let base = base_of(o.fl.y, a.line, base_font, m)
+    let used = o.fl.ink_x
+    if used > o.fl.widest { o.fl.widest = used }
+    let dx: f32 = match a.align {
+        .Left => 0.0
+        .Center => max32(0.0, (a.w - used) / 2.0)
+        .Right => max32(0.0, a.w - used)
+    }
+    for i in o.fl.first_run..o.lay.runs.len() {
+        let r = o.lay.runs[i]
+        let f = m.font(r.face, r.size)
+        let asc = m.ascent(f)
+        let desc = m.descent(f)
+        let h = asc + desc + 2.0
+        o.lay.runs[i].x = r.x + dx
+        o.lay.runs[i].y = base - (asc - desc) / 2.0 - h / 2.0
+        o.lay.runs[i].h = h
+    }
+    if o.lay.runs.len() > o.fl.first_run {
+        let y = o.lay.runs[o.fl.first_run].y
+        if y < o.last_y { o.lay.sorted = false }
+        o.last_y = y
+    }
+    // One shape for each group of pieces that come from one span.
+    let n = o.fl.pieces.len()
+    let i: u64 = 0
+    while i < n {
+        let p = o.fl.pieces[i]
+        let j = i + 1
+        while j < n && o.fl.pieces[j].span == p.span { j = j + 1 }
+        let last = o.fl.pieces[j - 1]
+        let pad = code_pad(p.flags, t)
+        let x0 = a.x + dx + p.x - pad
+        let w = last.x + last.w - p.x + 2.0 * pad
+        if (p.flags & CODE) != 0 {
+            let asc = m.ascent(p.f)
+            let top = base - asc - t.sizes.code_pad_y
+            o.lay.decos.push(Deco { x: x0, y: top, w, h: asc + m.descent(p.f) + 2.0 * t.sizes.code_pad_y, shape: .CodeSpan, ink: .Code })
+        }
+        if (p.flags & STRIKE) != 0 {
+            o.lay.decos.push(Deco { x: x0, y: base - p.f.size * 0.3, w, h: max32(1.0, p.f.size / 14.0), shape: .Strike, ink: p.ink })
+        }
+        if p.link != NO_LINK && p.link != EMPTY_LINK {
+            o.lay.hits.push(Hit { x: x0, y: o.fl.y, w, h: a.line, link: p.link })
+        }
+        i = j
+    }
+    o.fl.y = o.fl.y + a.line
+    o.fl.lines = o.fl.lines + 1
+    o.fl.x = 0.0
+    o.fl.ink_x = 0.0
+    o.fl.tail_pad = 0.0
+    o.fl.last_span = NO_LINK
+    o.fl.pieces.clear()
+    o.fl.first_run = o.lay.runs.len()
+}
+
+/// Puts a piece at the cursor of the current line.
+priv fn place(mut o: Out, b: Block, p: WordPiece, a: FlowArgs, t: Theme) {
+    let pad = code_pad(p.flags, t)
+    let enters = o.fl.pieces.len() == 0 || o.fl.last_span != p.span
+    if enters {
+        o.fl.x = o.fl.x + o.fl.tail_pad + pad
+        o.fl.tail_pad = 0.0
+    }
+    let x = o.fl.x
+    let start = o.lay.text.len()
+    o.lay.text.push(b.str(p.start, p.end))
+    let end = o.lay.text.len()
+    let merged = false
+    let count = o.lay.runs.len()
+    if count > o.fl.first_run {
+        let last = o.lay.runs[count - 1]
+        if last.end.to_u64() == start && last.face == p.f.face && last.size == p.f.size && last.ink == p.ink && std.f32.abs(last.x + last.w - (a.x + x)) < 0.01 {
+            o.lay.runs[count - 1].end = end.to_u32()
+            o.lay.runs[count - 1].w = last.w + p.w
+            merged = true
+        }
+    }
+    if !merged {
+        o.lay.runs.push(Run { x: a.x + x, y: 0.0, w: p.w, h: 0.0, start: start.to_u32(), end: end.to_u32(), size: p.f.size, face: p.f.face, ink: p.ink })
+    }
+    o.fl.pieces.push(Placed { x, w: p.w, span: p.span, flags: p.flags, link: p.link, ink: p.ink, f: p.f })
+    o.fl.x = x + p.w
+    o.fl.tail_pad = pad
+    o.fl.last_span = p.span
+    if !p.blank { o.fl.ink_x = o.fl.x + pad }
+}
+
+/// Places a piece that is wider than the line: as many characters on each line as fit.
+priv fn place_split(mut o: Out, b: Block, p: WordPiece, a: FlowArgs, t: Theme, m: Metrics) {
+    let text = b.bytes(p.start, p.end)
+    let n = text.len()
+    let pad = code_pad(p.flags, t)
+    let i: u64 = 0
+    while i < n {
+        let room = a.w - o.fl.x - o.fl.tail_pad - 2.0 * pad
+        let j = i
+        let w: f32 = 0.0
+        while j < n {
+            let len = std.num.min(char_len(text[j]), n - j)
+            let cw = m.char_width(p.f, text, j, len)
+            if w + cw > room && (j > i || o.fl.x > 0.0) { break }
+            w = w + cw
+            j = j + len
+        }
+        if j == i {
+            finish_line(mut o, a, t, m)
+            continue
+        }
+        place(mut o, b, WordPiece { start: p.start + i.to_u32(), end: p.start + j.to_u32(), w, ..p }, a, t)
+        i = j
+        if i < n { finish_line(mut o, a, t, m) }
+    }
+}
+
+/// Moves the pending word to the line, to the next line when it does not fit.
+priv fn flush_word(mut o: Out, b: Block, a: FlowArgs, t: Theme, m: Metrics) {
+    let n = o.fl.word.len()
+    if n == 0 { return }
+    let pads: f32 = 0.0
+    for k in 0..n { pads = max32(pads, 2.0 * code_pad(o.fl.word[k].flags, t)) }
+    if o.fl.x > 0.0 && o.fl.x + o.fl.tail_pad + o.fl.word_w + pads > a.w + 0.01 {
+        finish_line(mut o, a, t, m)
+    }
+    for k in 0..n {
+        let p = o.fl.word[k]
+        if o.fl.x + o.fl.tail_pad + p.w + 2.0 * code_pad(p.flags, t) <= a.w + 0.01 {
+            place(mut o, b, p, a, t)
+        } else {
+            place_split(mut o, b, p, a, t, m)
+        }
+    }
+    o.fl.word.clear()
+    o.fl.word_w = 0.0
+}
+
+/// Lays out the spans `first..first + count` of `b` as wrapped lines in the area of `a`.
+/// Returns the height. The width of the widest line is in `o.fl.widest`.
+priv fn flow(mut o: Out, b: Block, first: u32, count: u32, a: FlowArgs, t: Theme, m: Metrics) -> f32 {
+    o.fl.word.clear()
+    o.fl.word_w = 0.0
+    o.fl.pieces.clear()
+    o.fl.x = 0.0
+    o.fl.ink_x = 0.0
+    o.fl.y = a.y
+    o.fl.tail_pad = 0.0
+    o.fl.last_span = NO_LINK
+    o.fl.first_run = o.lay.runs.len()
+    o.fl.lines = 0
+    o.fl.widest = 0.0
+    let spans = b.spans()
+    let end = std.num.min((first + count).to_u64(), spans.len())
+    for si in first.to_u64()..end {
+        let s = spans[si]
+        if (s.flags & BREAK) != 0 {
+            flush_word(mut o, b, a, t, m)
+            finish_line(mut o, a, t, m)
+            continue
+        }
+        let f = span_font(s.flags, a, t, m)
+        let ink: Ink = if s.link != NO_LINK { .Link } else if (s.flags & CODE) != 0 { .Code } else { a.ink }
+        let text = b.bytes(s.start, s.end)
+        let n = text.len()
+        let i: u64 = 0
+        while i < n {
+            if text[i] == ' ' {
+                flush_word(mut o, b, a, t, m)
+                let j = i
+                while j < n && text[j] == ' ' { j = j + 1 }
+                // A space at the start of a line is not drawn, except in inline code.
+                if o.fl.x > 0.0 || (s.flags & CODE) != 0 {
+                    let w = m.char_width(f, text, i, 1) * (j - i).to_f32()
+                    place(mut o, b, WordPiece { span: si.to_u32(), start: s.start + i.to_u32(), end: s.start + j.to_u32(), w, f, flags: s.flags, link: s.link, ink, blank: true }, a, t)
+                }
+                i = j
+                continue
+            }
+            let j = i
+            let w: f32 = 0.0
+            let wide = false
+            while j < n && text[j] != ' ' {
+                let len = std.num.min(char_len(text[j]), n - j)
+                if len >= 3 && is_wide(char_at(text, j)) {
+                    // A line can break before and after a wide character.
+                    if j == i {
+                        w = m.char_width(f, text, j, len)
+                        j = j + len
+                    }
+                    wide = true
+                    break
+                }
+                w = w + m.char_width(f, text, j, len)
+                j = j + len
+            }
+            o.fl.word.push(WordPiece { span: si.to_u32(), start: s.start + i.to_u32(), end: s.start + j.to_u32(), w, f, flags: s.flags, link: s.link, ink, blank: false })
+            o.fl.word_w = o.fl.word_w + w
+            if wide { flush_word(mut o, b, a, t, m) }
+            i = j
+        }
+    }
+    flush_word(mut o, b, a, t, m)
+    if o.fl.pieces.len() > 0 || o.fl.lines == 0 { finish_line(mut o, a, t, m) }
+    o.fl.y - a.y
+}
+
+/// The width of the spans on one line, and the width of their widest word.
+priv fn span_widths(b: Block, first: u32, count: u32, a: FlowArgs, t: Theme, m: Metrics) -> (f32, f32) {
+    let spans = b.spans()
+    let end = std.num.min((first + count).to_u64(), spans.len())
+    let widest: f32 = 0.0
+    let line: f32 = 0.0
+    let word: f32 = 0.0
+    let longest: f32 = 0.0
+    for si in first.to_u64()..end {
+        let s = spans[si]
+        if (s.flags & BREAK) != 0 {
+            widest = max32(widest, line)
+            longest = max32(longest, word)
+            line = 0.0
+            word = 0.0
+            continue
+        }
+        let f = span_font(s.flags, a, t, m)
+        let pad = 2.0 * code_pad(s.flags, t)
+        let text = b.bytes(s.start, s.end)
+        let n = text.len()
+        let i: u64 = 0
+        line = line + pad
+        word = word + pad
+        while i < n {
+            let len = std.num.min(char_len(text[i]), n - i)
+            let cw = m.char_width(f, text, i, len)
+            line = line + cw
+            if text[i] == ' ' {
+                longest = max32(longest, word)
+                word = 0.0
+            } else {
+                word = word + cw
+            }
+            i = i + len
+        }
+    }
+    (max32(widest, line), max32(longest, word))
+}
+
+priv fn layout_para(mut o: Out, b: Block, first: u32, count: u32, tight: bool, width: f32, t: Theme, m: Metrics) {
+    if count == 0 { return }
+    let s = t.sizes
+    let gap = if tight { 0.0 } else { s.block_gap }
+    let y = o.open(gap)
+    let (x, w) = o.area(width)
+    let face = t.faces.regular
+    o.markers(y, base_of(y, s.line, m.font(face, s.text), m), t, m)
+    let h = flow(mut o, b, first, count, FlowArgs { x, y, w, size: s.text, line: s.line, face, ink: .Text }, t, m)
+    o.close(h, gap)
+}
+
+priv fn layout_heading(mut o: Out, b: Block, level: u8, first: u32, count: u32, width: f32, t: Theme, m: Metrics) {
+    let s = t.sizes
+    let size = s.heading(level.to_u64())
+    let line = size * s.heading_line
+    let y = o.open(s.heading_above)
+    let (x, w) = o.area(width)
+    let face = t.faces.semibold
+    o.markers(y, base_of(y, line, m.font(face, size), m), t, m)
+    let ink: Ink = if level >= 6 { .Muted } else { .Heading }
+    let h = flow(mut o, b, first, count, FlowArgs { x, y, w, size, line, face, ink }, t, m)
+    o.close(h, s.heading_below)
+}
+
+priv fn layout_rule(mut o: Out, width: f32, t: Theme, m: Metrics) {
+    let s = t.sizes
+    let y = o.open(s.block_gap)
+    let (x, w) = o.area(width)
+    o.markers(y - s.line / 2.0, y + s.text * 0.35, t, m)
+    o.lay.decos.push(Deco { x, y, w, h: s.rule, shape: .Rule, ink: .Text })
+    o.close(s.rule, s.block_gap)
+}
+
+/// Finds where the rows of one code line end, as byte offsets in `breaks`. A row breaks after
+/// the last white space that fits, or in the middle of a word when the row has no white space.
+priv fn code_breaks(line: [u8], inner: f32, f: Sized, space: f32, tab: u64, m: Metrics, mut breaks: Vec<u64>) {
+    breaks.clear()
+    let len = line.len()
+    let i: u64 = 0
+    let row_start: u64 = 0
+    let row_x: f32 = 0.0
+    let col: u64 = 0
+    // The end of the last white space of the row, when the row has text after it.
+    let soft: u64 = 0
+    while i < len {
+        let c = line[i]
+        let clen = std.num.min(char_len(c), len - i)
+        let cw = if c == '\t' { (tab - col % tab).to_f32() * space } else { m.char_width(f, line, i, clen) }
+        let blank = c == ' ' || c == '\t'
+        if row_x + cw > inner + 0.01 && i > row_start && !blank {
+            let at = if soft > row_start { soft } else { i }
+            breaks.push(at)
+            row_start = at
+            row_x = 0.0
+            col = 0
+            soft = 0
+            i = at
+            continue
+        }
+        col = if c == '\t' { col + (tab - col % tab) } else { col + 1 }
+        row_x = row_x + cw
+        i = i + clen
+        if blank { soft = i }
+    }
+}
+
+/// Lays out the lines of `code` from `from` as rows that wrap at `inner` points. Complete
+/// lines move the resume point forward. Returns the bottom of the last row.
+priv fn code_rows(mut o: Out, code: str, from: u64, x: f32, inner: f32, y0: f32, lexer0: syntax.Lexer, t: Theme, m: Metrics) -> f32 {
+    let s = t.sizes
+    let f = m.font(t.faces.mono, s.block_text)
+    let bytes: [u8] = code
+    let n = bytes.len()
+    let space = m.char_width(f, " ", 0, 1)
+    let tab = if s.tab_columns > 0 { s.tab_columns } else { 4 }
+    let asc = m.ascent(f)
+    let desc = m.descent(f)
+    let rh = asc + desc + 2.0
+    let lexer = lexer0
+    let y = y0
+    let at = from
+    let spans = std.mem.replace(mut o.spans, [])
+    let breaks = std.mem.replace(mut o.breaks, [])
+    while at < n {
+        let end = std.bytes.find_byte(bytes, at, n, '\n')
+        let line: view str = code[at..end]
+        let lb: [u8] = line
+        let len = lb.len()
+        // The last line without a line break goes to the tail text when layout can resume.
+        let in_tail = end == n && o.lay.resume.on
+        let text_len = o.lay.text.len()
+        syntax.lex_line(mut lexer, line, mut spans)
+        code_breaks(lb, inner, f, space, tab, m, mut breaks)
+        let ry = base_of(y, s.block_line, f, m) - (asc - desc) / 2.0 - rh / 2.0
+        let row_x: f32 = 0.0
+        let col: u64 = 0
+        let i: u64 = 0
+        let si: u64 = 0
+        let bi: u64 = 0
+        let open = false
+        let run_x: f32 = 0.0
+        let run_ink: Ink = .Block
+        let run_start: u64 = 0
+        while i < len {
+            if bi < breaks.len() && breaks[bi] == i {
+                // The next row starts here.
+                if open {
+                    let run_end = if in_tail { text_len + o.lay.tail.len() } else { o.lay.text.len() }
+                    o.lay.runs.push(Run { x: x + run_x, y: ry, w: row_x - run_x, h: rh, start: run_start.to_u32(), end: run_end.to_u32(), size: f.size, face: f.face, ink: run_ink })
+                    open = false
+                }
+                bi = bi + 1
+                y = y + s.block_line
+                ry = base_of(y, s.block_line, f, m) - (asc - desc) / 2.0 - rh / 2.0
+                row_x = 0.0
+                col = 0
+            }
+            while si < spans.len() && spans[si].end <= i { si = si + 1 }
+            let tone: syntax.Tone = if si < spans.len() && spans[si].start <= i { spans[si].tone } else { .Plain }
+            let ink: Ink = if tone is .Plain | .Space { .Block } else { .Syntax { tone } }
+            let c = lb[i]
+            let clen = std.num.min(char_len(c), len - i)
+            let blank = c == ' ' || c == '\t'
+            let cw = if c == '\t' { (tab - col % tab).to_f32() * space } else { m.char_width(f, lb, i, clen) }
+            // White space joins the run before it, so that a line of one color is one run.
+            if open && !blank && ink != run_ink {
+                let run_end = if in_tail { text_len + o.lay.tail.len() } else { o.lay.text.len() }
+                o.lay.runs.push(Run { x: x + run_x, y: ry, w: row_x - run_x, h: rh, start: run_start.to_u32(), end: run_end.to_u32(), size: f.size, face: f.face, ink: run_ink })
+                open = false
+            }
+            if !open && !blank {
+                open = true
+                run_x = row_x
+                run_ink = ink
+                run_start = if in_tail { text_len + o.lay.tail.len() } else { o.lay.text.len() }
+            }
+            if open {
+                if c == '\t' {
+                    for _ in 0..tab - col % tab {
+                        if in_tail { o.lay.tail.push(" ") } else { o.lay.text.push(" ") }
+                    }
+                } else if in_tail {
+                    o.lay.tail.push(line[i..i + clen])
+                } else {
+                    o.lay.text.push(line[i..i + clen])
+                }
+            }
+            col = if c == '\t' { col + (tab - col % tab) } else { col + 1 }
+            row_x = row_x + cw
+            i = i + clen
+        }
+        if open {
+            let run_end = if in_tail { text_len + o.lay.tail.len() } else { o.lay.text.len() }
+            o.lay.runs.push(Run { x: x + run_x, y: ry, w: row_x - run_x, h: rh, start: run_start.to_u32(), end: run_end.to_u32(), size: f.size, face: f.face, ink: run_ink })
+        }
+        y = y + s.block_line
+        at = end + 1
+        if end < n {
+            o.lay.resume.lexer = lexer
+            o.lay.resume.done = at
+            o.lay.resume.y = y
+            o.lay.resume.runs = o.lay.runs.len()
+        }
+    }
+    o.spans = move spans
+    o.breaks = move breaks
+    y
+}
+
+priv fn layout_code(mut o: Out, b: Block, node: u32, lang: (u32, u32), text: (u32, u32), width: f32, t: Theme, m: Metrics, resume: bool) {
+    let s = t.sizes
+    let code = b.str(text.0, text.1)
+    let top: f32 = 0.0
+    let x: f32 = 0.0
+    let w: f32 = width
+    let y: f32 = 0.0
+    let from: u64 = 0
+    let lexer = syntax.start(b.str(lang.0, lang.1))
+    if resume {
+        // Continue after the complete lines of the last layout.
+        let r = o.lay.resume
+        top = r.top
+        o.lay.runs.truncate(r.runs)
+        std.text.clear(mut o.lay.tail)
+        y = r.y
+        from = r.done
+        lexer = r.lexer
+        o.lay.decos.clear()
+        o.top = false
+        o.y = top
+    } else {
+        top = o.open(s.block_gap)
+        let area = o.area(width)
+        x = area.0
+        w = area.1
+        o.markers(top, base_of(top, s.line, m.font(t.faces.regular, s.text), m), t, m)
+        // The header: the language at the left, the copy button at the right.
+        let lf = m.font(t.faces.mono, s.label_text)
+        let label = b.str(lang.0, lang.1)
+        let mid = top + s.header_height - s.button_height / 2.0
+        let label_base = mid + (m.ascent(lf) - m.descent(lf)) / 2.0
+        if label.len() > 0 {
+            let _ = o.text_run(label, x + s.header_pad_left, label_base, lf, .Label, m)
+        } else {
+            let _ = o.text_run("text", x + s.header_pad_left, label_base, lf, .Label, m)
+        }
+        o.lay.buttons.push(Button { right: x + w - s.header_pad_right, y: top + s.header_height - s.button_height, node })
+        y = top + s.header_height + s.block_pad_y
+        o.lay.resume = CodeResume { on: o.frames.len() == 0 && b.nodes.len() == 1, lexer, done: 0, y, runs: o.lay.runs.len(), top, width }
+    }
+    let inner = max32(w - 2.0 * s.block_pad_x, s.block_text * 4.0)
+    let bottom = code_rows(mut o, code, from, x + s.block_pad_x, inner, y, lexer, t, m) + s.block_pad_y
+    o.lay.decos.push(Deco { x, y: top, w, h: bottom - top, shape: .CodeBlock, ink: .Block })
+    o.y = top
+    o.close(bottom - top, s.block_gap)
+}
+
+priv fn layout_table(mut o: Out, b: Block, cells: u32, cols: u32, rows: u32, aligns: u32, width: f32, t: Theme, m: Metrics) {
+    let s = t.sizes
+    let nc = cols.to_u64()
+    let nr = rows.to_u64()
+    if nc == 0 || nr == 0 { return }
+    let top = o.open(s.block_gap)
+    let (x, w) = o.area(width)
+    o.markers(top, base_of(top + s.head_pad_y, s.line, m.font(t.faces.regular, s.text), m), t, m)
+    // The widest content and the widest word of each column.
+    let widest: Vec<f32> = Vec.filled<f32>(nc, 0.0)
+    let narrow: Vec<f32> = Vec.filled<f32>(nc, 0.0)
+    for r in 0..nr {
+        let face = if r == 0 { t.faces.semibold } else { t.faces.regular }
+        let a = FlowArgs { x: 0.0, y: 0.0, w: 0.0, size: s.table_text, line: s.line, face, ink: .Text }
+        for c in 0..nc {
+            let cell = b.cell(cells.to_u64() + r * nc + c)
+            let (full, word) = span_widths(b, cell.0, cell.1, a, t, m)
+            widest[c] = max32(widest[c], min32(full, s.cell_max))
+            narrow[c] = max32(narrow[c], min32(word, s.cell_max))
+        }
+    }
+    let sum_wide: f32 = 0.0
+    let sum_narrow: f32 = 0.0
+    let pads: f32 = 0.0
+    for c in 0..nc {
+        let left = if c == 0 { 0.0 } else { s.cell_pad_x }
+        let right = if c + 1 == nc { s.table_text * 0.4 } else { s.cell_pad_x }
+        widest[c] = max32(widest[c], 1.0) + left + right
+        narrow[c] = min32(max32(narrow[c], 1.0) + left + right, widest[c])
+        sum_wide = sum_wide + widest[c]
+        sum_narrow = sum_narrow + narrow[c]
+        pads = pads + left + right
+    }
+    let widths: Vec<f32> = Vec.filled<f32>(nc, 0.0)
+    for c in 0..nc {
+        widths[c] = if sum_wide <= w {
+            // The table takes the whole width: share what is left by content width.
+            widest[c] + (w - sum_wide) * widest[c] / sum_wide
+        } else if sum_narrow <= w && sum_wide > sum_narrow {
+            narrow[c] + (w - sum_narrow) * (widest[c] - narrow[c]) / (sum_wide - sum_narrow)
+        } else {
+            w * narrow[c] / max32(sum_narrow, 1.0)
+        }
+    }
+    let y = top
+    for r in 0..nr {
+        let face = if r == 0 { t.faces.semibold } else { t.faces.regular }
+        let ink: Ink = if r == 0 { .Heading } else { .Text }
+        let pad_y = if r == 0 { s.head_pad_y } else { s.cell_pad_y }
+        let cx = x
+        let tall: f32 = s.line
+        for c in 0..nc {
+            let left = if c == 0 { 0.0 } else { s.cell_pad_x }
+            let right = if c + 1 == nc { s.table_text * 0.4 } else { s.cell_pad_x }
+            let cell = b.cell(cells.to_u64() + r * nc + c)
+            let cw = max32(widths[c] - left - right, s.table_text)
+            let a = FlowArgs { x: cx + left, y: y + pad_y, w: cw, size: s.table_text, line: s.line, face, ink, align: b.align(aligns.to_u64() + c) }
+            tall = max32(tall, flow(mut o, b, cell.0, cell.1, a, t, m))
+            cx = cx + widths[c]
+        }
+        y = y + tall + 2.0 * pad_y
+        o.lay.decos.push(Deco { x, y, w, h: s.table_line, shape: .TableLine, ink: .Text })
+        y = y + s.table_line
+    }
+    o.lay.sorted = false
+    o.close(y - top, s.block_gap)
+}
+
+/// The largest item number of the list whose `List` node is at `at`.
+priv fn widest_number(nodes: [Node], at: u64) -> u64 {
+    let depth: u64 = 0
+    let most: u64 = 0
+    for i in at + 1..nodes.len() {
+        match nodes[i] {
+            .List { .. } => depth = depth + 1
+            .EndList => {
+                if depth == 0 { break }
+                depth = depth - 1
+            }
+            .Item { number, .. } => {
+                if depth == 0 && number > most { most = number }
+            }
+            _ => {}
+        }
+    }
+    most
+}
+
+/// The narrowest content that a container still indents for.
+priv const MIN_AREA: f32 = 96.0
+
+priv fn open_frame(mut o: Out, nodes: [Node], at: u64, node: Node, width: f32, t: Theme, m: Metrics) {
+    let s = t.sizes
+    let (x, w) = o.area(width)
+    let level: u64 = 0
+    for fr in o.frames {
+        if !fr.quote && (fr.ordered == (node is .List { ordered: true, .. })) { level = level + 1 }
+    }
+    let indent: f32 = match node {
+        .Quote => s.quote_bar + s.quote_pad
+        .List { ordered, .. } => {
+            if ordered {
+                let f = m.font(t.faces.regular, s.text)
+                max32(s.list_indent, m.width(f, "${widest_number(nodes, at)}.") + s.text * 0.6)
+            } else {
+                s.list_indent
+            }
+        }
+        _ => 0.0
+    }
+    // Deep nesting stops to indent when the content gets too narrow.
+    let step = if w - indent >= MIN_AREA { indent } else { 0.0 }
+    let quote = node is .Quote
+    let (ordered, tight) = match node {
+        .List { ordered, tight } => (ordered, tight)
+        _ => (false, false)
+    }
+    o.carry = max32(o.carry, s.block_gap)
+    o.frames.push(Frame { quote, ordered, tight, x: x + step, w: w - step, top: 0.0, has_top: false, level, pending: false, number: 0, task: .None, items: 0 })
+}
+
+priv fn close_frame(mut o: Out, t: Theme) {
+    let s = t.sizes
+    let n = o.frames.len()
+    if n == 0 { return }
+    let fr = o.frames[n - 1]
+    o.frames.truncate(n - 1)
+    if fr.quote && fr.has_top {
+        o.lay.decos.push(Deco { x: fr.x - s.quote_bar - s.quote_pad, y: fr.top, w: s.quote_bar, h: o.y - fr.top, shape: .QuoteBar, ink: .Text })
+    }
+    o.pending = max32(o.pending, s.block_gap)
+}
+
+/// Lays out `b` for `width`. With `resume` true the block is one code block that grew, and
+/// `b.laid` holds the layout of its first lines.
+priv fn layout_nodes(mut o: Out, b: Block, width: f32, t: Theme, m: Metrics, resume: bool) {
+    let s = t.sizes
+    let nodes = b.nodes()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Quote => open_frame(mut o, nodes, i, nodes[i], width, t, m)
+            .List { .. } => open_frame(mut o, nodes, i, nodes[i], width, t, m)
+            .EndQuote | .EndList => close_frame(mut o, t)
+            .Item { number, task } => {
+                let n = o.frames.len()
+                if n > 0 {
+                    if o.frames[n - 1].items > 0 { o.carry = max32(o.carry, s.item_gap) }
+                    o.frames[n - 1].items = o.frames[n - 1].items + 1
+                    o.frames[n - 1].pending = true
+                    o.frames[n - 1].number = number
+                    o.frames[n - 1].task = task
+                }
+            }
+            .EndItem => {
+                let n = o.frames.len()
+                if n > 0 && o.frames[n - 1].pending {
+                    // An item without content still shows its marker on a line of its own.
+                    let y = o.open(0.0)
+                    o.markers(y, base_of(y, s.line, m.font(t.faces.regular, s.text), m), t, m)
+                    o.close(s.line, 0.0)
+                }
+            }
+            .Para { first, count, tight } => layout_para(mut o, b, first, count, tight, width, t, m)
+            .Heading { level, first, count } => layout_heading(mut o, b, level, first, count, width, t, m)
+            .Code { lang, lang_end, start, end } => layout_code(mut o, b, i.to_u32(), (lang, lang_end), (start, end), width, t, m, resume)
+            .Rule => layout_rule(mut o, width, t, m)
+            .Table { cells, cols, rows, aligns } => layout_table(mut o, b, cells, cols, rows, aligns, width, t, m)
+        }
+    }
+    while o.frames.len() > 0 { close_frame(mut o, t) }
+}
+
+/// True when `b` is one code block at the top level that continues the code block `old`:
+/// same language, and the lines that `old` laid out are still the first lines.
+priv fn continues(b: Block, old: Block, width: f32) -> bool {
+    let r = old.laid.resume
+    if !r.on || !old.laid.valid || r.width != width || r.done == 0 { return false }
+    if b.nodes.len() != 1 || old.nodes.len() != 1 { return false }
+    if b.nodes[0] is .Code { lang, lang_end, start, end } {
+        if old.nodes[0] is .Code { lang: old_lang, lang_end: old_lang_end, start: old_start, end: old_end } {
+            let done = r.done.to_u32()
+            if end - start < done || old_end - old_start < done { return false }
+            return b.bytes(lang, lang_end) == old.bytes(old_lang, old_lang_end)
+                && b.bytes(start, start + done) == old.bytes(old_start, old_start + done)
+        }
+    }
+    false
+}
+
+/// Lays out one block for `width`.
+pub fn layout_block(mut b: Block, width: f32, t: Theme, m: Metrics) {
+    let resume = b.prev.len() > 0 && continues(b, b.prev[0], width)
+    let lay = if resume {
+        let old = b.prev.pop() ?? Block.new(0)
+        let Block { laid, .. } = move old
+        move laid
+    } else {
+        BlockLayout.empty()
+    }
+    b.prev.clear()
+    let above = lay.above
+    let o = Out { lay: move lay }
+    if !resume { o.lay.resume = CodeResume.none() }
+    layout_nodes(mut o, b, width, t, m, resume)
+    let Out { lay: done, y, pending, .. } = move o
+    b.laid = move done
+    b.laid.h = y
+    b.laid.below = pending
+    if resume { b.laid.above = above }
+    b.laid.valid = true
+}

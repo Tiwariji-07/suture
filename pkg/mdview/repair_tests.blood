@@ -1,0 +1,101 @@
+namespace suture.mdview
+
+priv fn fixed(text: str) -> str {
+    let fix = fix_inline(text)
+    let out = text[0..fix.keep].clone()
+    out.push(fix.suffix)
+    out
+}
+
+test "fix_inline leaves finished text alone" {
+    assert fixed("plain text") == "plain text"
+    assert fixed("a **bold** word") == "a **bold** word"
+    assert fixed("a `code` word") == "a `code` word"
+    assert fixed("a [link](http://x.y) word") == "a [link](http://x.y) word"
+    assert fixed("snake_case_name and 2 * 3 * 4") == "snake_case_name and 2 * 3 * 4"
+    assert fixed("ends with space ") == "ends with space "
+}
+
+test "fix_inline closes open emphasis" {
+    assert fixed("tail **open") == "tail **open**"
+    assert fixed("tail *open") == "tail *open*"
+    assert fixed("tail __open") == "tail __open__"
+    assert fixed("tail ~~gone") == "tail ~~gone~~"
+    assert fixed("**bold and *both") == "**bold and *both***"
+    assert fixed("**bold and _both") == "**bold and _both_**"
+    assert fixed("**open with space ") == "**open with space**"
+}
+
+test "fix_inline holds back a marker that can still grow" {
+    assert fixed("tail **") == "tail "
+    assert fixed("tail *") == "tail "
+    assert fixed("**bold*") == "**bold**"
+    assert fixed("**bold**") == "**bold**"
+    assert fixed("a `") == "a "
+    assert fixed("a `code`") == "a `code`"
+    assert fixed("line\\") == "line"
+    assert fixed("a &am") == "a "
+    assert fixed("a &amp; b") == "a &amp; b"
+}
+
+test "fix_inline closes an open code span" {
+    assert fixed("run `npm inst") == "run `npm inst`"
+    assert fixed("**run `npm inst") == "**run `npm inst`**"
+    assert fixed("a ``co`de") == "a ``co`de``"
+    assert fixed("in code `a * b") == "in code `a * b`"
+}
+
+test "fix_inline finishes half a link" {
+    assert fixed("see [the docs") == "see [the docs]()"
+    assert fixed("see [the docs]") == "see [the docs]()"
+    assert fixed("see [the docs](") == "see [the docs]()"
+    assert fixed("see [the docs](https://exa") == "see [the docs]()"
+    assert fixed("see [the **docs") == "see [the **docs**]()"
+    assert fixed("**see [the docs](https://exa") == "**see [the docs]()**"
+    assert fixed("see [") == "see "
+    assert fixed("image ![") == "image "
+    assert fixed("not a link [1] here") == "not a link [1] here"
+    assert fixed("call f(a[0]) now") == "call f(a[0]) now"
+}
+
+test "fix_inline hides a task box that is not complete" {
+    assert fixed("[") == ""
+    assert fixed("[ ") == ""
+    assert fixed("[x") == ""
+    assert fixed("[x]") == ""
+    assert fixed("[link") == "[link]()"
+}
+
+test "withheld holds back a line that can still become a marker" {
+    assert withheld("text\n-") == 1
+    assert withheld("text\n- ") == 2
+    assert withheld("text\n--") == 2
+    assert withheld("text\n===") == 3
+    assert withheld("text\n1") == 1
+    assert withheld("text\n12.") == 3
+    assert withheld("code\n``") == 2
+    assert withheld("##") == 2
+    assert withheld("> ") == 2
+    assert withheld("> -") == 3
+    assert withheld("text\n- a") == 0
+    assert withheld("text\n1. a") == 0
+    assert withheld("text\n2024 was") == 0
+    assert withheld("text\n-\n") == 0
+    assert withheld("") == 0
+    assert withheld("# T") == 0
+    assert withheld("1234567890") == 0
+}
+
+test "fix_table adds the delimiter row" {
+    let cells: Vec<md.Span> = []
+    let .Some(a) = fix_table("| a | b |", mut cells) else { assert false; return }
+    assert a.keep == 9
+    assert a.suffix == "\n|---|---|"
+    let .Some(b) = fix_table("| a | b |\n|--", mut cells) else { assert false; return }
+    assert b.keep == 9
+    assert b.suffix == "\n|---|---|"
+    let .Some(c) = fix_table("| a | **b", mut cells) else { assert false; return }
+    assert c.suffix == "**\n|---|---|"
+    assert fix_table("no pipe", mut cells) is .None
+    assert fix_table("| a | b |\nnot a row", mut cells) is .None
+}

@@ -1,0 +1,368 @@
+/// The document: Markdown text that grows, its parsed blocks and their layout. The caller keeps
+/// one `Document` for each message and calls `append` for each delta. Only the blocks at the
+/// end that can still change are parsed and laid out again.
+namespace suture.mdview
+
+/// A Markdown text and its blocks.
+pub struct Document {
+    priv src: str
+    priv blocks: Vec<Block>
+    /// `blocks[0..stable]` are final: text that arrives later cannot change them.
+    priv stable: u64
+    /// The source offset of the line where `blocks[stable]` starts.
+    priv tail_at: u64
+    priv streaming: bool
+    priv rev: u64
+    priv stream: md.EventStream
+    /// The top of each block in the document, with the gap above it, and the total height.
+    priv tops: Vec<f32>
+    priv height: f32
+    /// The width, sizes and faces of the current layout.
+    priv width: f32
+    priv sizes: Sizes
+    priv faces: Faces
+    /// The first block whose layout is not current.
+    priv dirty: u64
+}
+
+/// An empty document that expects streamed text.
+pub fn Document.new() -> Document {
+    Document {
+        src: "", blocks: [], stable: 0, tail_at: 0, streaming: true, rev: 0,
+        stream: md.EventStream.new(md.Flavor.Gfm),
+        tops: [], height: 0.0, width: 0.0, sizes: Sizes {}, faces: Faces {}, dirty: 0,
+    }
+}
+
+/// A document for a complete text.
+pub fn Document.from_text(text: str) -> Document {
+    let d = Document.new()
+    d.streaming = false
+    d.src.push(text)
+    d.reparse()
+    d
+}
+
+/// Adds `delta` to the end of the text.
+pub fn Document.append(mut d: Document, delta: str) {
+    if delta.len() == 0 { return }
+    d.streaming = true
+    d.src.push(delta)
+    d.reparse()
+}
+
+/// Replaces the text. When `text` starts with the text so far, only the new end is parsed, so
+/// a caller that gets the whole reply again with each delta can pass it as it is.
+pub fn Document.set_text(mut d: Document, text: str) {
+    let have = d.src.len()
+    if text.len() >= have && text.is_char_boundary(have) && text[0..have] == d.src {
+        d.append(text[have..])
+        return
+    }
+    d.src = ""
+    d.blocks.clear()
+    d.stable = 0
+    d.tail_at = 0
+    d.tops.clear()
+    d.height = 0.0
+    d.dirty = 0
+    d.src.push(text)
+    d.reparse()
+}
+
+/// Tells the document that the text is complete. Markup that is still open now shows as the
+/// text that it is.
+pub fn Document.finish(mut d: Document) {
+    if !d.streaming { return }
+    d.streaming = false
+    d.reparse()
+}
+
+/// The text so far.
+pub fn Document.text(d: Document) -> view str { d.src }
+
+/// True until `finish`.
+pub fn Document.is_streaming(d: Document) -> bool { d.streaming }
+
+/// A number that changes with each change of the text or of the layout.
+pub fn Document.rev(d: Document) -> u64 { d.rev }
+
+/// The top-level blocks.
+pub fn Document.blocks(d: Document) -> [Block] { d.blocks.view_of() }
+
+/// How many blocks at the start are final.
+pub fn Document.stable_blocks(d: Document) -> u64 { d.stable }
+
+/// The height of the laid out document in points.
+pub fn Document.height(d: Document) -> f32 { d.height }
+
+/// The width of the current layout in points.
+pub fn Document.width(d: Document) -> f32 { d.width }
+
+/// The top of block `ix` in the document, including the gap above the block.
+pub fn Document.top(d: Document, ix: u64) -> f32 {
+    if ix < d.tops.len() { d.tops[ix] } else { d.height }
+}
+
+/// Lays out the blocks for `width` points with the fonts of `theme`. Call it after the text
+/// changes and when the width or the theme changes, and before the document is drawn. A block
+/// that did not change keeps its layout, so a call after `append` costs the last block only.
+pub fn Document.layout(mut d: Document, width: f32, theme: Theme, metrics: Metrics) {
+    let w: f32 = if std.f32.is_finite(width) && width > 32.0 { if width > 100000.0 { 100000.0 } else { width } } else { 32.0 }
+    if w != d.width || !(theme.sizes == d.sizes) || !(theme.faces == d.faces) {
+        d.width = w
+        d.sizes = theme.sizes.clone()
+        d.faces = theme.faces
+        d.dirty = 0
+        for i in 0..d.blocks.len() { d.blocks[i].laid.valid = false }
+    }
+    let n = d.blocks.len()
+    if d.dirty >= n && d.tops.len() == n { return }
+    let from = std.num.min(d.dirty, d.tops.len())
+    for i in from..n {
+        if !d.blocks[i].laid.valid { layout_block(mut d.blocks[i], w, theme, metrics) }
+    }
+    d.tops.truncate(from)
+    let y: f32 = 0.0
+    let below: f32 = 0.0
+    if from > 0 {
+        y = d.tops[from - 1] + d.blocks[from - 1].laid.h
+        below = d.blocks[from - 1].laid.below
+    }
+    for i in from..n {
+        // The first block has no margin above it. Between two blocks the larger margin counts.
+        let gap = if i == 0 { 0.0 } else if below > d.blocks[i].laid.above { below } else { d.blocks[i].laid.above }
+        y = y + gap
+        d.tops.push(y)
+        y = y + d.blocks[i].laid.h
+        below = d.blocks[i].laid.below
+    }
+    d.height = y
+    d.dirty = n
+    d.rev = d.rev + 1
+}
+
+/// The layout of block `ix`.
+pub fn Document.block_layout(d: Document, ix: u64) -> view BlockLayout {
+    d.blocks[ix].laid
+}
+
+/// A short text form of the blocks, one node on each line.
+pub fn Document.dump(d: Document) -> str {
+    let out = ""
+    for b in d.blocks { b.dump(mut out) }
+    out
+}
+
+/// The text of code block `id`, as the "copy code" message names it, without the last line
+/// break. Empty when there is no such block.
+pub fn Document.code(d: Document, id: u64) -> str {
+    let block = id >> 20
+    let node = id & 0xfffff
+    if block >= d.blocks.len() { return "" }
+    let b = d.blocks[block]
+    if node >= b.nodes().len() { return "" }
+    if b.nodes()[node] is .Code { start, end, .. } {
+        let bytes = b.bytes(start, end)
+        let n = bytes.len()
+        let cut = if n > 0 && bytes[n - 1] == '\n' { n - 1 } else { n }
+        return std.text.from_utf8_lossy(bytes[0..cut])
+    }
+    ""
+}
+
+/// The id of the code block at `node` of block `block`.
+pub fn code_id(block: u64, node: u64) -> u64 { (block << 20) | (node & 0xfffff) }
+
+/// The offset of the start of the line that holds `at`.
+priv fn line_start(src: [u8], at: u64) -> u64 {
+    let i = std.num.min(at, src.len())
+    while i > 0 && src[i - 1] != '\n' { i = i - 1 }
+    i
+}
+
+/// Maps a fix of a span of batch text to a fix of the parsed text.
+priv fn to_source(batch: md.Batch, span: md.Span, fix: Fix, content_end: u64) -> Option<Fix> {
+    let len = span.len()
+    if fix.keep >= len && fix.suffix.len() == 0 { return .None }
+    let keep = if fix.keep >= len { content_end } else {
+        batch.source_span(md.Span { start: span.start + fix.keep, end: span.end }).start
+    }
+    .Some(Fix { keep, suffix: fix.suffix.clone() })
+}
+
+/// Looks for an unfinished construct in the last leaf of `batch`. `content_end` is the end of
+/// the parsed text without the white space at its end, and `breaks` counts the line breaks in
+/// that white space.
+priv fn probe_fix(batch: md.Batch, content_end: u64, breaks: u64, mut cells: Vec<md.Span>) -> Option<Fix> {
+    let events = batch.events
+    let n = events.len()
+    let at = n
+    while at > 0 && (events[at - 1] is .EndItem | .EndList { .. } | .EndQuote { .. }) { at = at - 1 }
+    if at == 0 { return .None }
+    let i = at - 1
+    if batch.sources[i].end < content_end { return .None }
+    match events[i] {
+        .Para { text, .. } => {
+            // A blank line closes a paragraph.
+            if breaks > 1 { return .None }
+            let bytes = text.slice(batch.text)
+            if n == 1 {
+                if fix_table(bytes, mut cells) is .Some(fix) { return to_source(batch, text, fix, content_end) }
+            }
+            to_source(batch, text, fix_inline(bytes), content_end)
+        }
+        .Heading { text, .. } => {
+            if breaks > 0 { return .None }
+            to_source(batch, text, fix_inline(text.slice(batch.text)), content_end)
+        }
+        .Table { text, .. } => {
+            if breaks > 0 { return .None }
+            // The last cell of the last row.
+            let bytes = text.slice(batch.text)
+            let end = bytes.len()
+            while end > 0 && bytes[end - 1] == '\n' { end = end - 1 }
+            let start = end
+            while start > 0 && bytes[start - 1] != '\n' && !(bytes[start - 1] == '|' && (start < 2 || bytes[start - 2] != '\\')) { start = start - 1 }
+            let cell = md.Span { start: text.start + start, end: text.start + end }
+            to_source(batch, cell, fix_inline(bytes[start..end]), content_end)
+        }
+        _ => .None
+    }
+}
+
+/// Removes a list item or a quote at the very end that has no content yet, so that a marker
+/// does not show before its text. Only blocks from `floor` on can change.
+priv fn drop_empty_tail(mut blocks: Vec<Block>, floor: u64) {
+    while blocks.len() > floor {
+        let last = blocks.len() - 1
+        let m = blocks[last].nodes.len()
+        let k = m
+        while k > 0 && (blocks[last].nodes[k - 1] is .EndItem | .EndList | .EndQuote) { k = k - 1 }
+        if k == 0 {
+            if m == 0 { let _ = blocks.pop() ?? Block.new(0) }
+            return
+        }
+        if !(blocks[last].nodes[k - 1] is .Item { .. } | .List { .. } | .Quote) || k == m { return }
+        // Remove the opener at `k - 1` and its closer at `k`.
+        let kept: Vec<Node> = []
+        for j in 0..m {
+            if j != k - 1 && j != k { kept.push(blocks[last].nodes[j]) }
+        }
+        blocks[last].nodes = move kept
+        blocks[last].provisional = true
+        if blocks[last].nodes.len() == 0 {
+            let _ = blocks.pop() ?? Block.new(0)
+            return
+        }
+    }
+}
+
+/// The result of a parse of the end of a document.
+priv struct Parsed {
+    blocks: Vec<Block>
+    /// How many of the first blocks are final, and where the text after them starts.
+    commit: u64
+    tail_at: u64
+}
+
+/// Parses the text of `src` from `tail_at` while the text still streams.
+///
+/// The parse runs on a true start of the stream: the text without a last line that can still
+/// become a marker. The blocks before the last one that starts on a complete line are final,
+/// because no later text can change them. The blocks after them are parsed a second time with
+/// the open construct at the end finished, and those are for display only.
+priv fn parse_streaming(mut stream: md.EventStream, src: str, tail_at: u64) -> Parsed {
+    let tail: view str = src[tail_at..]
+    let hold = withheld(tail)
+    let text: view str = tail[0..tail.len() - hold]
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let content_end = len
+    let breaks: u64 = 0
+    while content_end > 0 && (bytes[content_end - 1] == ' ' || bytes[content_end - 1] == '\t' || bytes[content_end - 1] == '\n' || bytes[content_end - 1] == '\r') {
+        if bytes[content_end - 1] == '\n' { breaks = breaks + 1 }
+        content_end = content_end - 1
+    }
+    let fix: Option<Fix> = .None
+    let bld = Builder.new(tail_at)
+    stream.reset()
+    stream.feed(text) { batch, mut inlines =>
+        convert(mut bld, batch, mut inlines)
+        if probe_fix(batch, content_end, breaks, mut bld.row) is .Some(f) { fix = .Some(move f) }
+    }
+    stream.finish { batch, mut inlines =>
+        convert(mut bld, batch, mut inlines)
+        if probe_fix(batch, content_end, breaks, mut bld.row) is .Some(f) { fix = .Some(move f) }
+    }
+    let blocks = Builder.into_blocks(move bld)
+
+    // The last block that complete lines establish. A table needs two: its delimiter row
+    // decides if the line before it is a header or the end of a paragraph.
+    let last = blocks.len()
+    while last > 0 {
+        let start = std.num.min(blocks[last - 1].src_start - tail_at, len)
+        let first_end = std.bytes.find_byte(bytes, start, len, '\n')
+        let table = blocks[last - 1].nodes.len() > 0 && (blocks[last - 1].nodes[0] is .Table { .. })
+        if first_end < len && (!table || std.bytes.find_byte(bytes, first_end + 1, len, '\n') < len) { break }
+        last = last - 1
+    }
+    let commit: u64 = if last > 1 { last - 1 } else { 0 }
+    let next_at = if commit > 0 { tail_at + line_start(bytes, blocks[commit].src_start - tail_at) } else { tail_at }
+
+    if move fix is .Some(f) {
+        let keep = tail_at + text.floor_char_boundary(std.num.min(f.keep, len))
+        if keep >= next_at {
+            let fixed = src[next_at..keep].clone()
+            fixed.push(f.suffix)
+            blocks.truncate(commit)
+            for b in move parse_blocks(mut stream, fixed, next_at) {
+                b.provisional = true
+                blocks.push(move b)
+            }
+        }
+    }
+    drop_empty_tail(mut blocks, commit)
+    Parsed { blocks, commit, tail_at: next_at }
+}
+
+priv fn Document.reparse(mut d: Document) {
+    let total = d.src.len()
+    let parsed = if d.streaming {
+        parse_streaming(mut d.stream, d.src, d.tail_at)
+    } else {
+        Parsed { blocks: parse_blocks(mut d.stream, d.src[d.tail_at..], d.tail_at), commit: 0, tail_at: d.tail_at }
+    }
+    let Parsed { blocks: fresh, commit, tail_at } = move parsed
+    // Take the old blocks of the tail out. One that did not change keeps its layout.
+    let old: Vec<Block> = []
+    while d.blocks.len() > d.stable {
+        old.push(d.blocks.pop() ?? Block.new(0))
+    }
+    old.reverse()
+    let count = fresh.len()
+    let first_new = count
+    let i: u64 = 0
+    for block in move fresh {
+        if block.src_end > total { block.src_end = total }
+        if i < old.len() && old[i].src_start == block.src_start {
+            let before = std.mem.replace(mut old[i], Block.new(0))
+            if i + 1 < count && before.src_end == block.src_end && !before.provisional && !block.provisional {
+                d.blocks.push(move before)
+            } else {
+                if first_new == count { first_new = i }
+                block.adopt(move before)
+                d.blocks.push(move block)
+            }
+        } else {
+            if first_new == count { first_new = i }
+            d.blocks.push(move block)
+        }
+        i = i + 1
+    }
+    d.dirty = std.num.min(d.dirty, d.stable + first_new)
+    if d.tops.len() > d.blocks.len() { d.tops.truncate(d.blocks.len()) }
+    d.stable = d.stable + commit
+    d.tail_at = tail_at
+    d.rev = d.rev + 1
+}

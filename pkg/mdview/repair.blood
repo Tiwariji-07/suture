@@ -1,0 +1,292 @@
+/// Repairs for text that is still streaming. An agent reply stops in the middle of constructs
+/// all the time: `**bo`, a link without its `)`, a table with half a delimiter row. A plain
+/// parse shows the markup as text and then jumps when the rest arrives. These functions find
+/// the unfinished construct at the end of the text and give the characters that finish it, so
+/// that the view draws the construct in its final form from the first character.
+namespace suture.mdview
+
+/// A change to the end of a text: keep the first `keep` bytes and then add `suffix`.
+pub struct Fix {
+    pub keep: u64
+    pub suffix: str
+}
+
+@inline
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+@inline
+priv fn is_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 0x80
+}
+
+@inline
+priv fn is_delimiter(b: u8) -> bool { b == '*' || b == '_' || b == '~' || b == '`' }
+
+priv fn run_len(text: [u8], at: u64, end: u64) -> u64 {
+    let c = text[at]
+    let i = at
+    while i < end && text[i] == c { i = i + 1 }
+    i - at
+}
+
+/// The number of bytes of an unterminated last line that the view must not draw yet, because
+/// the line can still become a list marker, a rule, a heading underline, a fence or a heading
+/// marker. Zero when the line has other text, or when `text` ends with a line break.
+pub fn withheld(text: [u8]) -> u64 {
+    let n = text.len()
+    if n == 0 || text[n - 1] == '\n' { return 0 }
+    let start = n
+    while start > 0 && text[start - 1] != '\n' { start = start - 1 }
+    // Skip indentation and quote markers.
+    let at = start
+    while at < n && (text[at] == ' ' || text[at] == '\t' || text[at] == '>') { at = at + 1 }
+    if at == n { return if n > start { n - start } else { 0 } }
+    let end = n
+    while end > at && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r') { end = end - 1 }
+    let c = text[at]
+    if c == '-' || c == '=' || c == '*' || c == '_' || c == '`' || c == '~' {
+        // A run of one marker character, with spaces between for `- - -`.
+        for i in at..end {
+            if text[i] != c && !((c == '-' || c == '*' || c == '_') && text[i] == ' ') { return 0 }
+        }
+        return n - start
+    }
+    if c == '+' && end == at + 1 { return n - start }
+    if c == '#' {
+        let i = at
+        while i < end && text[i] == '#' { i = i + 1 }
+        return if i == end && end - at <= 6 { n - start } else { 0 }
+    }
+    if c >= '0' && c <= '9' {
+        let i = at
+        while i < end && text[i] >= '0' && text[i] <= '9' { i = i + 1 }
+        if i - at > 9 { return 0 }
+        if i < end && (text[i] == '.' || text[i] == ')') { i = i + 1 }
+        return if i == end { n - start } else { 0 }
+    }
+    0
+}
+
+/// True when `text` is the start of a task box: `[`, `[ `, `[x`, `[ ]` or `[x]`.
+priv fn is_task_prefix(text: [u8]) -> bool {
+    let n = text.len()
+    if n == 0 || n > 3 || text[0] != '[' { return false }
+    if n >= 2 && text[1] != ' ' && text[1] != 'x' && text[1] != 'X' { return false }
+    n < 3 || text[2] == ']'
+}
+
+/// The state of the last `[` of an inline text.
+@derive(Copy, Eq)
+priv enum LinkState {
+    None
+    /// `[label` without `]`. `depth` counts brackets inside the label.
+    Label { at: u64, base: u64, depth: u64 }
+    /// `[label]` at the very end.
+    Closed { base: u64 }
+    /// `[label](dest` without `)`. `at` is the first byte of the destination.
+    Dest { at: u64, base: u64 }
+}
+
+/// Finds what finishes the inline constructs that are open at the end of `text`: emphasis,
+/// strike, a code span, a link. Also drops a marker at the very end that can still grow, such
+/// as one `*` of `**`.
+pub fn fix_inline(text: [u8]) -> Fix {
+    let n = text.len()
+    let end = n
+    // A trailing run of delimiters can be half of a longer one.
+    while end > 0 && is_delimiter(text[end - 1]) { end = end - 1 }
+    // A trailing backslash waits for the character that it escapes.
+    if end > 0 && text[end - 1] == '\\' {
+        let slashes = end
+        while slashes > 0 && text[slashes - 1] == '\\' { slashes = slashes - 1 }
+        if (end - slashes) % 2 == 1 { end = end - 1 }
+    }
+    // A trailing `&name` waits for its `;`.
+    let amp = end
+    while amp > 0 && end - amp < 10 && (is_alnum(text[amp - 1]) && text[amp - 1] < 0x80 || text[amp - 1] == '#') { amp = amp - 1 }
+    if amp > 0 && text[amp - 1] == '&' { end = amp - 1 }
+    if is_task_prefix(text[0..end]) { return Fix { keep: 0, suffix: "" } }
+
+    let stack: Vec<u8> = []
+    let link = LinkState.None
+    let code: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        let c = text[i]
+        if c == '\\' {
+            i = i + 2
+            continue
+        }
+        if c == '`' {
+            let run = run_len(text, i, end)
+            let j = i + run
+            let close = end
+            let found = false
+            while j < end && !found {
+                if text[j] == '`' {
+                    let k = run_len(text, j, end)
+                    if k == run {
+                        close = j + k
+                        found = true
+                    }
+                    j = j + k
+                } else {
+                    j = j + 1
+                }
+            }
+            if !found {
+                // The span has no end: all that follows is code.
+                code = run
+                break
+            }
+            i = close
+            continue
+        }
+        if c == '*' || c == '_' || c == '~' {
+            let run = run_len(text, i, end)
+            let prev: u8 = if i > 0 { text[i - 1] } else { ' ' }
+            let next: u8 = if i + run < end { text[i + run] } else { ' ' }
+            let can_open = !is_space(next) && (c != '_' || !is_alnum(prev)) && (c != '~' || run <= 2)
+            let can_close = !is_space(prev) && (c != '_' || !is_alnum(next)) && (c != '~' || run <= 2)
+            let have: u64 = 0
+            for s in stack {
+                if s == c { have = have + 1 }
+            }
+            if can_close && have > 0 {
+                // Close up to `run` open delimiters. Others above them stay as text.
+                let left = std.num.min(run, have)
+                while left > 0 && stack.len() > 0 {
+                    let top = stack.pop() ?? 0
+                    if top == c { left = left - 1 }
+                }
+                if run > have && can_open {
+                    for _ in 0..std.num.min(run - have, 3) { stack.push(c) }
+                }
+            } else if can_open {
+                for _ in 0..std.num.min(run, 3) { stack.push(c) }
+            }
+            i = i + run
+            continue
+        }
+        if c == '[' {
+            link = match link {
+                .Label { at, base, depth } => .Label { at, base, depth: depth + 1 }
+                _ => .Label { at: i, base: stack.len(), depth: 0 }
+            }
+            i = i + 1
+            continue
+        }
+        if c == ']' {
+            if link is .Label { at, base, depth } {
+                if depth > 0 {
+                    link = .Label { at, base, depth: depth - 1 }
+                } else if i + 1 == end {
+                    link = .Closed { base }
+                } else if text[i + 1] == '(' {
+                    let j = i + 2
+                    let paren: u64 = 1
+                    while j < end {
+                        if text[j] == '\\' {
+                            j = j + 2
+                            continue
+                        }
+                        if text[j] == '(' { paren = paren + 1 }
+                        if text[j] == ')' {
+                            paren = paren - 1
+                            if paren == 0 { break }
+                        }
+                        j = j + 1
+                    }
+                    if j < end {
+                        link = .None
+                        i = j + 1
+                        continue
+                    }
+                    link = .Dest { at: i + 2, base }
+                    break
+                } else {
+                    link = .None
+                }
+            }
+            i = i + 1
+            continue
+        }
+        i = i + char_len(c)
+    }
+
+    let keep = end
+    let suffix = ""
+    if code > 0 {
+        for _ in 0..code { suffix.push("`") }
+    } else {
+        // A closing delimiter must touch the text.
+        while keep > 0 && is_space(text[keep - 1]) { keep = keep - 1 }
+    }
+    match link {
+        .None => {}
+        .Label { at, base, .. } => {
+            let label_end = if code > 0 { end } else { keep }
+            let empty = true
+            for k in at + 1..label_end {
+                if !is_space(text[k]) { empty = false }
+            }
+            if empty {
+                // Only `[`: wait for the label.
+                let cut = if at > 0 && text[at - 1] == '!' { at - 1 } else { at }
+                return fix_inline(text[0..cut])
+            }
+            push_closers(mut suffix, mut stack, base)
+            suffix.push("]()")
+        }
+        .Closed { base } => {
+            stack.truncate(base)
+            suffix.push("()")
+        }
+        .Dest { at, base } => {
+            stack.truncate(base)
+            keep = at
+            suffix = ")"
+        }
+    }
+    push_closers(mut suffix, mut stack, 0)
+    if suffix.len() == 0 && keep < end {
+        // Nothing to close: the spaces at the end stay.
+        keep = end
+    }
+    Fix { keep, suffix }
+}
+
+/// Adds the closing delimiter for each entry of `stack` above `base`, innermost first.
+priv fn push_closers(mut suffix: str, mut stack: Vec<u8>, base: u64) {
+    while stack.len() > base {
+        let c = stack.pop() ?? 0
+        if c == '*' { suffix.push("*") } else if c == '_' { suffix.push("_") } else if c == '~' { suffix.push("~") }
+    }
+}
+
+/// For a paragraph that starts a table: the header row is there, and the delimiter row is
+/// absent or half there. Gives the delimiter row that makes it a table now. `text` is the
+/// paragraph text. `.None` when the paragraph is not the start of a table.
+pub fn fix_table(text: [u8], mut cells: Vec<md.Span>) -> Option<Fix> {
+    let n = text.len()
+    let first_end = std.bytes.find_byte(text, 0, n, '\n')
+    let at: u64 = 0
+    while at < first_end && text[at] == ' ' { at = at + 1 }
+    if at >= first_end || text[at] != '|' { return .None }
+    if first_end < n {
+        // The second line must be a start of a delimiter row, and the last line.
+        for i in first_end + 1..n {
+            let c = text[i]
+            if c != '|' && c != '-' && c != ':' && c != ' ' { return .None }
+        }
+    }
+    let head = text[0..first_end]
+    let fix = fix_inline(head)
+    md.split_table_row(head, mut cells)
+    let cols = std.num.min(cells.len(), MAX_COLUMNS)
+    if cols == 0 { return .None }
+    let suffix = fix.suffix.clone()
+    suffix.push("\n|")
+    for _ in 0..cols { suffix.push("---|") }
+    .Some(Fix { keep: fix.keep, suffix })
+}

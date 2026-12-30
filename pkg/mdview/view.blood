@@ -1,0 +1,206 @@
+/// The view: paints a laid out `Document` into a `ui.View`. It draws only the blocks and the
+/// lines inside the visible part, so the cost of a frame follows the window, not the document.
+namespace suture.mdview
+
+/// The `copied` value of a view in which no code block shows the "copied" mark.
+pub const NO_CODE: u64 = 0xffff_ffff_ffff_ffff
+
+/// What part of the document is on the screen, as distances from the top of the document.
+/// The view draws that part and keeps the space of the rest. `copied` is the id of the code
+/// block that shows a check mark in place of the copy icon.
+@derive(Copy)
+pub struct Visible {
+    pub top: f32 = 0.0
+    pub bottom: f32 = 1.0e30
+    pub copied: u64 = NO_CODE
+}
+
+/// The whole document, for a caller that does not scroll or does not know the visible part.
+pub fn Visible.all() -> Visible { Visible {} }
+
+/// The color of an ink in a theme.
+pub fn Theme.ink(t: Theme, ink: Ink) -> ui.Color {
+    let c = t.colors
+    match ink {
+        .Text => c.text
+        .Heading => c.heading
+        .Muted => c.muted
+        .Link => c.link
+        .Code => c.code_fg
+        .Block => c.block_fg
+        .Label => c.block_label
+        .Marker => c.marker
+        .CheckMark => c.check_mark
+        .Syntax { tone } => t.syntax.of(tone, c.block_fg)
+    }
+}
+
+/// The index of the first run whose box ends at or below `y`, for runs in the order of `y`.
+priv fn first_run_at(runs: [Run], y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = runs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if runs[mid].y + runs[mid].h < y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn paint_deco<Msg>(mut v: ui.View<Msg>, d: Deco, dy: f32, lo: f32, hi: f32, t: Theme) {
+    let c = t.colors
+    let s = t.sizes
+    let clear = ui.Color.clear()
+    let (fill, radius, border_w, border): (ui.Color, f32, f32, ui.Color) = match d.shape {
+        .CodeSpan => (c.code_bg, s.code_radius, 0.0, clear)
+        .CodeBlock => (c.block_bg, s.block_radius, s.block_border, c.block_border)
+        .QuoteBar => (c.quote_bar, 0.0, 0.0, clear)
+        .Rule => (c.rule, 0.0, 0.0, clear)
+        .TableLine => (c.table_line, 0.0, 0.0, clear)
+        .Strike => (t.ink(d.ink), 0.0, 0.0, clear)
+        .Disc => (c.marker, d.w / 2.0, 0.0, clear)
+        .Ring => (clear, d.w / 2.0, 1.0, c.marker)
+        .Square => (c.marker, 0.0, 0.0, clear)
+        .BoxOpen => (clear, s.check_radius, 1.2, c.check_border)
+        .BoxDone => (c.check_fill, s.check_radius, 0.0, clear)
+    }
+    // A shape much taller than the window is cut to it, with room for its corners.
+    let room = radius * 2.0 + 64.0
+    let top = if d.y < lo - room { lo - room } else { d.y }
+    let bottom = if d.y + d.h > hi + room { hi + room } else { d.y + d.h }
+    if bottom <= top { return }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(d.x, dy + top, d.w, bottom - top), fill, radius, border_w, border_color: border,
+    })
+}
+
+priv fn paint_run<Msg>(mut v: ui.View<Msg>, lay: BlockLayout, r: Run, dy: f32, t: Theme) {
+    let text = lay.run_text(r)
+    if text.len() == 0 { return }
+    // The box is wider than the advance from the tables, so that the host never cuts the text.
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(r.x, dy + r.y, r.w * 1.25 + 24.0, r.h),
+        color: t.ink(r.ink),
+        font: ui.Font { face: r.face, size_pt: r.size, explicit_face: true },
+    })
+}
+
+/// The copy icon: a sheet in front and two edges of the sheet behind it. `copied` shows a
+/// check mark in its place.
+priv fn paint_copy_icon<Msg>(mut v: ui.View<Msg>, copied: bool, t: Theme) {
+    let s = t.sizes
+    let ink = t.colors.button_fg
+    let clear = ui.Color.clear()
+    let ox = (s.button_height - 12.0) / 2.0
+    if copied {
+        let _ = v.paint_text("✓", ui.PaintText {
+            at: ui.Rect.new(ox, ox - 2.0, 16.0, 16.0), color: ink,
+            font: ui.Font { face: t.faces.bold, size_pt: 12.0, explicit_face: true },
+        })
+        return
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox, ox, 8.0, 1.2), fill: ink, radius: 0.6 })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox, ox, 1.2, 8.0), fill: ink, radius: 0.6 })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox + 3.5, ox + 3.5, 8.5, 8.5), fill: clear, radius: 2.0, border_w: 1.2, border_color: ink })
+}
+
+/// The link under the point (`x`, `y`) of a block, or `NO_LINK`.
+pub fn BlockLayout.link_at(lay: BlockLayout, x: f32, y: f32) -> u32 {
+    for h in lay.hits {
+        if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h { return h.link }
+    }
+    NO_LINK
+}
+
+/// The block that holds the document height `y`, or the block count when `y` is below all.
+pub fn Document.block_at(d: Document, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = d.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.tops[mid] + d.blocks[mid].laid.h < y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Draws the document as one column with key `key`. Call `Document.layout` first: the view
+/// paints the layout that the document holds, at the width of that layout.
+///
+/// `on_link` makes the message for a click on a link, from the target of the link.
+/// `on_copy` makes the message for a click on the copy button of a code block, from the id
+/// of the block. `Document.code(id)` gives the text to copy.
+pub fn view<Msg>(mut v: ui.View<Msg>, key: str, d: Document, theme: Theme, vis: Visible, on_link: (str) -> Msg, on_copy: (u64) -> Msg) {
+    let n = std.num.min(d.blocks.len(), d.tops.len())
+    v.col(key, ui.Box { h: .Fixed { pt: d.height } }) { mut v =>
+        // A margin above and below the window keeps short scrolls free of new work.
+        let over: f32 = 200.0
+        let first = std.num.min(d.block_at(vis.top - over), n)
+        let last = first
+        while last < n && (last == first || d.tops[last] < vis.bottom + over) { last = last + 1 }
+        let start: f32 = if first == 0 { 0.0 } else { d.tops[first - 1] + d.blocks[first - 1].laid.h }
+        if start > 0.0 { v.spacer("above", .Fill, .Fixed { pt: start }) }
+        let y = start
+        for i in first..last {
+            let lay = d.block_layout(i)
+            let gap = d.tops[i] - y
+            let lo = vis.top - over - d.tops[i]
+            let hi = vis.bottom + over - d.tops[i]
+            v.col_ix(i, ui.Box { h: .Fixed { pt: gap + lay.h } }) { mut v =>
+                for deco in lay.decos {
+                    if deco.y + deco.h >= lo && deco.y <= hi { paint_deco(mut v, deco, gap, lo, hi, theme) }
+                }
+                let runs = lay.runs.view_of()
+                if lay.sorted {
+                    let k = first_run_at(runs, lo)
+                    while k < runs.len() && runs[k].y <= hi {
+                        paint_run(mut v, lay, runs[k], gap, theme)
+                        k = k + 1
+                    }
+                } else {
+                    for r in runs {
+                        if r.y + r.h >= lo && r.y <= hi { paint_run(mut v, lay, r, gap, theme) }
+                    }
+                }
+                // The copy buttons are real nodes: a spacer above each one puts it in its place.
+                let s = theme.sizes
+                let cursor: f32 = 0.0
+                for bi in 0..lay.buttons.len() {
+                    let btn = lay.buttons[bi]
+                    if btn.y + s.button_height < lo || btn.y > hi { continue }
+                    let top = gap + btn.y
+                    if top > cursor { v.col_at("gap", bi, ui.Box { h: .Fixed { pt: top - cursor } }) { mut _v => } }
+                    cursor = top + s.button_height
+                    let id = code_id(i, btn.node.to_u64())
+                    v.row_at("copy-row", bi, ui.Box { h: .Fixed { pt: s.button_height } }) { mut v =>
+                        v.spacer("left", .Fixed { pt: btn.right - s.button_height }, .Fixed { pt: s.button_height })
+                        let look = v.style(ui.Style { radius: s.button_radius, hover_bg: .Some(theme.colors.button_hover) })
+                        v.stack("copy", ui.Box { w: .Fixed { pt: s.button_height }, h: .Fixed { pt: s.button_height }, style: look }) { mut v =>
+                            paint_copy_icon(mut v, vis.copied == id, theme)
+                        }
+                        v.on_click(on_copy(id))
+                        v.describe_click_label("Copy code")
+                    }
+                }
+            }
+            if lay.hits.len() > 0 {
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Up)) { move e =>
+                    let link = lay.link_at(e.x, e.y - gap)
+                    if link == NO_LINK {
+                        ui.Reply.Pass
+                    } else {
+                        match e.kind {
+                            .Down { button, .. } => if button is .Left { ui.Reply.Take } else { ui.Reply.Pass }
+                            .Up { button } => if button is .Left {
+                                ui.Reply.Send(on_link(std.text.from_utf8_lossy(d.blocks[i].link(link))))
+                            } else {
+                                ui.Reply.Pass
+                            }
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                }
+            }
+            y = d.tops[i] + lay.h
+        }
+        if d.height - y > 0.0 { v.spacer("below", .Fill, .Fixed { pt: d.height - y }) }
+    }
+}

@@ -1,0 +1,260 @@
+namespace suture.mdview
+
+priv const SAMPLE: str = "# Title\n\nSome **bold** and *it* `code` [link](http://x.y) ~~s~~ line  \nnext\nsoft\n\n- a\n- b\n  - c\n\n1. one\n2. two\n\n- [ ] t1\n- [x] t2\n\n> quote\n> more\n\n| a | b |\n|---|:-:|\n| 1 | 2 |\n\n---\n\n```rust\nfn main() {}\n```\n\nSetext\n===\n\ntail **bold** end\n"
+
+/// Feeds `text` one character at a time and returns the document without `finish`.
+priv fn streamed(text: str) -> Document {
+    let d = Document.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let n = char_len(text.byte(at))
+        d.append(text[at..at + n])
+        at = at + n
+    }
+    d
+}
+
+test "headings" {
+    assert dump_markdown("# One\n## Two\n###### Six\n") == "h1 \"One\"\nh2 \"Two\"\nh6 \"Six\"\n"
+    assert dump_markdown("Setext\n===\n") == "h1 \"Setext\"\n"
+}
+
+test "paragraph with inline styles" {
+    assert dump_markdown("a **b** *i* ~~s~~ `c` ***bi***") == "p \"a \" b\"b\" \" \" i\"i\" \" \" s\"s\" \" \" c\"c\" \" \" bi\"bi\"\n"
+}
+
+test "links and autolinks" {
+    assert dump_markdown("[t](http://a.b) <http://c.d> www.e.f x@y.zz") == "p <http://a.b>\"t\" \" \" <http://c.d>\"http://c.d\" \" \" <http://www.e.f>\"www.e.f\" \" \" <mailto:x@y.zz>\"x@y.zz\"\n"
+    // A target with an unsafe scheme keeps its label as text.
+    assert dump_markdown("[t](javascript:alert(1))") == "p \"t\"\n"
+}
+
+test "line breaks" {
+    assert dump_markdown("a  \nb\nc\\\nd") == "p \"a\" br \"b c\" br \"d\"\n"
+}
+
+test "lists" {
+    assert dump_markdown("- a\n- b\n") == "ul tight\n  li\n    p \"a\"\n  li\n    p \"b\"\n"
+    assert dump_markdown("3. a\n4. b\n") == "ol tight\n  li 3\n    p \"a\"\n  li 4\n    p \"b\"\n"
+    assert dump_markdown("- a\n\n- b\n") == "ul loose\n  li\n    p \"a\"\n  li\n    p \"b\"\n"
+    assert dump_markdown("- a\n  - b\n    1. c\n") == "ul tight\n  li\n    p \"a\"\n    ul tight\n      li\n        p \"b\"\n        ol tight\n          li 1\n            p \"c\"\n"
+}
+
+test "task lists" {
+    assert dump_markdown("- [ ] a\n- [x] b\n") == "ul tight\n  li [ ]\n    p \"a\"\n  li [x]\n    p \"b\"\n"
+}
+
+test "block quotes" {
+    assert dump_markdown("> a\n> b\n\n> > c\n") == "quote\n  p \"a b\"\nquote\n  quote\n    p \"c\"\n"
+    assert dump_markdown("> - a\n") == "quote\n  ul tight\n    li\n      p \"a\"\n"
+}
+
+test "tables" {
+    assert dump_markdown("| a | b | c |\n|:--|:-:|--:|\n| 1 | **2** |\n") == "table 3x2 l c r\n  row | \"a\" | \"b\" | \"c\"\n  row | \"1\" | b\"2\" |\n"
+}
+
+test "rules and code blocks" {
+    assert dump_markdown("---\n") == "hr\n"
+    assert dump_markdown("```rust title=x\nfn a() {}\n\nlet b\n```\n") == "code(rust) \"fn a() {}\\n\\nlet b\\n\"\n"
+    assert dump_markdown("~~~\nplain\n~~~\n") == "code() \"plain\\n\"\n"
+    assert dump_markdown("    indented\n") == "code() \"indented\\n\"\n"
+}
+
+test "raw HTML shows as text" {
+    assert dump_markdown("<div onclick=\"x()\">hi</div>\n") == "p \"<div onclick=\"x()\">hi</div>\"\n"
+    assert dump_markdown("<div>\nline\n</div>\n") == "p \"<div>\" br \"line\" br \"</div>\"\n"
+    assert dump_markdown("a <b>bold</b>") == "p \"a <b>bold</b>\"\n"
+}
+
+test "a document in one step" {
+    let d = Document.from_text(SAMPLE)
+    assert !d.is_streaming()
+    assert d.blocks().len() == 11
+    assert d.text() == SAMPLE
+}
+
+test "streamed text ends as the same blocks" {
+    let whole = Document.from_text(SAMPLE).dump()
+    let d = streamed(SAMPLE)
+    d.finish()
+    assert d.dump() == whole
+    // Deltas of other sizes give the same blocks too.
+    for step in [2u64, 3, 7, 16, 64] {
+        let e = Document.new()
+        let at: u64 = 0
+        while at < SAMPLE.len() {
+            let end = SAMPLE.floor_char_boundary(std.num.min(at + step, SAMPLE.len()))
+            let stop = if end > at { end } else { SAMPLE.len() }
+            e.append(SAMPLE[at..stop])
+            at = stop
+        }
+        e.finish()
+        assert e.dump() == whole
+    }
+}
+
+test "blocks before the last one become final" {
+    let d = Document.new()
+    d.append("# Title\n\nfirst para\n\nsecond")
+    assert d.blocks().len() == 3
+    assert d.stable_blocks() == 1
+    d.append(" para\n\nthird")
+    assert d.stable_blocks() == 2
+    d.append("\n")
+    assert d.stable_blocks() == 3
+    d.append("\n- item\n")
+    assert d.stable_blocks() == 4
+    assert d.dump() == "h1 \"Title\"\np \"first para\"\np \"second para\"\np \"third\"\nul tight\n  li\n    p \"item\"\n"
+}
+
+test "set_text parses only the new end" {
+    let d = Document.new()
+    d.set_text("one\n\ntwo")
+    d.set_text("one\n\ntwo and\n\nthree")
+    assert d.dump() == "p \"one\"\np \"two and\"\np \"three\"\n"
+    assert d.stable_blocks() == 1
+    // A text that is not a longer form of the old one starts again.
+    d.set_text("other")
+    assert d.dump() == "p \"other\"\n"
+    assert d.stable_blocks() == 0
+}
+
+test "open emphasis draws as emphasis" {
+    let d = Document.new()
+    d.append("tail **bo")
+    assert d.dump() == "p \"tail \" b\"bo\"\n"
+    d.append("ld*")
+    assert d.dump() == "p \"tail \" b\"bold\"\n"
+    d.append("* end")
+    assert d.dump() == "p \"tail \" b\"bold\" \" end\"\n"
+    let e = Document.new()
+    e.append("a *it")
+    assert e.dump() == "p \"a \" i\"it\"\n"
+    e.append(" ~~st")
+    assert e.dump() == "p \"a \" i\"it \" is\"st\"\n"
+}
+
+test "an open code span draws as code" {
+    let d = Document.new()
+    d.append("run `npm inst")
+    assert d.dump() == "p \"run \" c\"npm inst\"\n"
+    d.append("all`")
+    assert d.dump() == "p \"run \" c\"npm install\"\n"
+    d.append(" now")
+    assert d.dump() == "p \"run \" c\"npm install\" \" now\"\n"
+}
+
+test "an open code fence draws as a code block" {
+    let d = Document.new()
+    d.append("```py\nprint(1)\nx = ")
+    assert d.dump() == "code(py) \"print(1)\\nx = \\n\"\n"
+    // The start of the closing fence does not show as code.
+    d.append("1\n``")
+    assert d.dump() == "code(py) \"print(1)\\nx = 1\\n\"\n"
+    d.append("`\n\nafter")
+    assert d.dump() == "code(py) \"print(1)\\nx = 1\\n\"\np \"after\"\n"
+}
+
+test "half a link draws as a link without a target" {
+    let d = Document.new()
+    d.append("see [the do")
+    assert d.dump() == "p \"see \" <>\"the do\"\n"
+    d.append("cs](https://exa")
+    assert d.dump() == "p \"see \" <>\"the docs\"\n"
+    d.append("mple.com) now")
+    assert d.dump() == "p \"see \" <https://example.com>\"the docs\" \" now\"\n"
+}
+
+test "half a table draws as a table" {
+    let d = Document.new()
+    d.append("| a | b")
+    assert d.dump() == "table 2x1 l l\n  row | \"a\" | \"b\"\n"
+    d.append(" |\n|--")
+    assert d.dump() == "table 2x1 l l\n  row | \"a\" | \"b\"\n"
+    d.append("-|---|\n| 1 ")
+    assert d.dump() == "table 2x2 l l\n  row | \"a\" | \"b\"\n  row | \"1\" |\n"
+    d.append("| **2")
+    assert d.dump() == "table 2x2 l l\n  row | \"a\" | \"b\"\n  row | \"1\" | b\"2\"\n"
+}
+
+test "a marker without its text does not show" {
+    let d = Document.new()
+    d.append("intro\n-")
+    assert d.dump() == "p \"intro\"\n"
+    d.append(" ")
+    assert d.dump() == "p \"intro\"\n"
+    d.append("a")
+    assert d.dump() == "p \"intro\"\nul tight\n  li\n    p \"a\"\n"
+    d.append("\n- [")
+    assert d.dump() == "p \"intro\"\nul tight\n  li\n    p \"a\"\n"
+    d.append(" ] todo")
+    assert d.dump() == "p \"intro\"\nul tight\n  li\n    p \"a\"\n  li [ ]\n    p \"todo\"\n"
+    d.append("\n\n1")
+    assert d.dump() == "p \"intro\"\nul tight\n  li\n    p \"a\"\n  li [ ]\n    p \"todo\"\n"
+    d.append(". first")
+    assert d.dump() == "p \"intro\"\nul tight\n  li\n    p \"a\"\n  li [ ]\n    p \"todo\"\nol tight\n  li 1\n    p \"first\"\n"
+}
+
+test "finish shows open markup as text" {
+    let d = Document.new()
+    d.append("tail **open")
+    d.finish()
+    assert d.dump() == "p \"tail **open\"\n"
+    let e = Document.new()
+    e.append("a\n-")
+    e.finish()
+    assert e.dump() == "h2 \"a\"\n"
+}
+
+test "a blank line ends the repair of a paragraph" {
+    let d = Document.new()
+    d.append("tail **open\n\nnext")
+    assert d.dump() == "p \"tail **open\"\np \"next\"\n"
+}
+
+test "a paragraph is not final while its last line can become a table header" {
+    // The second line looks like a delimiter row until its end arrives.
+    let text = "first\nhead |\n--- | not a rule\n\nnext\n"
+    let d = Document.new()
+    d.append("first\nhead |\n--- |")
+    assert d.stable_blocks() == 0
+    d.append(" not a rule\n\nnext\n")
+    d.finish()
+    assert d.dump() == Document.from_text(text).dump()
+}
+
+test "a block with a finished construct is parsed again when text follows" {
+    let d = Document.new()
+    d.append("- see [the")
+    assert d.dump() == "ul tight\n  li\n    p \"see \" <>\"the\"\n"
+    // The bracket was no link: the text after it shows it.
+    d.append(" list\n\npara\n\nmore")
+    assert d.dump() == "ul tight\n  li\n    p \"see [the list\"\np \"para\"\np \"more\"\n"
+    assert d.stable_blocks() == 1
+}
+
+test "append after finish continues the stream" {
+    let d = Document.new()
+    d.append("one **two")
+    d.finish()
+    assert d.dump() == "p \"one **two\"\n"
+    d.append("** three")
+    assert d.is_streaming()
+    assert d.dump() == "p \"one \" b\"two\" \" three\"\n"
+}
+
+test "the code of a block for the copy button" {
+    let d = Document.from_text("a\n\n```sh\nls -la\ncd ..\n```\n\n- item\n\n  ```\n  nested\n  ```\n")
+    assert d.code(code_id(1, 0)) == "ls -la\ncd .."
+    assert d.code(code_id(0, 0)) == ""
+    assert d.code(code_id(9, 0)) == ""
+    let nodes = d.blocks()[2].nodes()
+    let found = false
+    for i in 0..nodes.len() {
+        if nodes[i] is .Code { .. } {
+            assert d.code(code_id(2, i)) == "nested"
+            found = true
+        }
+    }
+    assert found
+}

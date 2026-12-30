@@ -1,0 +1,71 @@
+namespace mdview_demo
+
+test "arguments" {
+    let o = parse_args(["--light", "--stream", "--width", "640", "--screenshot", "out.png", "--partial", "120"])
+    assert o.light && o.stream && !o.bench && !o.bad
+    assert o.width == 640.0
+    assert o.screenshot == "out.png"
+    assert o.partial == 120
+    assert parse_args([]).width == 760.0
+    assert parse_args(["--bench"]).bench
+    assert parse_args(["--width"]).bad
+    assert parse_args(["--width", "wide"]).bad
+    assert parse_args(["--what"]).bad
+    assert number("0012") == 12
+    assert number("-1") == 0
+    assert number("99999999999") == 0
+}
+
+test "the sample has every construct" {
+    let dump = suture.mdview.Document.from_text(SAMPLE).dump()
+    for want in ["h1 ", "h2 ", "h3 ", "h4 ", "h5 ", "h6 ", "ul tight", "ol tight", "li [x]", "li [ ]", "quote\n", "table 3x4 l c r", "hr\n", "code(rust)", "code(diff)", "code() ", " b\"", " i\"", " bi\"", " s\"", " c\"", " br ", "<https://example.com/docs>"] {
+        assert dump.contains(want)
+    }
+}
+
+test "the stream of the sample ends as the sample" {
+    let s = Demo.new(Options { stream: true }, SAMPLE)
+    let turns: u64 = 0
+    while s.streaming && turns < 100000 {
+        let step = 2 + (s.fed * 7 + 3) % 8
+        s.feed(s.fed + step)
+        assert std.f32.is_finite(s.doc.height())
+        turns = turns + 1
+    }
+    assert !s.streaming
+    assert s.doc.text() == SAMPLE
+    let whole = suture.mdview.Document.from_text(SAMPLE)
+    whole.layout(s.width - 2.0 * PAD, s.theme, s.metrics)
+    assert s.doc.dump() == whole.dump()
+    assert s.doc.height() == whole.height()
+}
+
+test "the demo draws and answers a copy click" {
+    let s = Demo.new(Options {}, SAMPLE)
+    s.feed(SAMPLE.len())
+    let w = ui.Scene.open<Msg>(1024, 760.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let cmds = ui.Cmds.new<Msg>()
+    // The first code block of the sample is the Rust one.
+    let first: u64 = 0
+    while first < s.doc.blocks().len() && !(s.doc.blocks()[first].nodes()[0] is .Code { .. }) { first = first + 1 }
+    let id = suture.mdview.code_id(first, 0)
+    on(mut s, Msg.Copy { id }, mut cmds)
+    assert s.clip.starts_with("// Reads a file")
+    assert s.copied == id
+    on(mut s, Msg.Uncopy, mut cmds)
+    assert s.copied == suture.mdview.NO_CODE
+    on(mut s, Msg.Link { href: "https://example.com" }, mut cmds)
+    assert s.note == "link: https://example.com"
+}
+
+test "a bench section has each kind of block" {
+    let text = ""
+    bench_section(3, mut text)
+    assert line_count(text) > 40
+    let dump = suture.mdview.Document.from_text(text).dump()
+    for want in ["h2 ", "ul tight", "code(rust)", "table 3x6", "ol tight", "quote"] {
+        assert dump.contains(want)
+    }
+}

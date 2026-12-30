@@ -1,0 +1,500 @@
+/// The parsed form of Markdown: a list of top-level blocks, each a flat run of nodes with their
+/// inline spans. `md` supplies the block and inline events; this file stores them in a form
+/// that layout can read many times.
+namespace suture.mdview
+
+/// Inline style bits of a `Span`.
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const STRIKE: u8 = 4
+pub const CODE: u8 = 8
+/// A hard line break. The span has no text.
+pub const BREAK: u8 = 16
+
+/// The `link` of a span that is not a link.
+pub const NO_LINK: u32 = 0xffff_ffff
+
+/// The `link` of a span that is a link without a target: `[label]()`, which is also the form
+/// of a link whose target is still on its way. It draws as a link and takes no click.
+pub const EMPTY_LINK: u32 = 0xffff_fffe
+
+/// Containers nest this deep at most. The content of deeper quotes and lists shows at this depth.
+pub const MAX_DEPTH: u64 = 32
+
+/// A table draws this many columns at most.
+pub const MAX_COLUMNS: u64 = 64
+
+/// One piece of inline text with one style. `start..end` is a range of the block text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+    pub flags: u8
+    pub link: u32
+}
+
+/// The box of a task list item.
+@derive(Copy, Eq, Show)
+pub enum Task {
+    None
+    Open
+    Done
+}
+
+/// The alignment of a table column.
+@derive(Copy, Eq, Show)
+pub enum Align {
+    Left
+    Center
+    Right
+}
+
+/// One node of a block, in document order. A container has an opening and a closing node.
+/// `first` and `count` select spans of the block; the ranges of `Code` select block text.
+@derive(Copy, Eq, Show)
+pub enum Node {
+    Quote
+    EndQuote
+    List { ordered: bool, tight: bool }
+    EndList
+    Item { number: u64, task: Task }
+    EndItem
+    Para { first: u32, count: u32, tight: bool }
+    Heading { level: u8, first: u32, count: u32 }
+    Code { lang: u32, lang_end: u32, start: u32, end: u32 }
+    Rule
+    /// `cells` is the index of the first cell: `rows` rows of `cols` cells, the header first.
+    Table { cells: u32, cols: u32, rows: u32, aligns: u32 }
+}
+
+/// One top-level block: a paragraph, a heading, a code block, a rule, a table, or a whole
+/// list or quote with all that is in it.
+pub struct Block {
+    priv nodes: Vec<Node>
+    priv spans: Vec<Span>
+    /// The span range (first, count) of each table cell.
+    priv cells: Vec<(u32, u32)>
+    priv aligns: Vec<Align>
+    /// Inline text and code text with control characters removed.
+    priv text: str
+    /// The same text while the block is built.
+    priv raw: Vec<u8>
+    /// The range of block text that holds the target of each link.
+    priv links: Vec<(u32, u32)>
+    /// The byte range of the block in the document source.
+    priv src_start: u64
+    priv src_end: u64
+    priv laid: BlockLayout
+    /// The form of this block before the last change, zero or one entry.
+    priv prev: Vec<Block>
+    /// True when the parse changed the end of the text to finish an open construct. Such a
+    /// block is parsed again with the next text.
+    priv provisional: bool
+}
+
+fn Block.new(src_start: u64) -> Block {
+    Block { nodes: [], spans: [], cells: [], aligns: [], text: "", raw: [], links: [], src_start, src_end: src_start, laid: BlockLayout.empty(), prev: [], provisional: false }
+}
+
+/// The nodes of the block.
+pub fn Block.nodes(b: Block) -> [Node] { b.nodes.view_of() }
+
+/// The spans of the block.
+pub fn Block.spans(b: Block) -> [Span] { b.spans.view_of() }
+
+/// The bytes of block text in `start..end`.
+pub fn Block.bytes(b: Block, start: u32, end: u32) -> [u8] {
+    let s = start.to_u64()
+    let e = end.to_u64()
+    let all: [u8] = b.text
+    if s <= e && e <= all.len() { all[s..e] } else { all[0..0] }
+}
+
+/// The block text in `start..end` as text. The range must not cut a character.
+pub fn Block.str(b: Block, start: u32, end: u32) -> view str {
+    let s = start.to_u64()
+    let e = end.to_u64()
+    if s <= e && e <= b.text.len() && b.text.is_char_boundary(s) && b.text.is_char_boundary(e) { b.text[s..e] } else { b.text[0..0] }
+}
+
+/// The target of link `ix`, or an empty slice.
+pub fn Block.link(b: Block, ix: u32) -> [u8] {
+    if ix.to_u64() >= b.links.len() { return b.bytes(0, 0) }
+    let r = b.links[ix.to_u64()]
+    b.bytes(r.0, r.1)
+}
+
+/// The span range of table cell `ix`.
+pub fn Block.cell(b: Block, ix: u64) -> (u32, u32) {
+    if ix < b.cells.len() { b.cells[ix] } else { (0, 0) }
+}
+
+/// The alignment at `ix`.
+pub fn Block.align(b: Block, ix: u64) -> Align {
+    if ix < b.aligns.len() { b.aligns[ix] } else { .Left }
+}
+
+/// The byte range of the block in the document source.
+pub fn Block.source(b: Block) -> (u64, u64) { (b.src_start, b.src_end) }
+
+/// Copies `bytes` to `out` without the characters that can harm a layout: C0 and C1 controls,
+/// DEL, bidirectional overrides and the byte order mark. In prose a tab or a line break becomes
+/// a space. In code (`code` true) a tab and a line feed stay.
+pub fn push_clean(mut out: Vec<u8>, bytes: [u8], code: bool) {
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        if b >= 0x20 && b < 0x7f {
+            // Copy a run of plain ASCII in one step.
+            let end = at + 1
+            while end < n && bytes[end] >= 0x20 && bytes[end] < 0x7f { end = end + 1 }
+            out.push_bytes(bytes[at..end])
+            at = end
+            continue
+        }
+        if b < 0x80 {
+            if b == '\t' || b == '\n' {
+                out.push(if code { b } else { ' ' })
+            }
+            at = at + 1
+            continue
+        }
+        let len = char_len(b)
+        if b < 0xc2 || at + len > n {
+            // Not the start of a character: skip the byte.
+            at = at + 1
+            continue
+        }
+        let c = char_at(bytes, at)
+        if c == 0x2028 || c == 0x2029 {
+            out.push(if code { '\n' } else { ' ' })
+        } else if !is_unsafe_char(c) {
+            out.push_bytes(bytes[at..at + len])
+        }
+        at = at + len
+    }
+}
+
+/// True for a character that the view never draws.
+pub fn is_unsafe_char(c: u32) -> bool {
+    (c >= 0x80 && c <= 0x9f) || c == 0x061c || c == 0x200e || c == 0x200f
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff
+        || (c >= 0xfff9 && c <= 0xfffb) || c == 0xad
+}
+
+priv const K_QUOTE: u8 = 1
+priv const K_LIST: u8 = 2
+priv const K_ITEM: u8 = 3
+
+/// Turns events into blocks. `open` holds the kind of each open container. Only the first
+/// `MAX_DEPTH` of them have nodes.
+priv struct Builder {
+    out: Vec<Block>
+    cur: Block
+    open: Vec<u8>
+    started: bool
+    base: u64
+    // Scratch for table rows.
+    row: Vec<md.Span>
+}
+
+fn Builder.new(base: u64) -> Builder {
+    Builder { out: [], cur: Block.new(base), open: [], started: false, base, row: [] }
+}
+
+/// Closes what is still open and gives the blocks.
+fn Builder.into_blocks(move bld: Builder) -> Vec<Block> {
+    // An event stream that ends inside a container still gives a block.
+    while bld.open.len() > 0 {
+        let top = bld.open[bld.open.len() - 1]
+        bld.pop(top)
+    }
+    bld.finish_if_closed()
+    let Builder { out, .. } = move bld
+    out
+}
+
+priv fn Builder.begin(mut bld: Builder, src: md.Span) {
+    if !bld.started {
+        bld.cur = Block.new(bld.base + src.start)
+        bld.started = true
+    }
+    let end = bld.base + src.end
+    if end > bld.cur.src_end { bld.cur.src_end = end }
+}
+
+priv fn Builder.finish_if_closed(mut bld: Builder) {
+    if bld.started && bld.open.len() == 0 {
+        let done = std.mem.replace(mut bld.cur, Block.new(0))
+        let raw = std.mem.replace(mut done.raw, [])
+        // The text came from valid UTF-8 and lost whole characters only.
+        done.text = std.Vec.into_str_lossy(move raw)
+        bld.out.push(move done)
+        bld.started = false
+    }
+}
+
+priv fn Builder.push_open(mut bld: Builder, kind: u8, node: Node) {
+    if bld.open.len() < MAX_DEPTH { bld.cur.nodes.push(node) }
+    bld.open.push(kind)
+}
+
+/// Closes containers up to and including the innermost one of `kind`.
+priv fn Builder.pop(mut bld: Builder, kind: u8) {
+    if !bld.open.contains(kind) { return }
+    while bld.open.len() > 0 {
+        let top = bld.open.pop() ?? 0
+        if bld.open.len() < MAX_DEPTH {
+            bld.cur.nodes.push(if top == K_QUOTE { Node.EndQuote } else if top == K_LIST { Node.EndList } else { Node.EndItem })
+        }
+        if top == kind { break }
+    }
+}
+
+/// Adds a span for block text from `start` to the end. A span joins the one before it when
+/// both have one style and both belong to the inline run that starts at span `first`.
+priv fn push_span(mut b: Block, first: u64, start: u64, flags: u8, link: u32) {
+    let end = b.raw.len()
+    if end == start && (flags & BREAK) == 0 { return }
+    let n = b.spans.len()
+    if n > first && (flags & BREAK) == 0 {
+        let last = b.spans[n - 1]
+        if last.flags == flags && last.link == link && last.end.to_u64() == start {
+            b.spans[n - 1].end = end.to_u32()
+            return
+        }
+    }
+    b.spans.push(Span { start: start.to_u32(), end: end.to_u32(), flags, link })
+}
+
+priv fn push_link(mut b: Block, dest: [u8], prefix: str) -> u32 {
+    let start = b.raw.len()
+    b.raw.push_bytes(prefix)
+    push_clean(mut b.raw, dest, false)
+    b.links.push((start.to_u32(), b.raw.len().to_u32()))
+    (b.links.len() - 1).to_u32()
+}
+
+/// The open styles while inline events arrive.
+@derive(Copy)
+priv struct InlineState {
+    bold: u32 = 0
+    italic: u32 = 0
+    strike: u32 = 0
+    link: u32 = NO_LINK
+    first: u64 = 0
+}
+
+priv fn inline_event(mut b: Block, mut st: InlineState, ev: md.Inline) {
+    let flags: u8 = (if st.bold > 0 { BOLD } else { 0 }) | (if st.italic > 0 { ITALIC } else { 0 }) | (if st.strike > 0 { STRIKE } else { 0 })
+    match ev {
+        .Text { text } | .Html { text } => {
+            let start = b.raw.len()
+            push_clean(mut b.raw, text, false)
+            push_span(mut b, st.first, start, flags, st.link)
+        }
+        .Code { text } => {
+            let start = b.raw.len()
+            push_clean(mut b.raw, text, false)
+            push_span(mut b, st.first, start, flags | CODE, st.link)
+        }
+        .Autolink { kind, text, safe } => {
+            let to = if !safe { NO_LINK } else {
+                match kind {
+                    .Email => push_link(mut b, text, "mailto:")
+                    .Www => push_link(mut b, text, "http://")
+                    _ => push_link(mut b, text, "")
+                }
+            }
+            let start = b.raw.len()
+            push_clean(mut b.raw, text, false)
+            push_span(mut b, st.first, start, flags, to)
+        }
+        .Open { tag } => match tag {
+            .Strong => st.bold = st.bold + 1
+            .Em => st.italic = st.italic + 1
+            .Del => st.strike = st.strike + 1
+        }
+        .Close { tag } => match tag {
+            .Strong => st.bold = if st.bold > 0 { st.bold - 1 } else { 0 }
+            .Em => st.italic = if st.italic > 0 { st.italic - 1 } else { 0 }
+            .Del => st.strike = if st.strike > 0 { st.strike - 1 } else { 0 }
+        }
+        .Link { dest, safe, .. } | .Image { dest, safe, .. } => {
+            st.link = if !safe { NO_LINK } else if dest.len() == 0 { EMPTY_LINK } else { push_link(mut b, dest, "") }
+        }
+        .EndLink | .EndImage => st.link = NO_LINK
+        .Break { kind } => match kind {
+            .Soft => {
+                let start = b.raw.len()
+                b.raw.push(' ')
+                push_span(mut b, st.first, start, flags, st.link)
+            }
+            .Hard => push_span(mut b, st.first, b.raw.len(), BREAK, NO_LINK)
+        }
+    }
+}
+
+/// Parses inline Markdown in `bytes` and adds its spans to `b`. Returns the first span and
+/// the span count.
+priv fn inline_into(mut b: Block, mut inlines: md.Inlines, bytes: [u8], cell: bool) -> (u32, u32) {
+    let first = b.spans.len()
+    let st = InlineState { first }
+    if cell {
+        inlines.parse_cell(bytes) { ev => inline_event(mut b, mut st, ev) }
+    } else {
+        inlines.parse(bytes) { ev => inline_event(mut b, mut st, ev) }
+    }
+    (first.to_u32(), (b.spans.len() - first).to_u32())
+}
+
+/// Adds `bytes` as plain text, with a hard break at each line end. Raw HTML shows this way:
+/// as the text that it is.
+priv fn plain_into(mut b: Block, bytes: [u8]) -> (u32, u32) {
+    let first = b.spans.len()
+    let n = bytes.len()
+    while n > 0 && (bytes[n - 1] == '\n' || bytes[n - 1] == ' ') { n = n - 1 }
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(bytes, at, n, '\n')
+        let start = b.raw.len()
+        push_clean(mut b.raw, bytes[at..end], false)
+        push_span(mut b, first, start, 0, NO_LINK)
+        if end < n { push_span(mut b, first, b.raw.len(), BREAK, NO_LINK) }
+        at = end + 1
+    }
+    (first.to_u32(), (b.spans.len() - first).to_u32())
+}
+
+priv fn task_of(t: md.TaskState) -> Task {
+    match t {
+        .None => .None
+        .Unchecked => .Open
+        .Checked => .Done
+    }
+}
+
+priv fn align_of(a: md.Align) -> Align {
+    match a {
+        .None | .Left => .Left
+        .Center => .Center
+        .Right => .Right
+    }
+}
+
+priv fn table_into(mut bld: Builder, mut inlines: md.Inlines, table: [u8], heads: [md.TableColumn], body: u64) {
+    let cols = std.num.min(heads.len(), MAX_COLUMNS)
+    if cols == 0 { return }
+    let cells = bld.cur.cells.len()
+    let aligns = bld.cur.aligns.len()
+    for i in 0..cols {
+        bld.cur.aligns.push(align_of(heads[i].align))
+        let cell = inline_into(mut bld.cur, mut inlines, heads[i].cell.slice(table), true)
+        bld.cur.cells.push(cell)
+    }
+    let rows: u64 = 1
+    let at = std.num.min(body, table.len())
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), '\n')
+        let line = table[at..end]
+        md.split_table_row(line, mut bld.row)
+        for i in 0..cols {
+            if i < bld.row.len() {
+                let cell = inline_into(mut bld.cur, mut inlines, bld.row[i].slice(line), true)
+                bld.cur.cells.push(cell)
+            } else {
+                bld.cur.cells.push((bld.cur.spans.len().to_u32(), 0))
+            }
+        }
+        rows = rows + 1
+        at = end + 1
+    }
+    bld.cur.nodes.push(.Table { cells: cells.to_u32(), cols: cols.to_u32(), rows: rows.to_u32(), aligns: aligns.to_u32() })
+}
+
+/// The first word of a fence info string: the language name.
+priv fn language_of(info: [u8]) -> [u8] {
+    let n = info.len()
+    let s: u64 = 0
+    while s < n && (info[s] == ' ' || info[s] == '\t') { s = s + 1 }
+    let e = s
+    while e < n && info[e] != ' ' && info[e] != '\t' && info[e] != ',' && info[e] != '{' { e = e + 1 }
+    info[s..std.num.min(e, s + 32)]
+}
+
+priv fn convert(mut bld: Builder, batch: md.Batch, mut inlines: md.Inlines) {
+    let events = batch.events
+    for i in 0..events.len() {
+        bld.begin(batch.sources[i])
+        match events[i] {
+            .Quote { count } => {
+                for _ in 0..std.num.min(count, MAX_DEPTH * 2) { bld.push_open(K_QUOTE, .Quote) }
+            }
+            .EndQuote { count } => {
+                for _ in 0..std.num.min(count, bld.open.len()) { bld.pop(K_QUOTE) }
+            }
+            .Item { kind, position, task } => {
+                let ordered = kind is .Ordered { .. }
+                if position is .First { fit } {
+                    bld.push_open(K_LIST, .List { ordered, tight: fit is .Tight })
+                }
+                let number = match kind {
+                    .Ordered { start } => start
+                    .Bullet => 0
+                }
+                bld.push_open(K_ITEM, .Item { number, task: task_of(task) })
+            }
+            .EndItem => bld.pop(K_ITEM)
+            .EndList { count, .. } => {
+                for _ in 0..std.num.min(count, bld.open.len()) { bld.pop(K_LIST) }
+            }
+            .Heading { level, text } => {
+                let r = inline_into(mut bld.cur, mut inlines, text.slice(batch.text), false)
+                bld.cur.nodes.push(.Heading { level: std.num.clamp(level, 1, 6).to_u8(), first: r.0, count: r.1 })
+            }
+            .Para { text, .. } => {
+                let r = inline_into(mut bld.cur, mut inlines, text.slice(batch.text), false)
+                bld.cur.nodes.push(.Para { first: r.0, count: r.1, tight: md.is_tight_para(events, i) })
+            }
+            .Raw { text } => {
+                let r = plain_into(mut bld.cur, text.slice(batch.text))
+                bld.cur.nodes.push(.Para { first: r.0, count: r.1, tight: false })
+            }
+            .Rule => {
+                bld.cur.nodes.push(.Rule)
+            }
+            .Code { info, text } => {
+                let lang = bld.cur.raw.len()
+                push_clean(mut bld.cur.raw, language_of(info.slice(batch.text)), false)
+                let start = bld.cur.raw.len()
+                push_clean(mut bld.cur.raw, text.slice(batch.text), true)
+                bld.cur.nodes.push(.Code { lang: lang.to_u32(), lang_end: start.to_u32(), start: start.to_u32(), end: bld.cur.raw.len().to_u32() })
+            }
+            .Table { text, layout } => {
+                if layout.start <= layout.end && layout.end <= batch.columns.len() {
+                    table_into(mut bld, mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body)
+                }
+            }
+        }
+        bld.finish_if_closed()
+    }
+}
+
+/// Parses `text` as GitHub Flavored Markdown into top-level blocks. `base` is the offset of
+/// `text` in the document source. A block text of more than 4 GiB is cut.
+pub fn parse_blocks(mut stream: md.EventStream, text: str, base: u64) -> Vec<Block> {
+    let bld = Builder.new(base)
+    stream.reset()
+    stream.feed(text) { batch, mut inlines => convert(mut bld, batch, mut inlines) }
+    stream.finish { batch, mut inlines => convert(mut bld, batch, mut inlines) }
+    Builder.into_blocks(move bld)
+}
+
+/// Takes over the layout of `old`, the form of this block before the text grew, so that
+/// layout can continue from it.
+fn Block.adopt(mut b: Block, move old: Block) {
+    b.prev.clear()
+    old.prev.clear()
+    b.prev.push(move old)
+}

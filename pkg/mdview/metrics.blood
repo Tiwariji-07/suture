@@ -1,0 +1,223 @@
+/// Advance widths of the fonts of a `Theme`. Layout runs outside `draw`, where `ui.View` cannot
+/// measure, so it sums the advances of a table that the caller fills one time from its window.
+namespace suture.mdview
+
+priv const FIRST: u8 = 32
+priv const COUNT: u64 = 95
+
+/// The advances of one face at one size.
+pub struct FontTable {
+    priv face: u8
+    priv size: f32
+    priv ascent: f32
+    priv descent: f32
+    /// One advance for each byte from 32 to 126.
+    priv ascii: Vec<f32>
+    /// CJK and emoji.
+    priv wide: f32
+    /// Any other character outside ASCII.
+    priv other: f32
+}
+
+/// The tables of all fonts in a theme.
+pub struct Metrics {
+    priv fonts: Vec<FontTable>
+}
+
+/// A font for layout: a table and the factor from the table size to the wanted size.
+@derive(Copy)
+pub struct Sized {
+    pub ix: u64
+    pub k: f32
+    pub face: u8
+    pub size: f32
+}
+
+/// Ratios of the system font, used when no host answers.
+priv const ASCENT: f32 = 0.9668
+priv const DESCENT: f32 = 0.2109
+
+priv fn estimate_advance(b: u8, mono: bool) -> f32 {
+    if mono { return 0.6 }
+    match b {
+        ' ' | '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | 'j' | 'l' | '|' | 'I' => 0.28
+        '(' | ')' | '[' | ']' | '{' | '}' | 'f' | 't' | 'r' | '-' | '`' | '"' | '/' | '\\' | '*' => 0.36
+        'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.86
+        x if x >= 'A' && x <= 'Z' => 0.68
+        x if x >= '0' && x <= '9' => 0.62
+        _ => 0.56
+    }
+}
+
+priv fn table_sizes(theme: Theme) -> Vec<(u8, f32)> {
+    let f = theme.faces
+    let s = theme.sizes
+    let want: Vec<(u8, f32)> = [
+        (f.regular, s.text), (f.bold, s.text), (f.italic, s.text), (f.bold_italic, s.text),
+        (f.semibold, s.h1), (f.semibold, s.h2), (f.semibold, s.h3), (f.semibold, s.h4),
+        (f.semibold, s.table_text), (f.regular, s.table_text),
+        (f.mono, s.text * s.code_scale), (f.mono, s.block_text), (f.mono, s.label_text),
+    ]
+    let out: Vec<(u8, f32)> = []
+    for w in want {
+        let seen = false
+        for o in out {
+            if o.0 == w.0 && o.1 == w.1 { seen = true }
+        }
+        if !seen && w.1 > 0.0 { out.push(w) }
+    }
+    out
+}
+
+/// Tables from fixed ratios: for tests and for a window that cannot measure.
+pub fn Metrics.estimate(theme: Theme) -> Metrics {
+    let fonts: Vec<FontTable> = []
+    for fs in table_sizes(theme) {
+        let mono = fs.0 == theme.faces.mono
+        let ascii: Vec<f32> = Vec.with_capacity<f32>(COUNT)
+        for i in 0..COUNT {
+            ascii.push(estimate_advance(FIRST + i.to_u8(), mono) * fs.1)
+        }
+        fonts.push(FontTable {
+            face: fs.0, size: fs.1, ascent: ASCENT * fs.1, descent: DESCENT * fs.1,
+            ascii, wide: fs.1, other: (if mono { 0.6 } else { 0.56 }) * fs.1,
+        })
+    }
+    Metrics { fonts }
+}
+
+/// Tables from a measuring function. `advance(text, face, size)` gives the width of one line of
+/// `text` in points, and `vertical(face, size)` gives the ascent and the descent, or zeros to
+/// keep the ratios of the system font.
+pub fn Metrics.measure(theme: Theme, advance: |[u8], u8, f32| -> f32, vertical: |u8, f32| -> (f32, f32)) -> Metrics {
+    let fonts: Vec<FontTable> = []
+    let one: [u8; 1] = [0]
+    for fs in table_sizes(theme) {
+        let ascii: Vec<f32> = Vec.with_capacity<f32>(COUNT)
+        for i in 0..COUNT {
+            one[0] = FIRST + i.to_u8()
+            let w = advance(one, fs.0, fs.1)
+            let mono = fs.0 == theme.faces.mono
+            ascii.push(if std.f32.is_finite(w) && w > 0.0 { w } else { estimate_advance(one[0], mono) * fs.1 })
+        }
+        let wide = advance("中", fs.0, fs.1)
+        let other = advance("ñ", fs.0, fs.1)
+        let (asc, desc) = vertical(fs.0, fs.1)
+        let ok = std.f32.is_finite(asc) && std.f32.is_finite(desc) && asc > 0.0 && desc >= 0.0
+        fonts.push(FontTable {
+            face: fs.0, size: fs.1,
+            ascent: if ok { asc } else { ASCENT * fs.1 },
+            descent: if ok { desc } else { DESCENT * fs.1 },
+            ascii,
+            wide: if std.f32.is_finite(wide) && wide > 0.0 { wide } else { fs.1 },
+            other: if std.f32.is_finite(other) && other > 0.0 { other } else { 0.56 * fs.1 },
+        })
+    }
+    Metrics { fonts }
+}
+
+/// Tables measured in an open window. A closed or headless-test window gives the estimate.
+pub fn Metrics.from_window(sh: ui.Window, theme: Theme) -> Metrics needs { ui.WindowHost } {
+    if !sh.is_open() || sh.measure_text("M", theme.sizes.text, theme.faces.regular, "") <= 0.0 {
+        return Metrics.estimate(theme)
+    }
+    let none: [u8; 0] = []
+    Metrics.measure(theme,
+        { (text: [u8], face: u8, size: f32) -> f32 => sh.measure_bytes(text, size, face, none) },
+        { (face: u8, size: f32) -> (f32, f32) =>
+            match sh.font_metrics(size, face) {
+                .Some(m) => (m.ascent, m.descent)
+                .None => (0.0, 0.0)
+            }
+        })
+}
+
+/// The table to use for `face` at `size`: an exact one, or the nearest size of that face scaled.
+pub fn Metrics.font(m: Metrics, face: u8, size: f32) -> Sized {
+    let best: u64 = 0
+    let found = false
+    let gap: f32 = 0.0
+    for i in 0..m.fonts.len() {
+        let t = m.fonts[i]
+        if t.face != face { continue }
+        let d = std.f32.abs(t.size - size)
+        if !found || d < gap {
+            best = i
+            gap = d
+            found = true
+        }
+    }
+    if !found || m.fonts[best].size <= 0.0 { return Sized { ix: best, k: 1.0, face, size } }
+    Sized { ix: best, k: size / m.fonts[best].size, face, size }
+}
+
+/// Distance from the baseline up to the top of the font.
+pub fn Metrics.ascent(m: Metrics, f: Sized) -> f32 {
+    if f.ix >= m.fonts.len() { return ASCENT * f.size }
+    m.fonts[f.ix].ascent * f.k
+}
+
+/// Distance from the baseline down to the bottom of the font.
+pub fn Metrics.descent(m: Metrics, f: Sized) -> f32 {
+    if f.ix >= m.fonts.len() { return DESCENT * f.size }
+    m.fonts[f.ix].descent * f.k
+}
+
+/// True for a character that takes two columns: CJK, Hangul, fullwidth forms and emoji.
+pub fn is_wide(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60)
+        || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd)
+}
+
+/// True for a character that adds no width: combining marks, joiners and variation selectors.
+pub fn is_zero_width(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0x200b && c <= 0x200d) || (c >= 0xfe00 && c <= 0xfe0f)
+        || c == 0x2060 || c == 0xfeff || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x20d0 && c <= 0x20ff)
+        || (c >= 0xe0100 && c <= 0xe01ef)
+}
+
+/// The byte length of the UTF-8 character that starts with `lead`.
+@inline
+pub fn char_len(lead: u8) -> u64 {
+    if lead < 0x80 { 1 } else if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 }
+}
+
+/// Decodes the character at `at`. The text must be valid UTF-8.
+pub fn char_at(text: [u8], at: u64) -> u32 {
+    let b0 = text[at]
+    let n = char_len(b0)
+    if n == 1 || at + n > text.len() { return b0.to_u32() }
+    let c: u32 = if n == 2 { (b0 & 0x1f).to_u32() } else if n == 3 { (b0 & 0x0f).to_u32() } else { (b0 & 0x07).to_u32() }
+    for i in 1..n {
+        c = (c << 6) | (text[at + i] & 0x3f).to_u32()
+    }
+    c
+}
+
+/// The advance of the character at `at`, which is `n` bytes long.
+@inline
+pub fn Metrics.char_width(m: Metrics, f: Sized, text: [u8], at: u64, n: u64) -> f32 {
+    if f.ix >= m.fonts.len() { return 0.56 * f.size }
+    let t = m.fonts[f.ix]
+    let b = text[at]
+    if n == 1 {
+        if b >= FIRST && b < 127 { return t.ascii[(b - FIRST).to_u64()] * f.k }
+        return 0.0
+    }
+    let c = char_at(text, at)
+    if is_zero_width(c) { 0.0 } else if is_wide(c) { t.wide * f.k } else { t.other * f.k }
+}
+
+/// The width of one line of `text` in font `f`.
+pub fn Metrics.width(m: Metrics, f: Sized, text: [u8]) -> f32 {
+    let w: f32 = 0.0
+    let at: u64 = 0
+    let end = text.len()
+    while at < end {
+        let n = std.num.min(char_len(text[at]), end - at)
+        w = w + m.char_width(f, text, at, n)
+        at = at + n
+    }
+    w
+}

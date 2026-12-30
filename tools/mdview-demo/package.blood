@@ -1,0 +1,12 @@
+/// A small window that shows a Markdown sample through `suture.mdview`.
+Package {
+    name: "mdview-demo"
+    version: "0.1.0"
+    entry: "mdview_demo.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "suture.mdview" }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

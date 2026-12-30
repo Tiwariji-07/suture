@@ -1,0 +1,144 @@
+namespace suture.mdview
+
+priv enum Sent {
+    Link { href: str }
+    Copy { id: u64 }
+}
+
+priv struct App {
+    doc: Document
+    theme: Theme
+    vis: Visible
+    got: Vec<Sent>
+}
+
+priv fn app(text: str) -> App {
+    let theme = Theme.dark()
+    let doc = Document.from_text(text)
+    doc.layout(400.0, theme, Metrics.estimate(theme))
+    App { doc, theme, vis: Visible.all(), got: [] }
+}
+
+priv fn draw(a: App, mut v: ui.View<Sent>) {
+    view(mut v, "md", a.doc, a.theme, a.vis, { href => Sent.Link { href: href.clone() } }, { id => Sent.Copy { id } })
+}
+
+priv fn draw_scrolled(a: App, mut v: ui.View<Sent>) {
+    v.scroll("scroll", ui.Box { h: .Fill }) { mut v => draw(a, mut v) }
+}
+
+priv fn on(mut a: App, move msg: Sent, move cmds: ui.Cmds<Sent>) -> ui.Cmds<Sent> {
+    a.got.push(move msg)
+    move cmds
+}
+
+/// The text marks and the shape marks of the last frame.
+priv fn painted(w: ui.Scene<Sent>) -> (u64, u64) {
+    (w.slab.v.decl.paint_texts.len(), w.slab.v.decl.paints.len())
+}
+
+priv fn click(mut w: ui.Scene<Sent>, mut a: App, x: f32, y: f32) {
+    w.input_with(mut a, .Move { x, y }, draw, on)
+    w.input_with(mut a, .Down { x, y }, draw, on)
+    w.input_with(mut a, .Up { x, y }, draw, on)
+}
+
+test "the view paints the runs and shapes of the layout" {
+    let a = app("# Title\n\ntext with `code`\n\n- item\n")
+    let w = ui.Scene.open<Sent>(256, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let runs: u64 = 0
+    let decos: u64 = 0
+    for i in 0..a.doc.blocks().len() {
+        runs = runs + a.doc.block_layout(i).runs.len()
+        decos = decos + a.doc.block_layout(i).decos.len()
+    }
+    assert runs == 4
+    assert painted(w).0 == runs
+    // The shapes of the blocks: the fill of the inline code and the bullet.
+    assert decos == 2
+    assert painted(w).1 == decos
+}
+
+test "a click on a link sends the link message" {
+    let a = app("first para\n\nsee [the docs](https://example.com/docs) now")
+    let w = ui.Scene.open<Sent>(256, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let hit = a.doc.block_layout(1).hits[0]
+    let x = hit.x + hit.w / 2.0
+    let y = a.doc.top(1) + hit.y + hit.h / 2.0
+    click(mut w, mut a, x, y)
+    assert a.got.len() == 1
+    assert a.got[0] is .Link { href } && href == "https://example.com/docs"
+    // A click beside the link sends nothing.
+    click(mut w, mut a, hit.x + hit.w + 30.0, y)
+    assert a.got.len() == 1
+}
+
+test "a click on the copy button sends the copy message" {
+    let a = app("intro\n\n```sh\necho hi\n```\n")
+    let w = ui.Scene.open<Sent>(256, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let btn = a.doc.block_layout(1).buttons[0]
+    let side = a.theme.sizes.button_height
+    click(mut w, mut a, btn.right - side / 2.0, a.doc.top(1) + btn.y + side / 2.0)
+    assert a.got.len() == 1
+    assert a.got[0] is .Copy { id } && a.doc.code(id) == "echo hi"
+}
+
+test "the view draws only the visible part" {
+    let text = ""
+    for i in 0..400u64 { text.push("paragraph number ${i}\n\n") }
+    let a = app(text)
+    let w = ui.Scene.open<Sent>(1024, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_scrolled)
+    assert painted(w).0 == 400
+    a.vis = Visible { top: 4000.0, bottom: 4600.0 }
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_scrolled)
+    assert painted(w).0 > 10 && painted(w).0 < 60
+    // The space of the document stays the same.
+    let .Some(r) = w.rect_of(ui.key("scroll").child("md")) else { assert false; return }
+    assert std.f32.abs(r.h - a.doc.height()) < 0.5
+}
+
+test "a long code block draws only the visible rows" {
+    let text = "```\n"
+    for i in 0..3000u64 { text.push("line ${i}\n") }
+    text.push("```\n")
+    let a = app(text)
+    a.vis = Visible { top: 20000.0, bottom: 20600.0 }
+    let w = ui.Scene.open<Sent>(64, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert painted(w).0 > 20 && painted(w).0 < 80
+    // The fill of the block is cut to the window and its margin.
+    assert w.slab.v.decl.paints[0].mark.at.h < 2000.0
+}
+
+test "the copied mark replaces the copy icon" {
+    let a = app("```\nx\n```\n")
+    let w = ui.Scene.open<Sent>(64, 400.0, 600.0)
+    let plain = ui.FakeShell {}
+    let _ = w.step_with(a, mut plain, ui.OutlineText {}, draw)
+    let before = painted(w)
+    a.vis = Visible { copied: code_id(0, 0) }
+    w.invalidate()
+    let _ = w.step_with(a, mut plain, ui.OutlineText {}, draw)
+    // A check mark in place of the three shapes of the icon.
+    assert painted(w).0 == before.0 + 1
+    assert painted(w).1 + 3 == before.1
+}
+
+test "an empty document draws nothing" {
+    let a = app("")
+    let w = ui.Scene.open<Sent>(64, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert painted(w).0 == 0
+    assert a.doc.height() == 0.0
+}

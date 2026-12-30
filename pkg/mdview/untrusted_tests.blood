@@ -1,0 +1,192 @@
+/// Text from an agent is not trusted: these tests feed the view what a hostile or broken
+/// stream can hold.
+namespace suture.mdview
+
+priv fn laid_out(text: str, width: f32) -> Document {
+    let d = Document.new()
+    d.append(text)
+    let theme = Theme.dark()
+    d.layout(width, theme, Metrics.estimate(theme))
+    d
+}
+
+/// All text that the layout of `d` draws.
+priv fn drawn(d: Document) -> str {
+    let out = ""
+    for i in 0..d.blocks().len() {
+        let lay = d.block_layout(i)
+        for r in lay.runs { out.push(lay.run_text(r)) }
+    }
+    out
+}
+
+test "control characters do not reach the layout" {
+    let d = Document.from_text("a\u{1b}[31mb\u{7}c\u{0}d\u{8}e\u{7f}f")
+    assert d.dump() == "p \"a[31mbcdef\"\n"
+    // C1 controls, bidirectional overrides, the byte order mark and the soft hyphen.
+    let e = Document.from_text("x\u{9b}y\u{202e}z\u{2066}w\u{feff}v\u{200f}u\u{ad}t")
+    assert e.dump() == "p \"xyzwvut\"\n"
+    // A line or paragraph separator is a space in prose.
+    let f = Document.from_text("a\u{2028}b\u{2029}c\td")
+    assert f.dump() == "p \"a b c d\"\n"
+}
+
+test "control characters do not reach code, links or labels" {
+    let d = Document.from_text("```ru\u{1b}st\nlet\u{7} a\u{202e} = 1;\r\n\u{0}x\n```\n")
+    assert d.dump() == "code(rust) \"let a = 1;\\nx\\n\"\n"
+    let e = Document.from_text("[te\u{1b}xt](http://a.b/\u{202e}c)")
+    assert e.dump() == "p <http://a.b/c>\"text\"\n"
+}
+
+test "a target with a script scheme is not a link" {
+    assert Document.from_text("[x](javascript:alert(1)) [y](data:text/html,x) [z](vbscript:x)").dump() == "p \"x y z\"\n"
+    assert Document.from_text("<javascript:alert(1)>").dump() == "p \"javascript:alert(1)\"\n"
+}
+
+test "a very long word wraps inside the width" {
+    let word = ""
+    for _ in 0..20000u64 { word.push("abcdefghij") }
+    let d = laid_out(word, 300.0)
+    let lay = d.block_layout(0)
+    assert lay.runs.len() > 1000
+    for r in lay.runs { assert r.x + r.w <= 300.5 }
+    assert d.height() > 1000.0
+    assert drawn(d).len() == word.len()
+}
+
+test "a very long code line wraps inside the block" {
+    let text = "```\n"
+    for _ in 0..20000u64 { text.push("0123456789") }
+    let d = laid_out(text, 300.0)
+    let lay = d.block_layout(0)
+    assert lay.runs.len() > 1000
+    for r in lay.runs { assert r.x + r.w <= 300.5 }
+}
+
+test "very long inline code and links wrap" {
+    let text = "see `"
+    for _ in 0..2000u64 { text.push("code") }
+    text.push("` and [")
+    for _ in 0..200u64 { text.push("link") }
+    text.push("](http://x.y)")
+    let d = laid_out(text, 240.0)
+    d.finish()
+    let theme = Theme.dark()
+    d.layout(240.0, theme, Metrics.estimate(theme))
+    let lay = d.block_layout(0)
+    assert lay.runs.len() > 50
+    for r in lay.runs { assert r.x + r.w <= 245.0 }
+    for deco in lay.decos { assert deco.x >= -0.01 && deco.x + deco.w <= 245.0 }
+    assert lay.hits.len() > 10
+}
+
+test "deep quotes and lists stop to nest" {
+    let quotes = ""
+    for _ in 0..5000u64 { quotes.push(">") }
+    quotes.push(" deep\n")
+    let d = laid_out(quotes, 300.0)
+    let nodes = d.blocks()[0].nodes()
+    assert nodes.len() <= 2 * MAX_DEPTH + 1
+    assert drawn(d) == "deep"
+    for r in d.block_layout(0).runs { assert r.x < 300.0 }
+
+    let list = ""
+    for i in 0..200u64 {
+        for _ in 0..i { list.push("  ") }
+        list.push("- level\n")
+    }
+    let e = laid_out(list, 300.0)
+    for i in 0..e.blocks().len() {
+        for r in e.block_layout(i).runs { assert r.x < 300.0 }
+    }
+}
+
+test "a table with too many columns keeps the first ones" {
+    let head = "|"
+    let rule = "|"
+    for i in 0..500u64 {
+        head.push(" c${i} |")
+        rule.push("---|")
+    }
+    let d = laid_out("${head}\n${rule}\n${head}\n", 400.0)
+    assert d.blocks()[0].nodes()[0] is .Table { cols, rows, .. } && cols.to_u64() == MAX_COLUMNS && rows == 2
+    assert d.height() > 0.0
+}
+
+test "many open markers do not slow the repair down" {
+    for marker in ["*", "_", "`", "[", "~", "**a ", "[a](", "![", "\\", "&", "<", "|"] {
+        let text = "start "
+        for _ in 0..5000u64 { text.push(marker) }
+        let d = Document.new()
+        // Two deltas, so that the repair runs on the long text twice.
+        d.append(text)
+        d.append(" end")
+        let theme = Theme.dark()
+        d.layout(300.0, theme, Metrics.estimate(theme))
+        d.finish()
+        d.layout(300.0, theme, Metrics.estimate(theme))
+        assert d.blocks().len() >= 1
+    }
+}
+
+test "empty and white space text" {
+    for text in ["", " ", "\n", "\n\n\n", "\t", "   \n   \n", "\r\n\r\n", "\u{feff}"] {
+        let d = laid_out(text, 300.0)
+        assert d.blocks().len() == 0
+        assert d.height() == 0.0
+        d.finish()
+        assert d.blocks().len() == 0
+    }
+}
+
+test "a width that is not a number does not break the layout" {
+    let d = Document.from_text("some text to lay out\n\n```\ncode\n```\n")
+    let theme = Theme.dark()
+    let metrics = Metrics.estimate(theme)
+    for width in [0.0f32, -50.0, 1.0, 1.0e30, 0.0 / 0.0, 1.0 / 0.0] {
+        d.layout(width, theme, metrics)
+        assert std.f32.is_finite(d.height()) && d.height() > 0.0
+        assert d.width() >= 32.0
+    }
+}
+
+priv const ALPHABET: [str; 32] = [
+    "a", "b", " ", " ", "\n", "\n", "\n\n", "*", "**", "_", "`", "```", "~~", "[", "]", "(", ")", "#", "- ", "1. ",
+    "> ", "|", "---", "  ", "    ", "\\", "<", "&", "!", "日", "é", "=",
+]
+
+/// A text of `n` random pieces from the alphabet of Markdown markers.
+priv fn random_text(seed: u64, n: u64) -> str {
+    let state = (seed % 100000 * 7919 + 12345) % 2147483647
+    let out = ""
+    for _ in 0..n {
+        state = (state * 48271 + 11) % 2147483647
+        out.push(ALPHABET[(state / 7) % 32])
+    }
+    out
+}
+
+test "random text streams to the blocks of one parse" (seed: u64) {
+    let theme = Theme.dark()
+    let metrics = Metrics.estimate(theme)
+    for round in 0..40u64 {
+        let text = random_text(seed * 1000 + round, 30 + round * 3)
+        let whole = Document.from_text(text)
+        let d = Document.new()
+        let at: u64 = 0
+        let step = 1 + (seed + round) % 4
+        while at < text.len() {
+            let end = text.floor_char_boundary(std.num.min(at + step, text.len()))
+            let stop = if end > at { end } else { std.num.min(at + 4, text.len()) }
+            d.append(text[at..text.floor_char_boundary(stop)])
+            d.layout(200.0, theme, metrics)
+            assert std.f32.is_finite(d.height())
+            at = text.floor_char_boundary(stop)
+            if at == 0 { break }
+        }
+        d.finish()
+        d.layout(200.0, theme, metrics)
+        assert d.text() == text
+        assert d.dump() == whole.dump()
+    }
+}

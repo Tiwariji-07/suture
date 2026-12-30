@@ -1,0 +1,100 @@
+namespace mdview_demo
+
+/// A Markdown text with every construct that `suture.mdview` draws.
+pub const SAMPLE: str = r#"# Markdown view
+
+A reply from a coding agent is **Markdown**. This view draws it into a native window: *italic*, **bold**, ***both***, ~~strike~~, `inline code` and [links](https://example.com/docs). A bare address such as https://blood-lang.org becomes a link too.
+
+A line can end with a hard break.\
+The next line starts here, and this sentence is long enough to wrap in a narrow window so that you can check the line height of wrapped prose.
+
+## Lists
+
+- An unordered item
+- An item with `code` and a [link](https://example.com)
+  - A nested item
+    - A third level
+- The last item
+
+1. First step
+2. Second step
+   1. A nested step
+   2. Another nested step
+3. Third step
+
+- [x] Parse the text
+- [x] Lay out the blocks
+- [ ] Select and copy text
+
+### Quotes
+
+> A block quote holds prose.
+> It can span lines.
+>
+> - It can hold a list
+> - with two items
+>
+> > And a quote inside a quote.
+
+#### Tables
+
+| Package | Job | Lines |
+|:--------|:---:|------:|
+| `md` | Parses blocks and inlines | 5,300 |
+| `syntax` | Lexes **13** languages | 3,700 |
+| `ui` | Draws the window | 90,000 |
+
+---
+
+##### Code
+
+```rust
+// Reads a file and counts its lines.
+fn count(path: &str) -> Result<usize, std::io::Error> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(text.lines().filter(|line| !line.is_empty()).count())
+}
+```
+
+```ts
+export async function fetchThread(id: string): Promise<Thread> {
+  const res = await fetch(`/api/threads/${id}`, { headers: { accept: "application/json" } });
+  if (!res.ok) throw new Error(`request failed with status ${res.status} for the thread ${id}`);
+  return (await res.json()) as Thread;
+}
+```
+
+```python
+def fib(n: int) -> int:
+    """Return the n-th Fibonacci number."""
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+```
+
+```sh
+$ blood test pkg/mdview/ && blood build mdview_demo.main -o build/mdview-demo
+```
+
+```json
+{ "name": "suture", "private": true, "version": [0, 1, 0], "license": null }
+```
+
+```diff
+@@ -1,3 +1,3 @@
+ fn main() {
+-    println!("old");
++    println!("new");
+ }
+```
+
+```
+plain text keeps its   spacing
+	and a tab moves to the next stop
+```
+
+###### Small print
+
+Wide characters wrap one by one: 日本語のテキストも折り返します。 Emoji stay in the line: 🚀 ✅.
+"#

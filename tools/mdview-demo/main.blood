@@ -1,0 +1,295 @@
+/// A small window for `suture.mdview`.
+///
+///     mdview-demo                      show the sample document
+///     mdview-demo --stream             feed the sample a few characters at a time
+///     mdview-demo --light              use the light theme
+///     mdview-demo --file PATH          show a Markdown file in place of the sample
+///     mdview-demo --screenshot PATH    draw off screen, write a PNG and exit
+///     mdview-demo --partial N          with --screenshot: stop the stream after N bytes
+///     mdview-demo --width N            the window width in points
+///     mdview-demo --bench              time appends to a 10,000-line document
+namespace mdview_demo
+
+priv const PAD: f32 = 24.0
+priv const NOTE_HEIGHT: f32 = 28.0
+
+pub enum Msg {
+    Tick
+    Link { href: str }
+    Copy { id: u64 }
+    Uncopy
+    Resized { w: f32, h: f32 }
+}
+
+struct Options {
+    screenshot: str = ""
+    file: str = ""
+    light: bool = false
+    stream: bool = false
+    bench: bool = false
+    width: f32 = 760.0
+    height: f32 = 0.0
+    partial: u64 = 0
+    bad: bool = false
+}
+
+/// A whole number above zero, or zero for any other text.
+priv fn number(text: str) -> u64 {
+    let n: u64 = 0
+    if text.len() == 0 || text.len() > 9 { return 0 }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return 0 }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+priv fn parse_args(args: [str]) -> Options {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if a == "--light" {
+            o.light = true
+        } else if a == "--stream" {
+            o.stream = true
+        } else if a == "--bench" {
+            o.bench = true
+        } else if i < args.len() && (a == "--screenshot" || a == "--file" || a == "--width" || a == "--height" || a == "--partial") {
+            let value = args[i]
+            i = i + 1
+            if a == "--screenshot" {
+                o.screenshot = value.clone()
+            } else if a == "--file" {
+                o.file = value.clone()
+            } else {
+                let n = number(value)
+                if n == 0 { o.bad = true }
+                if a == "--width" { o.width = n.to_f32() } else if a == "--height" { o.height = n.to_f32() } else { o.partial = n }
+            }
+        } else {
+            o.bad = true
+        }
+    }
+    o
+}
+
+struct Demo {
+    doc: suture.mdview.Document
+    theme: suture.mdview.Theme
+    metrics: suture.mdview.Metrics
+    light: bool
+    /// The text to show, and how many bytes of it the document has.
+    source: str
+    fed: u64
+    streaming: bool
+    width: f32
+    note: str
+    copied: u64
+    /// Text that waits for the clipboard.
+    clip: str
+}
+
+fn Demo.new(o: Options, source: str) -> Demo {
+    let theme = if o.light { suture.mdview.Theme.light() } else { suture.mdview.Theme.dark() }
+    let metrics = suture.mdview.Metrics.estimate(theme)
+    Demo {
+        doc: suture.mdview.Document.new(),
+        theme,
+        metrics,
+        light: o.light,
+        source: source.clone(),
+        fed: 0,
+        streaming: true,
+        width: o.width,
+        note: "",
+        copied: suture.mdview.NO_CODE,
+        clip: "",
+    }
+}
+
+fn Demo.layout(mut s: Demo) {
+    s.doc.layout(s.width - 2.0 * PAD, s.theme, s.metrics)
+}
+
+/// Feeds the source up to byte `to` and ends the stream when all of it is in.
+fn Demo.feed(mut s: Demo, to: u64) {
+    let end = s.source.floor_char_boundary(std.num.min(to, s.source.len()))
+    if end <= s.fed && s.fed < s.source.len() && to > s.fed {
+        // The step ends inside a character: take the whole character.
+        end = std.num.min(s.fed + suture.mdview.char_len(s.source.byte(s.fed)), s.source.len())
+    }
+    if end > s.fed {
+        s.doc.append(s.source[s.fed..end])
+        s.fed = end
+    }
+    if s.fed >= s.source.len() && s.streaming {
+        s.doc.finish()
+        s.streaming = false
+    }
+    s.layout()
+}
+
+priv fn canvas(light: bool) -> ui.Color {
+    if light { ui.Color.srgb(253u8, 253u8, 253u8, 1.0) } else { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }
+}
+
+priv fn draw(s: Demo, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(canvas(s.light)) })
+    v.col("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.all(PAD) }) { mut v =>
+            suture.mdview.view(mut v, "md", s.doc, s.theme, suture.mdview.Visible { copied: s.copied },
+                { href => Msg.Link { href: href.clone() } },
+                { id => Msg.Copy { id } })
+        }
+        if s.note.len() > 0 {
+            let look = v.style(ui.Style {
+                pad: ui.Insets.xy(PAD, 6.0),
+                color: .Some(s.theme.colors.muted),
+                font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true },
+            })
+            v.text_box("note", s.note, .Fill, .Fixed { pt: NOTE_HEIGHT }, look)
+        }
+    }
+}
+
+priv fn on(mut s: Demo, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => {
+            if s.streaming {
+                // Deltas of 2 to 9 bytes, like the chunks of an agent stream.
+                let step = 2 + (s.fed * 7 + 3) % 8
+                s.feed(s.fed + step)
+            }
+        }
+        .Link { href } => s.note = "link: ${href}"
+        .Copy { id } => {
+            s.clip = s.doc.code(id)
+            s.note = "copied ${s.clip.len()} bytes of code block ${id >> 20}"
+            s.copied = id
+            cmds.after(std.time.millis(1200), Msg.Uncopy)
+        }
+        .Uncopy => s.copied = suture.mdview.NO_CODE
+        .Resized { w, .. } => {
+            if w != s.width {
+                s.width = w
+                s.layout()
+            }
+        }
+    }
+}
+
+/// Draws one frame off screen and writes it to `path`.
+priv fn screenshot(o: Options, source: str, path: str) -> u8 needs { ui.WindowHost } {
+    let token = if o.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let mode = ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
+    // A first window measures the fonts, so that the real one can take the document height.
+    let probe = ui.Window.open(o.width, 200.0, "mdview demo", token, mode)
+    if !probe.is_open() { return 2 }
+    let s = Demo.new(o, source)
+    s.theme.faces = suture.mdview.bind_fonts(mut probe, ui.FACE_USER)
+    s.metrics = suture.mdview.Metrics.from_window(probe, s.theme)
+    probe.close()
+    if o.partial > 0 {
+        // Stop in the middle of the stream, in small steps as a stream does.
+        let at: u64 = 0
+        while at < std.num.min(o.partial, source.len()) {
+            at = at + 5
+            s.feed(std.num.min(at, o.partial))
+        }
+    } else {
+        s.feed(source.len())
+    }
+    let height = if o.height > 0.0 { o.height } else { std.num.min(s.doc.height() + 2.0 * PAD, 8000.0) }
+    let sh = ui.Window.open(o.width, height, "mdview demo", token, mode)
+    if !sh.is_open() { return 2 }
+    let _ = suture.mdview.bind_fonts(mut sh, ui.FACE_USER)
+    let scene = ui.Scene.open<Msg>(1024, o.width, height)
+    scene.prefer(.Instant)
+    let kind = scene.step_host_with(s, mut sh, draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    }
+    let ok = sh.screenshot(path)
+    scene.close()
+    sh.close()
+    if ok { 0 } else { 1 }
+}
+
+/// Opens the window and runs until it closes.
+priv fn window(o: Options, source: str) -> u8 needs { ui.WindowHost } {
+    let height: f32 = if o.height > 0.0 { o.height } else { 900.0 }
+    let s = Demo.new(o, source)
+    if !o.stream { s.feed(source.len()) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let ready = false
+    let token = if o.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    while r.next(mut s,
+        { st, mut sh =>
+            sh.window_with(ui.app.MAIN, "mdview demo", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: o.width, h: height } }, theme: token, capacity: 1024 })
+            sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
+            if st.streaming { sh.every("stream", std.time.millis(24), Msg.Tick) }
+        },
+        { _id, st, mut v => draw(st, mut v) },
+        { mut st, move msg, mut cmds => on(mut st, move msg, mut cmds) })
+    {
+        if !ready && r.is_open(ui.app.MAIN) {
+            // The window exists now: register the italic fonts and measure the real advances.
+            let faces = s.theme.faces
+            let metrics = suture.mdview.Metrics.estimate(s.theme)
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                faces = suture.mdview.bind_fonts(mut sh, ui.FACE_USER)
+                let theme = s.theme.clone()
+                theme.faces = faces
+                metrics = suture.mdview.Metrics.from_window(sh, theme)
+            }
+            s.theme.faces = faces
+            s.metrics = move metrics
+            s.layout()
+            r.invalidate(ui.app.MAIN)
+            ready = true
+        }
+        if s.clip.len() > 0 {
+            let text = std.mem.replace(mut s.clip, "")
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let o = parse_args(std.os.args())
+        if o.bad {
+            std.sys.Stdio.eprintln("usage: mdview-demo [--light] [--stream] [--file PATH] [--width N] [--height N] [--screenshot PATH [--partial N]] [--bench]")
+            return 2
+        }
+        if o.bench {
+            return try { bench()? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("mdview-demo: cannot write to the standard output")
+                    1
+                }
+            }
+        }
+        let source = if o.file.len() > 0 {
+            try { std.sys.Fs.read_text(o.file)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("mdview-demo: cannot read ${o.file}")
+                    return 2
+                }
+            }
+        } else {
+            SAMPLE.clone()
+        }
+        if o.screenshot.len() > 0 {
+            let code = screenshot(o, source, o.screenshot)
+            if code != 0 { std.sys.Stdio.eprintln("mdview-demo: cannot write ${o.screenshot}") }
+            return code
+        }
+        window(o, source)
+    }
+}

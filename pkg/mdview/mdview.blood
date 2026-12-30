@@ -1,0 +1,101 @@
+namespace suture.mdview
+
+priv fn hex2(n: u8) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    out.push(digits[(n >> 4).to_u64()..(n >> 4).to_u64() + 1])
+    out.push(digits[(n & 15).to_u64()..(n & 15).to_u64() + 1])
+    out
+}
+
+priv fn dump_spans(b: Block, first: u32, count: u32, mut out: str) {
+    for i in first.to_u64()..(first + count).to_u64() {
+        let s = b.spans()[i]
+        if (s.flags & BREAK) != 0 {
+            out.push(" br")
+            continue
+        }
+        out.push(" ")
+        if (s.flags & BOLD) != 0 { out.push("b") }
+        if (s.flags & ITALIC) != 0 { out.push("i") }
+        if (s.flags & STRIKE) != 0 { out.push("s") }
+        if (s.flags & CODE) != 0 { out.push("c") }
+        if s.link == EMPTY_LINK {
+            out.push("<>")
+        } else if s.link != NO_LINK {
+            out.push("<")
+            out.push(std.text.from_utf8_lossy(b.link(s.link)))
+            out.push(">")
+        }
+        out.push("\"")
+        out.push(std.text.from_utf8_lossy(b.bytes(s.start, s.end)))
+        out.push("\"")
+    }
+}
+
+/// A short text form of a block, one node on each line: for tests and for debugging.
+pub fn Block.dump(b: Block, mut out: str) {
+    let depth: u64 = 0
+    for node in b.nodes() {
+        if node is .EndQuote | .EndList | .EndItem {
+            depth = if depth > 0 { depth - 1 } else { 0 }
+            continue
+        }
+        for _ in 0..depth { out.push("  ") }
+        match node {
+            .Quote => { out.push("quote"); depth = depth + 1 }
+            .List { ordered, tight } => {
+                out.push(if ordered { "ol" } else { "ul" })
+                out.push(if tight { " tight" } else { " loose" })
+                depth = depth + 1
+            }
+            .Item { number, task } => {
+                out.push("li")
+                if number > 0 { out.push(" $number") }
+                match task {
+                    .None => {}
+                    .Open => out.push(" [ ]")
+                    .Done => out.push(" [x]")
+                }
+                depth = depth + 1
+            }
+            .Para { first, count, .. } => { out.push("p"); dump_spans(b, first, count, mut out) }
+            .Heading { level, first, count } => { out.push("h$level"); dump_spans(b, first, count, mut out) }
+            .Code { lang, lang_end, start, end } => {
+                out.push("code(")
+                out.push(std.text.from_utf8_lossy(b.bytes(lang, lang_end)))
+                out.push(") \"")
+                out.push(std.text.from_utf8_lossy(b.bytes(start, end)).replace("\n", "\\n"))
+                out.push("\"")
+            }
+            .Rule => out.push("hr")
+            .Table { cells, cols, rows, aligns } => {
+                out.push("table ${cols}x${rows}")
+                for c in 0..cols.to_u64() {
+                    out.push(match b.align(aligns.to_u64() + c) { .Left => " l", .Center => " c", .Right => " r" })
+                }
+                for r in 0..rows.to_u64() {
+                    out.push("\n")
+                    for _ in 0..depth + 1 { out.push("  ") }
+                    out.push("row")
+                    for c in 0..cols.to_u64() {
+                        let cell = b.cell(cells.to_u64() + r * cols.to_u64() + c)
+                        out.push(" |")
+                        dump_spans(b, cell.0, cell.1, mut out)
+                    }
+                }
+            }
+            .EndQuote | .EndList | .EndItem => {}
+        }
+        out.push("\n")
+    }
+}
+
+/// The text form of all blocks of a whole Markdown text, parsed in one step.
+pub fn dump_markdown(text: str) -> str {
+    let stream = md.EventStream.new(md.Flavor.Gfm)
+    let blocks = parse_blocks(mut stream, text, 0)
+    let out = ""
+    for b in blocks { b.dump(mut out) }
+    out
+}

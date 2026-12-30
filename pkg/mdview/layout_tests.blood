@@ -1,0 +1,258 @@
+namespace suture.mdview
+
+priv const WIDE: f32 = 600.0
+
+priv fn laid(text: str, width: f32) -> Document {
+    let d = Document.from_text(text)
+    let theme = Theme.dark()
+    d.layout(width, theme, Metrics.estimate(theme))
+    d
+}
+
+/// The texts of the runs of block `ix`, joined with `|`.
+priv fn run_texts(d: Document, ix: u64) -> str {
+    let lay = d.block_layout(ix)
+    let out = ""
+    for r in lay.runs {
+        if out.len() > 0 { out.push("|") }
+        out.push(lay.run_text(r))
+    }
+    out
+}
+
+priv fn count_shape(d: Document, ix: u64, shape: Shape) -> u64 {
+    let n: u64 = 0
+    for deco in d.block_layout(ix).decos {
+        if deco.shape == shape { n = n + 1 }
+    }
+    n
+}
+
+test "a paragraph wraps at the width" {
+    let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+    let wide = laid(text, WIDE)
+    let narrow = laid(text, 120.0)
+    let line = Theme.dark().sizes.line
+    assert wide.height() == line
+    assert narrow.height() > line * 3.0
+    // No run starts outside the width. Only the space at the end of a line hangs over it.
+    for r in narrow.block_layout(0).runs {
+        assert r.x >= 0.0 && r.x < 120.0
+        assert r.x + r.w <= 120.0 + 5.0
+    }
+    assert run_texts(wide, 0) == text
+}
+
+test "inline styles select fonts, colors and shapes" {
+    let d = laid("a **b** *i* `c` [l](http://x.y) ~~s~~", WIDE)
+    let lay = d.block_layout(0)
+    let theme = Theme.dark()
+    assert run_texts(d, 0) == "a |b| i |c| |l| s"
+    assert lay.runs[1].face == theme.faces.bold
+    assert lay.runs[3].face == theme.faces.mono
+    assert lay.runs[3].size < theme.sizes.text
+    assert lay.runs[5].ink == Ink.Link
+    assert count_shape(d, 0, .CodeSpan) == 1
+    assert count_shape(d, 0, .Strike) == 1
+    assert lay.hits.len() == 1
+    assert std.text.from_utf8_lossy(d.blocks()[0].link(lay.hits[0].link)) == "http://x.y"
+    // All runs of one line share a baseline: a smaller font sits lower in its box.
+    assert lay.runs[3].y > lay.runs[0].y
+}
+
+test "a hard break starts a line" {
+    let d = laid("a\\\nb", WIDE)
+    let lay = d.block_layout(0)
+    assert lay.runs.len() == 2
+    assert lay.runs[1].y > lay.runs[0].y
+    assert lay.runs[1].x == 0.0
+}
+
+test "headings are larger and keep their margins" {
+    let d = laid("para\n\n# Title\n\npara", WIDE)
+    let s = Theme.dark().sizes
+    let lay = d.block_layout(1)
+    assert lay.runs[0].size == s.h1
+    assert lay.runs[0].ink == Ink.Heading
+    assert std.f32.abs(d.top(1) - (d.top(0) + d.block_layout(0).h) - s.heading_above) < 0.01
+    // The larger of the two margins counts: the paragraph margin, not the heading margin.
+    assert std.f32.abs(d.top(2) - (d.top(1) + lay.h) - s.block_gap) < 0.01
+    let six = laid("###### six", WIDE)
+    assert six.block_layout(0).runs[0].ink == Ink.Muted
+}
+
+test "lists indent and draw their markers" {
+    let d = laid("- a\n  - b\n    - c\n", WIDE)
+    let s = Theme.dark().sizes
+    assert count_shape(d, 0, .Disc) == 1
+    assert count_shape(d, 0, .Ring) == 1
+    assert count_shape(d, 0, .Square) == 1
+    let lay = d.block_layout(0)
+    assert lay.runs[0].x == s.list_indent
+    assert lay.runs[1].x == s.list_indent * 2.0
+    assert lay.runs[2].x == s.list_indent * 3.0
+
+    let o = laid("9. a\n10. b\n", WIDE)
+    assert run_texts(o, 0) == "9.|a|10.|b"
+    let ol = o.block_layout(0)
+    // The numbers end at one edge, left of the text.
+    assert std.f32.abs((ol.runs[0].x + ol.runs[0].w) - (ol.runs[2].x + ol.runs[2].w)) < 0.01
+    assert ol.runs[2].x + ol.runs[2].w < ol.runs[3].x
+}
+
+test "task items draw a box" {
+    let d = laid("- [ ] open\n- [x] done\n", WIDE)
+    assert count_shape(d, 0, .BoxOpen) == 1
+    assert count_shape(d, 0, .BoxDone) == 1
+    assert count_shape(d, 0, .Disc) == 0
+    assert run_texts(d, 0) == "open|✓|done"
+}
+
+test "a quote draws a bar over all its content" {
+    let d = laid("> a\n>\n> b\n", WIDE)
+    let lay = d.block_layout(0)
+    let s = Theme.dark().sizes
+    assert count_shape(d, 0, .QuoteBar) == 1
+    assert lay.decos[0].h == lay.h
+    assert lay.runs[0].x == s.quote_bar + s.quote_pad
+}
+
+test "a table gives each column a place" {
+    let d = laid("| a | b | c |\n|---|:-:|--:|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n", WIDE)
+    let lay = d.block_layout(0)
+    assert count_shape(d, 0, .TableLine) == 3
+    assert run_texts(d, 0) == "a|b|c|1|2|3|4|5|6"
+    assert lay.runs[0].x < lay.runs[1].x && lay.runs[1].x < lay.runs[2].x
+    // The last column is right aligned: header and cells end at one edge.
+    assert std.f32.abs((lay.runs[2].x + lay.runs[2].w) - (lay.runs[5].x + lay.runs[5].w)) < 0.01
+    assert lay.runs[3].y > lay.runs[0].y
+}
+
+test "a rule is one line" {
+    let d = laid("a\n\n---\n\nb", WIDE)
+    assert count_shape(d, 1, .Rule) == 1
+    assert d.block_layout(1).h == Theme.dark().sizes.rule
+}
+
+test "a code block has a label, a button and colors" {
+    let d = laid("```rust\nfn main() {}\n```\n", WIDE)
+    let lay = d.block_layout(0)
+    assert count_shape(d, 0, .CodeBlock) == 1
+    assert lay.buttons.len() == 1
+    assert lay.run_text(lay.runs[0]) == "rust"
+    assert lay.runs[0].ink == Ink.Label
+    assert lay.run_text(lay.runs[1]) == "fn "
+    assert lay.runs[1].ink == Ink.Syntax { tone: .Keyword }
+    assert d.code(code_id(0, 0)) == "fn main() {}"
+    let plain = laid("```\nx\n```\n", WIDE)
+    assert plain.block_layout(0).run_text(plain.block_layout(0).runs[0]) == "text"
+}
+
+test "a long code line wraps at white space" {
+    let d = laid("```\nword word word word word word word word word word word word\n```\n", 200.0)
+    let lay = d.block_layout(0)
+    let s = Theme.dark().sizes
+    let rows = lay.runs.len() - 1
+    assert rows > 2
+    for i in 1..lay.runs.len() {
+        assert lay.runs[i].x == s.block_pad_x
+        assert lay.runs[i].x + lay.runs[i].w <= 200.0 - s.block_pad_x + 0.5
+        assert lay.run_text(lay.runs[i]).starts_with("word")
+    }
+}
+
+test "a tab in code moves to the next stop" {
+    let d = laid("```\na\tb\n\tc\n```\n", WIDE)
+    let lay = d.block_layout(0)
+    assert lay.run_text(lay.runs[1]) == "a   b"
+    assert lay.run_text(lay.runs[2]) == "c"
+    let cell = lay.runs[1].w / 5.0
+    assert std.f32.abs(lay.runs[2].x - lay.runs[1].x - cell * 4.0) < 0.01
+}
+
+test "the layout follows the width" {
+    let d = laid("one two three four five six seven eight nine ten", WIDE)
+    let theme = Theme.dark()
+    let metrics = Metrics.estimate(theme)
+    let wide = d.height()
+    let rev = d.rev()
+    d.layout(WIDE, theme, metrics)
+    assert d.rev() == rev
+    d.layout(100.0, theme, metrics)
+    assert d.height() > wide
+    assert d.width() == 100.0
+    d.layout(WIDE, theme, metrics)
+    assert d.height() == wide
+}
+
+test "final blocks keep their place while text streams" {
+    let theme = Theme.dark()
+    let metrics = Metrics.estimate(theme)
+    let text = "# Title\n\nSome **bold** text with `code`.\n\n- one\n- two\n\n```rust\nfn main() {}\nlet a = 1;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nlast para"
+    let d = Document.new()
+    let tops: Vec<f32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        d.append(text[at..at + 1])
+        d.layout(WIDE, theme, metrics)
+        at = at + 1
+        // A block that is final never moves and never changes its height.
+        for i in 0..d.stable_blocks() {
+            if i < tops.len() {
+                assert d.top(i) == tops[i]
+            } else {
+                tops.push(d.top(i))
+            }
+        }
+    }
+    d.finish()
+    d.layout(WIDE, theme, metrics)
+    let whole = laid(text, WIDE)
+    assert d.height() == whole.height()
+    assert d.blocks().len() == whole.blocks().len()
+}
+
+test "a code block that grows is laid out from its last complete line" {
+    let theme = Theme.dark()
+    let metrics = Metrics.estimate(theme)
+    let text = "```rust\n/* a comment\n   over two lines */\nfn main() {\n    let s = \"text\";\n\treturn;\n}\nlast line without a break"
+    for step in [1u64, 3, 10] {
+        let d = Document.new()
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.num.min(at + step, text.len())
+            d.append(text[at..end])
+            d.layout(300.0, theme, metrics)
+            at = end
+        }
+        let whole = Document.new()
+        whole.append(text)
+        whole.layout(300.0, theme, metrics)
+        let a = d.block_layout(0)
+        let b = whole.block_layout(0)
+        assert a.h == b.h
+        assert a.runs.len() == b.runs.len()
+        for i in 0..a.runs.len() {
+            assert a.run_text(a.runs[i]) == b.run_text(b.runs[i])
+            assert a.runs[i].x == b.runs[i].x && a.runs[i].y == b.runs[i].y
+            assert a.runs[i].ink == b.runs[i].ink
+        }
+    }
+}
+
+test "a link without a target has the link color and no click area" {
+    let d = Document.new()
+    d.append("see [the docs](https://exa")
+    let theme = Theme.dark()
+    d.layout(WIDE, theme, Metrics.estimate(theme))
+    let lay = d.block_layout(0)
+    assert lay.runs.len() == 2
+    assert lay.runs[1].ink == Ink.Link
+    assert lay.hits.len() == 0
+    // The rest of the link changes no position.
+    let x = lay.runs[1].x
+    d.append("mple.com)")
+    d.layout(WIDE, theme, Metrics.estimate(theme))
+    assert d.block_layout(0).runs[1].x == x
+    assert d.block_layout(0).hits.len() == 1
+}

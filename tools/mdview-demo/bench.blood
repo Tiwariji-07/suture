@@ -1,0 +1,147 @@
+/// `--bench`: builds a 10,000-line Markdown document, appends to it 1,000 times as a stream
+/// does, and prints what each append costs: the parse, the layout and one frame.
+namespace mdview_demo
+
+priv const BENCH_LINES: u64 = 10000
+priv const BENCH_APPENDS: u64 = 1000
+priv const BENCH_WIDTH: f32 = 760.0
+priv const BENCH_HEIGHT: f32 = 900.0
+
+/// One section of about 50 lines with each kind of block. `n` makes the text differ.
+priv fn bench_section(n: u64, mut out: str) {
+    out.push("## Section ${n}\n\n")
+    out.push("The agent read `src/module_${n}.rs` and found **${n % 7 + 2} problems** in the *parser*. ")
+    out.push("Each one is small, but together they make the [build](https://example.com/build/${n}) fail on a clean checkout.\n\n")
+    for i in 0..6u64 {
+        out.push("- Item ${i} of section ${n}: move the `check_${i}` call before the loop\n")
+    }
+    out.push("\n```rust\n")
+    for i in 0..18u64 {
+        out.push("    let value_${i} = compute(input_${n}, ${i}).map_err(|e| Error::Step { at: ${i}, cause: e })?;\n")
+    }
+    out.push("```\n\n")
+    out.push("| Step | File | Result |\n|---|---|---|\n")
+    for i in 0..5u64 {
+        out.push("| ${i} | `src/step_${i}.rs` | passed in ${n * 3 + i} ms |\n")
+    }
+    out.push("\n1. Run the tests\n2. Read the output\n3. Fix what fails\n\n")
+    out.push("> Note ${n}: the last change touched the lock file, so the cache is cold.\n\n")
+    out.push("The next step is to run the whole suite again and to compare the numbers with the run before this one.\n\n")
+}
+
+priv fn line_count(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    for b in bytes {
+        if b == '\n' { n = n + 1 }
+    }
+    n
+}
+
+priv struct BenchState {
+    doc: suture.mdview.Document
+    theme: suture.mdview.Theme
+    all: bool
+}
+
+priv fn bench_draw(s: BenchState, mut v: ui.View<Msg>) {
+    // The window shows the end of the document, as a chat does while a reply streams.
+    let h = s.doc.height()
+    let vis = if s.all { suture.mdview.Visible.all() } else { suture.mdview.Visible { top: h - BENCH_HEIGHT, bottom: h } }
+    suture.mdview.view(mut v, "md", s.doc, s.theme, vis, { href => Msg.Link { href: href.clone() } }, { id => Msg.Copy { id } })
+}
+
+priv fn us(ns: u64) -> str {
+    "${ns / 1000}.${(ns % 1000) / 100}"
+}
+
+priv fn percentile(sorted: [u64], p: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    sorted[std.num.min(sorted.len() - 1, sorted.len() * p / 100)]
+}
+
+priv fn summary(name: str, mut values: Vec<u64>) -> str {
+    values.sort()
+    let total: u64 = 0
+    for v in values { total = total + v }
+    let mean = if values.len() > 0 { total / values.len() } else { 0 }
+    "${name}: mean ${us(mean)} us, p50 ${us(percentile(values, 50))} us, p95 ${us(percentile(values, 95))} us, max ${us(percentile(values, 100))} us"
+}
+
+priv fn out(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = line.clone()
+    text.push("\n")
+    std.sys.Stdio.write_out(text)?
+}
+
+priv fn bench() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let theme = suture.mdview.Theme.dark()
+    let metrics = suture.mdview.Metrics.estimate(theme)
+    let width = BENCH_WIDTH - 2.0 * PAD
+
+    let base = ""
+    let section: u64 = 0
+    while line_count(base) < BENCH_LINES {
+        bench_section(section, mut base)
+        section = section + 1
+    }
+    let stream = ""
+    for i in 0..24u64 { bench_section(section + i, mut stream) }
+
+    let s = BenchState { doc: suture.mdview.Document.new(), theme, all: false }
+    let t0 = std.perf.now_ns()
+    s.doc.append(base)
+    let t1 = std.perf.now_ns()
+    s.doc.layout(width, s.theme, metrics)
+    let t2 = std.perf.now_ns()
+    out("document: ${line_count(base)} lines, ${base.len()} bytes, ${s.doc.blocks().len()} blocks, ${s.doc.height().to_u64()} pt high")?
+    out("first parse ${us(t1 - t0)} us, first layout ${us(t2 - t1)} us")?
+
+    let scene = ui.Scene.open<Msg>(1024, BENCH_WIDTH, BENCH_HEIGHT)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(s, mut sh, text, bench_draw)
+
+    let parse: Vec<u64> = []
+    let layout: Vec<u64> = []
+    let frame: Vec<u64> = []
+    let step = stream.len() / BENCH_APPENDS
+    let at: u64 = 0
+    for i in 0..BENCH_APPENDS {
+        let end = if i + 1 == BENCH_APPENDS { stream.len() } else { stream.floor_char_boundary(at + step) }
+        let a = std.perf.now_ns()
+        s.doc.append(stream[at..end])
+        let b = std.perf.now_ns()
+        s.doc.layout(width, s.theme, metrics)
+        let c = std.perf.now_ns()
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, text, bench_draw)
+        let d = std.perf.now_ns()
+        out("append ${i}: ${end - at} bytes, parse ${us(b - a)} us, layout ${us(c - b)} us, draw ${us(d - c)} us")?
+        parse.push(b - a)
+        layout.push(c - b)
+        frame.push(d - c)
+        at = end
+    }
+    s.doc.finish()
+    s.doc.layout(width, s.theme, metrics)
+
+    out("after ${BENCH_APPENDS} appends: ${line_count(s.doc.text())} lines, ${s.doc.blocks().len()} blocks, ${s.doc.stable_blocks()} final")?
+    out(summary("parse", mut parse))?
+    out(summary("layout", mut layout))?
+    out(summary("draw", mut frame))?
+
+    // For comparison: one frame that draws the whole document, and one full parse and layout.
+    s.all = true
+    let e = std.perf.now_ns()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, text, bench_draw)
+    let f = std.perf.now_ns()
+    let whole = suture.mdview.Document.from_text(s.doc.text())
+    let g = std.perf.now_ns()
+    whole.layout(width, s.theme, metrics)
+    let h = std.perf.now_ns()
+    out("draw of the whole document in one frame: ${us(f - e)} us")?
+    out("parse of the whole document in one step: ${us(g - f)} us, layout ${us(h - g)} us")?
+    0
+}

@@ -1,0 +1,312 @@
+/// Every color, font and size of the Markdown view. The defaults follow the chat Markdown of
+/// T3 Code (`apps/web/src/index.css`, `.chat-markdown`), where 1 CSS px is 1 point here.
+namespace suture.mdview
+
+/// One color for each group of code tokens.
+pub struct SyntaxColors {
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub comment: ui.Color
+    pub number: ui.Color
+    pub type_name: ui.Color
+    pub function: ui.Color
+    pub property: ui.Color
+    pub parameter: ui.Color
+    pub variable: ui.Color
+    pub constant: ui.Color
+    pub operator: ui.Color
+    pub punctuation: ui.Color
+    pub addition: ui.Color
+    pub deletion: ui.Color
+    pub info: ui.Color
+}
+
+/// The colors of the view. Each field names its T3 Code source.
+pub struct Colors {
+    /// Prose: `--foreground` at 90%.
+    pub text: ui.Color
+    /// Headings and bold text: `--contrast-foreground`.
+    pub heading: ui.Color
+    /// The `h6` heading: `--contrast-muted-foreground`.
+    pub muted: ui.Color
+    /// Links: `--info-foreground`.
+    pub link: ui.Color
+    /// Inline code text and its fill: `--contrast-foreground`, and the same at 10%.
+    pub code_fg: ui.Color
+    pub code_bg: ui.Color
+    /// The code block: text, fill, border and the language label (text at 72%).
+    pub block_fg: ui.Color
+    pub block_bg: ui.Color
+    pub block_border: ui.Color
+    pub block_label: ui.Color
+    /// The bar of a block quote: the text color at 35%.
+    pub quote_bar: ui.Color
+    /// The horizontal rule.
+    pub rule: ui.Color
+    /// The row lines of a table: `--contrast-border` at 60%.
+    pub table_line: ui.Color
+    /// Bullets and item numbers.
+    pub marker: ui.Color
+    /// The task box: its border, the fill when checked and the check mark.
+    pub check_border: ui.Color
+    pub check_fill: ui.Color
+    pub check_mark: ui.Color
+    /// The "copy code" button: its label and its hover fill.
+    pub button_fg: ui.Color
+    pub button_hover: ui.Color
+}
+
+/// The `ui.FACE_*` slot of each font. The caller registers the slots at `ui.FACE_USER` and
+/// above in its window (see `bind_fonts`). A slot that is not registered draws the system font.
+@derive(Copy, Eq)
+pub struct Faces {
+    pub regular: u8 = ui.FACE_REGULAR
+    pub semibold: u8 = ui.FACE_SEMIBOLD
+    pub bold: u8 = ui.FACE_BOLD
+    pub italic: u8 = ui.FACE_REGULAR
+    pub bold_italic: u8 = ui.FACE_BOLD
+    pub mono: u8 = ui.FACE_MONO
+}
+
+/// Sizes and distances in points.
+@derive(Eq)
+pub struct Sizes {
+    /// Prose size and the distance between its baselines (`text-sm leading-relaxed`).
+    pub text: f32 = 14.0
+    pub line: f32 = 22.75
+    /// Heading sizes for levels 1 to 6, and the line height as a factor of the size.
+    pub h1: f32 = 20.0
+    pub h2: f32 = 18.0
+    pub h3: f32 = 16.0
+    pub h4: f32 = 14.0
+    pub heading_line: f32 = 1.3
+    /// Space above and below a heading.
+    pub heading_above: f32 = 20.0
+    pub heading_below: f32 = 8.0
+    /// Space between two blocks (`0.65rem`).
+    pub block_gap: f32 = 10.4
+    /// Left indent of a list, and the space between two items.
+    pub list_indent: f32 = 20.0
+    pub item_gap: f32 = 4.0
+    /// The block quote: bar width and the space between the bar and the text.
+    pub quote_bar: f32 = 2.0
+    pub quote_pad: f32 = 12.8
+    /// Inline code: size as a factor of the text around it, padding and corner radius.
+    pub code_scale: f32 = 0.85
+    pub code_pad_x: f32 = 4.2
+    pub code_pad_y: f32 = 1.2
+    pub code_radius: f32 = 4.0
+    /// The code block: text size, line distance, padding, corner radius and border width.
+    pub block_text: f32 = 13.0
+    pub block_line: f32 = 17.875
+    pub block_pad_x: f32 = 14.4
+    pub block_pad_y: f32 = 12.8
+    pub block_radius: f32 = 8.0
+    pub block_border: f32 = 1.0
+    /// The header of a code block: height, label size, left padding and the button box.
+    pub header_height: f32 = 30.0
+    pub label_text: f32 = 11.0
+    pub header_pad_left: f32 = 12.0
+    pub header_pad_right: f32 = 6.0
+    pub button_height: f32 = 24.0
+    pub button_radius: f32 = 6.0
+    /// Columns that a tab moves to in a code block.
+    pub tab_columns: u64 = 4
+    /// The table: text size, cell padding, header padding, widest cell and line width.
+    pub table_text: f32 = 14.0
+    pub cell_pad_x: f32 = 12.0
+    pub cell_pad_y: f32 = 7.2
+    pub head_pad_y: f32 = 8.8
+    pub cell_max: f32 = 384.0
+    pub table_line: f32 = 1.0
+    /// The horizontal rule.
+    pub rule: f32 = 1.0
+    /// The task box: its side, corner radius and the space after it.
+    pub check: f32 = 13.0
+    pub check_radius: f32 = 3.0
+    pub check_gap: f32 = 5.0
+}
+
+/// All that the view needs to draw: colors, code colors, font slots and sizes. Copy a theme
+/// with `.clone()` and change the fields that differ.
+pub struct Theme {
+    pub colors: Colors
+    pub syntax: SyntaxColors
+    pub faces: Faces = Faces {}
+    pub sizes: Sizes = Sizes {}
+}
+
+priv fn hex(rgb: u32) -> ui.Color {
+    ui.Color.srgb(((rgb >> 16) & 255).to_u8(), ((rgb >> 8) & 255).to_u8(), (rgb & 255).to_u8(), 1.0)
+}
+
+priv fn mix_channel(under: u32, over: u32, a: f32) -> u32 {
+    let v = under.to_f32() * (1.0 - a) + over.to_f32() * a + 0.5
+    if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { v.to_u32() }
+}
+
+/// The opaque color of `rgb` at opacity `a` on `canvas`, mixed in sRGB as CSS does. The window
+/// mixes in linear light, where a faint white on black comes out far too bright, so the theme
+/// holds the mixed colors.
+priv fn over(canvas: u32, rgb: u32, a: f32) -> ui.Color {
+    let r = mix_channel((canvas >> 16) & 255, (rgb >> 16) & 255, a)
+    let g = mix_channel((canvas >> 8) & 255, (rgb >> 8) & 255, a)
+    let b = mix_channel(canvas & 255, rgb & 255, a)
+    hex((r << 16) | (g << 8) | b)
+}
+
+/// The dark default: T3 Code on its black canvas, with the `pierre-dark` code colors.
+pub fn Theme.dark() -> Theme { Theme.dark_on(0x000000) }
+
+/// The light default: T3 Code on its near-white canvas, with its darker `pierre-light` code
+/// colors (`t3-light`).
+pub fn Theme.light() -> Theme { Theme.light_on(0xfdfdfd) }
+
+/// The dark theme for a surface of color `canvas` (`0xRRGGBB`), such as a message bubble.
+pub fn Theme.dark_on(canvas: u32) -> Theme {
+    let fg: u32 = 0xf5f5f5
+    Theme {
+        colors: Colors {
+            text: over(canvas, fg, 0.9)
+            heading: hex(fg)
+            muted: hex(0xa1a1a1)
+            link: hex(0x51a2ff)
+            code_fg: hex(fg)
+            code_bg: over(canvas, fg, 0.10)
+            block_fg: hex(fg)
+            // `dark:bg-input/32` (white at 11% of 32%) with a transparent border.
+            block_bg: over(canvas, 0xffffff, 0.0352)
+            block_border: ui.Color.clear()
+            block_label: over(canvas, fg, 0.72)
+            quote_bar: over(canvas, fg, 0.315)
+            rule: hex(0xa1a1a1)
+            table_line: over(canvas, 0xffffff, 0.048)
+            marker: over(canvas, fg, 0.9)
+            check_border: hex(0xa1a1a1)
+            check_fill: hex(0x51a2ff)
+            check_mark: hex(0x000000)
+            button_fg: hex(0xa1a1a1)
+            button_hover: over(canvas, 0xffffff, 0.11)
+        }
+        syntax: SyntaxColors {
+            keyword: hex(0xff678d)
+            string: hex(0x5ecc71)
+            comment: hex(0x737373)
+            number: hex(0x68cdf2)
+            type_name: hex(0xd568ea)
+            function: hex(0x9d6afb)
+            property: hex(0xffa359)
+            parameter: hex(0xa3a3a3)
+            variable: hex(0xffa359)
+            constant: hex(0xffd452)
+            operator: hex(0x08c0ef)
+            punctuation: hex(0x636363)
+            addition: hex(0x5ecc71)
+            deletion: hex(0xff678d)
+            info: hex(0x68cdf2)
+        }
+    }
+}
+
+/// The light theme for a surface of color `canvas` (`0xRRGGBB`).
+pub fn Theme.light_on(canvas: u32) -> Theme {
+    let fg: u32 = 0x18181b
+    Theme {
+        colors: Colors {
+            text: over(canvas, fg, 0.9)
+            heading: hex(fg)
+            muted: hex(0x71717b)
+            link: hex(0x1447e6)
+            code_fg: hex(fg)
+            code_bg: over(canvas, fg, 0.10)
+            block_fg: hex(fg)
+            // `bg-secondary` with `border-border/70`.
+            block_bg: hex(0xfafafa)
+            block_border: over(canvas, 0xe4e4e7, 0.7)
+            block_label: over(0xfafafa, fg, 0.72)
+            quote_bar: over(canvas, fg, 0.315)
+            rule: hex(0xe4e4e7)
+            table_line: over(canvas, 0xe4e4e7, 0.6)
+            marker: over(canvas, fg, 0.9)
+            check_border: hex(0x71717b)
+            check_fill: hex(0x1447e6)
+            check_mark: hex(0xffffff)
+            button_fg: hex(0x71717b)
+            button_hover: over(0xfafafa, 0x000000, 0.06)
+        }
+        syntax: SyntaxColors {
+            keyword: hex(0xb12251)
+            string: hex(0x106a2b)
+            comment: hex(0x5c5c5c)
+            number: hex(0x0b5267)
+            type_name: hex(0x912ba7)
+            function: hex(0x693acf)
+            property: hex(0x8f4e17)
+            parameter: hex(0x4b4b4b)
+            variable: hex(0x8f4e17)
+            constant: hex(0x735b02)
+            operator: hex(0x0b5267)
+            punctuation: hex(0x4b4b4b)
+            addition: hex(0x106a2b)
+            deletion: hex(0xb12251)
+            info: hex(0x0d4c7d)
+        }
+    }
+}
+
+/// The color of a code token.
+pub fn SyntaxColors.of(s: SyntaxColors, tone: syntax.Tone, plain: ui.Color) -> ui.Color {
+    match tone {
+        .Plain | .Space => plain
+        .Keyword => s.keyword
+        .StringLit => s.string
+        .Comment => s.comment
+        .Number => s.number
+        .Type => s.type_name
+        .Function => s.function
+        .Property => s.property
+        .Parameter => s.parameter
+        .Variable => s.variable
+        .Constant => s.constant
+        .Operator => s.operator
+        .Punctuation => s.punctuation
+        .Addition => s.addition
+        .Deletion => s.deletion
+        .Info => s.info
+    }
+}
+
+/// The heading size for a level from 1 to 6.
+pub fn Sizes.heading(s: Sizes, level: u64) -> f32 {
+    match level {
+        1 => s.h1
+        2 => s.h2
+        3 => s.h3
+        _ => s.h4
+    }
+}
+
+/// Font names for the slots that the system does not supply, in the order to try them.
+/// PostScript names, so that a missing font fails and the next name gets its turn.
+pub const ITALIC_FONTS: [str; 3] = [".AppleSystemUIFontItalic", "HelveticaNeue-Italic", "DejaVuSans-Oblique"]
+pub const BOLD_ITALIC_FONTS: [str; 3] = [".AppleSystemUIFontBoldItalic", "HelveticaNeue-BoldItalic", "DejaVuSans-BoldOblique"]
+
+/// Registers the italic and the bold italic font in `sh` at the slots `first` and `first + 1`,
+/// and returns the faces to put in a `Theme`. A font that the host does not have keeps the
+/// upright face.
+pub fn bind_fonts(mut sh: ui.Window, first: u8) -> Faces needs { ui.WindowHost } {
+    let faces = Faces {}
+    for name in ITALIC_FONTS {
+        if sh.font(first, name, 0) {
+            faces.italic = first
+            break
+        }
+    }
+    for name in BOLD_ITALIC_FONTS {
+        if sh.font(first + 1, name, 3) {
+            faces.bold_italic = first + 1
+            break
+        }
+    }
+    faces
+}
