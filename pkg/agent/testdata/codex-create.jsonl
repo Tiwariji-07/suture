@@ -1,0 +1,11 @@
+{"id":1,"result":{}}
+{"id":2,"result":{"thread":{"id":"id-1","cwd":"/Users/dev/project"}}}
+{"method":"item/started","params":{"item":{"id":"id-2","type":"fileChange","status":"inProgress","changes":[{"path":"/Users/dev/project/hello.txt","kind":{"type":"add"},"diff":"hi\n"}]}}}
+{"method":"item/fileChange/requestApproval","params":{"threadId":"id-1","turnId":"id-3","itemId":"id-2","startedAtMs":1798599748692,"reason":null,"grantRoot":null},"id":0}
+{"method":"item/completed","params":{"item":{"id":"id-2","type":"fileChange","status":"completed","changes":[{"path":"/Users/dev/project/hello.txt","kind":{"type":"add"},"diff":"hi\n"}]}}}
+{"method":"item/started","params":{"item":{"id":"id-4","type":"commandExecution","command":"/bin/zsh -lc 'od -An -tx1 hello.txt'","cwd":"/Users/dev/project","commandActions":[{"type":"unknown","command":"od -An -tx1 hello.txt"}],"aggregatedOutput":null,"status":"inProgress","exitCode":null}}}
+{"method":"item/completed","params":{"item":{"id":"id-4","type":"commandExecution","command":"/bin/zsh -lc 'od -An -tx1 hello.txt'","cwd":"/Users/dev/project","commandActions":[{"type":"unknown","command":"od -An -tx1 hello.txt"}],"aggregatedOutput":"           68  69  0a                                                    \n\n","status":"completed","exitCode":0}}}
+{"method":"item/started","params":{"item":{"id":"id-5","type":"agentMessage","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"id-1","turnId":"id-3","itemId":"id-5","delta":"DONE"}}
+{"method":"item/completed","params":{"item":{"id":"id-5","type":"agentMessage","text":"DONE"}}}
+{"method":"turn/completed","params":{"turn":{"id":"id-3","status":"completed","error":null}}}

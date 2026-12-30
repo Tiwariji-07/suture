@@ -1,0 +1,31 @@
+namespace suture.agent
+
+test "the environment overrides the caller and the defaults" {
+    provide { std.sys.Env.Test } {
+        assert binary(.Claude, "") == "claude"
+        assert binary(.Codex, "") == "codex"
+        assert binary(.Claude, "/bin/custom") == "/bin/custom"
+        assert binary(.Codex, "/bin/custom") == "/bin/custom"
+        std.sys.Env.Test.set("SUTURE_CLAUDE_BIN", "/bin/a")
+        std.sys.Env.Test.set("SUTURE_CODEX_BIN", "/bin/b")
+        assert binary(.Claude, "/bin/custom") == "/bin/a"
+        assert binary(.Codex, "/bin/custom") == "/bin/b"
+    }
+}
+
+test "replay interrupt preserves fd and ends once, close releases it" {
+    provide { std.sys.Host, Native } {
+        let d = fake("pkg/agent/testdata/claude-text.jsonl", 1000)?
+        let fd = d.fd()
+        assert fd >= 0
+        d.interrupt()
+        assert d.fd() == fd
+        let events = d.drain()
+        assert events.len() == 1
+        assert events[0] is .Failed { .. }
+        assert d.drain().len() == 0
+        d.close()
+        d.close()
+        assert d.fd() == -1
+    }
+}

@@ -1,0 +1,12 @@
+{"type":"system","subtype":"init","session_id":"id-1","cwd":"/Users/dev/project"}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"id-2","name":"Read","input":{"file_path":"/Users/dev/project/hello.txt"},"caller":{"type":"direct"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"id-2","type":"tool_result","content":"1\thi\n2\t"}]},"tool_use_result":{"type":"text","file":{"filePath":"/Users/dev/project/hello.txt","content":"hi\n","numLines":2,"startLine":1,"totalLines":2}},"tool_result_meta":[{"id":"id-2","permission_decision":{"decision":"accept","source":"config","reason_type":"mode"}}]}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"id-3","name":"Edit","input":{"replace_all":false,"file_path":"/Users/dev/project/hello.txt","old_string":"hi","new_string":"hello"},"caller":{"type":"direct"}}]}}
+{"type":"control_request","request_id":"id-4","request":{"subtype":"can_use_tool","tool_name":"Edit","display_name":"Edit","input":{"file_path":"/Users/dev/project/hello.txt","old_string":"hi","new_string":"hello","replace_all":false},"description":"hello.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"id-3"}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"id-3","type":"tool_result","content":"The file /Users/dev/project/hello.txt has been updated successfully. (file state is current in your context — no need to Read it back)"}]},"tool_use_result":{"filePath":"/Users/dev/project/hello.txt","oldString":"hi","newString":"hello","originalFile":"hi\n","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-hi","+hello"]}],"userModified":false,"replaceAll":false},"tool_result_meta":[{"id":"id-3","permission_decision":{"decision":"accept","source":"user_temporary"}}]}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"DONE"}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"DONE"}]}}
+{"type":"result","subtype":"success","result":"DONE","is_error":false,"session_id":"id-1"}

@@ -1,0 +1,154 @@
+namespace suture.agent
+
+@derive(Copy, Eq)
+priv enum RequestKind { Claude, Tool, Permissions }
+
+priv struct Request {
+    approval: suture.model.Approval,
+    kind: RequestKind,
+    wire_id: str,
+    input: str,
+}
+
+/// One decoder per turn. Keep request ids in their original JSON representation
+/// because Codex accepts both numbers and strings, including numeric zero.
+priv struct Wire {
+    provider: suture.model.Provider,
+    cwd: str = "",
+    model: str = "",
+    session: str = "",
+    prompt: str = "",
+    started: bool = false,
+    done: bool = false,
+    partial: std.bytes.Bytes = std.bytes.Bytes.new(),
+    events: Vec<suture.model.AgentEvent> = [],
+    pending: Vec<Request> = [],
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    tools: Map<str, suture.model.ToolCall> = Map.new(),
+    streamed: bool = false,
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn line_title(s: str) -> str {
+    let end = std.num.min(std.text.find(s, "\n") ?? s.len(), std.text.find(s, "\r") ?? s.len())
+    std.text.trim(s[0..end])
+}
+
+priv fn send(mut w: Wire, line: str) {
+    w.output.push_str(line)
+    w.output.push_byte(10)
+}
+
+priv fn finish(mut w: Wire, message: str) {
+    if w.done { return }
+    w.done = true
+    if message == "" { w.events.push(.TurnCompleted) }
+    else { w.events.push(.Failed { message: message.clone() }) }
+}
+
+priv fn session_started(mut w: Wire, id: str) {
+    if w.started || id == "" { return }
+    w.started = true
+    w.session = id.clone()
+    w.events.push(.SessionStarted { session_id: id.clone() })
+}
+
+priv fn tool(mut w: Wire, id: str, name: str, title: str, input: std.json.Value) {
+    if id == "" || w.tools.contains(id) { return }
+    let call = suture.model.ToolCall {
+        id: id.clone(), name: name.clone(),
+        title: line_title(if title == "" { name } else { title }),
+        input_json: input.encode(), status: .Running,
+    }
+    w.tools.insert(id.clone(), call.clone())
+    w.events.push(.ToolStarted { call })
+}
+
+priv fn result(mut w: Wire, id: str, status: suture.model.ToolStatus, output: str, patch: str) {
+    let .Some(call) = w.tools.remove(id) else { return }
+    let denied = call.status == .Denied || status == .Denied
+    w.events.push(.ToolUpdated {
+        id: id.clone(), status: if denied { .Denied } else { status },
+        output: output.clone(), diff: if denied { "" } else { patch.clone() },
+    })
+}
+
+// The reducer has one approval slot. Present concurrent requests in order.
+priv fn request(mut w: Wire, move r: Request) {
+    if w.pending.len() == 0 {
+        w.events.push(.ApprovalRequested { approval: r.approval.clone() })
+    }
+    w.pending.push(move r)
+}
+
+priv fn decide(mut w: Wire, request_id: str, allow: bool) -> bool {
+    if w.done || w.pending.len() == 0 || w.pending[0].approval.request_id != request_id { return false }
+    let .Ok(r) = try w.pending.remove(0) else { return false }
+    if !allow {
+        let id = r.approval.tool_id
+        if w.tools.index_of_opt(id) is .Some(i) {
+            w.tools.with_value_mut(i) { mut call => call.status = .Denied }
+        }
+    }
+    if r.kind == .Claude {
+        let choice = if allow { "{\"behavior\":\"allow\",\"updatedInput\":${r.input}}" }
+            else { r#"{"behavior":"deny","message":"Denied by user"}"# }
+        send(mut w, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${r.wire_id},\"response\":$choice}}")
+    } else {
+        let choice = if r.kind == .Permissions {
+            let grants = if allow { r.input.clone() } else { "{}" }
+            "{\"permissions\":$grants,\"scope\":\"turn\"}"
+        } else if allow { r#"{"decision":"accept"}"# }
+        else { r#"{"decision":"decline"}"# }
+        send(mut w, "{\"id\":${r.wire_id},\"result\":$choice}")
+    }
+    if w.pending.len() > 0 {
+        w.events.push(.ApprovalRequested { approval: w.pending[0].approval.clone() })
+    }
+    true
+}
+
+priv fn decode_line(mut w: Wire, bytes: [u8]) {
+    if w.done || bytes.len() == 0 { return }
+    let v = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+    if !v.is_object() { finish(mut w, "Invalid JSON from agent"); return }
+    match w.provider {
+        .Claude => claude_line(mut w, v)
+        .Codex => codex_line(mut w, v)
+    }
+}
+
+// Keep bytes until the newline. A read may end inside a UTF-8 character.
+priv fn feed(mut w: Wire, bytes: [u8]) {
+    let start = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] != 10 { continue }
+        if w.partial.len() == 0 {
+            decode_line(mut w, bytes[start..i])
+        } else {
+            w.partial.push_bytes(bytes[start..i])
+            let line = std.mem.replace(mut w.partial, std.bytes.Bytes.new())
+            decode_line(mut w, line.view_of())
+        }
+        start = i + 1
+        if w.done { return }
+    }
+    w.partial.push_bytes(bytes[start..bytes.len()])
+}
+
+priv fn eof(mut w: Wire) {
+    if w.partial.len() > 0 {
+        let line = std.mem.replace(mut w.partial, std.bytes.Bytes.new())
+        decode_line(mut w, line.view_of())
+    }
+    finish(mut w, "Agent exited before the turn completed")
+}

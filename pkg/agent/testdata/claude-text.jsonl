@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"id-1","cwd":"/Users/dev/project"}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELLO"}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"HELLO"}]}}
+{"type":"result","subtype":"success","result":"HELLO","is_error":false,"session_id":"id-1"}

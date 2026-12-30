@@ -1,0 +1,86 @@
+namespace suture.agent
+
+priv fn claude_tool(mut w: Wire, id: str, name: str, input: std.json.Value) {
+    let title = ""
+    for key in ["command", "file_path", "path", "notebook_path", "pattern", "description", "url", "query"] {
+        title = field(input, key)
+        if title != "" { break }
+    }
+    tool(mut w, id, name, title, input)
+}
+
+priv fn claude_content(mut w: Wire, v: std.json.Value) {
+    let blocks = member(member(v, "message"), "content")
+    for i in 0..blocks.len() {
+        let .Some(b) = blocks.at_view(i) else { continue }
+        match field(b, "type") {
+            "tool_use" => claude_tool(mut w, field(b, "id"), field(b, "name"), member(b, "input"))
+            "tool_result" => {
+                let id = field(b, "tool_use_id")
+                let value = member(b, "content")
+                let text = value.as_str() ?? ""
+                if value.is_array() {
+                    for j in 0..value.len() {
+                        if value.at_view(j) is .Some(part) { text.push(field(part, "text")) }
+                    }
+                }
+                let failed = member(b, "is_error").as_bool() ?? false
+                let patch = if failed { "" } else { claude_patch(w.cwd, member(v, "tool_use_result")) }
+                result(mut w, id, if failed { .Failed } else { .Done }, text, patch)
+            }
+            "text" if !w.streamed && field(v, "type") == "assistant" => {
+                w.events.push(.TextDelta { text: field(b, "text") })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn claude_request(mut w: Wire, v: std.json.Value) {
+    let q = member(v, "request")
+    let rid = field(v, "request_id")
+    let wire_id = std.json.encode(rid)
+    if field(q, "subtype") != "can_use_tool" {
+        send(mut w, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$wire_id,\"error\":\"Unsupported request\"}}")
+        return
+    }
+    let id = field(q, "tool_use_id")
+    let name = field(q, "tool_name")
+    let input = member(q, "input")
+    claude_tool(mut w, id, name, input)
+    let title = if w.tools.get_view(id) is .Some(call) { call.title.clone() } else { name.clone() }
+    let approval = suture.model.Approval { request_id: rid, tool_id: id, title, detail: input.encode() }
+    request(mut w, Request { approval, wire_id, kind: .Claude, input: input.encode() })
+}
+
+priv fn claude_line(mut w: Wire, v: std.json.Value) {
+    match field(v, "type") {
+        "system" if field(v, "subtype") == "init" => {
+            if field(v, "cwd") != "" { w.cwd = field(v, "cwd") }
+            session_started(mut w, field(v, "session_id"))
+        }
+        "stream_event" => {
+            let event = member(v, "event")
+            if field(event, "type") == "message_start" { w.streamed = false }
+            let delta = member(event, "delta")
+            match field(delta, "type") {
+                "text_delta" => {
+                    w.streamed = true
+                    w.events.push(.TextDelta { text: field(delta, "text") })
+                }
+                "thinking_delta" => w.events.push(.ThinkingDelta { text: field(delta, "thinking") })
+                _ => {}
+            }
+        }
+        "assistant" | "user" => claude_content(mut w, v)
+        "control_request" => claude_request(mut w, v)
+        "result" => {
+            if (member(v, "is_error").as_bool() ?? false) || field(v, "subtype") != "success" {
+                let error = field(v, "result")
+                let why = if error != "" { error.clone() } else { "Claude failed: ${field(v, "subtype")} ${member(v, "errors").encode()}" }
+                finish(mut w, why)
+            } else { finish(mut w, "") }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,70 @@
+namespace suture.agent
+
+priv fn relative(cwd: str, path: str) -> str {
+    if cwd == "" { return path.clone() }
+    let prefix = if std.text.ends_with(cwd, "/") { cwd.clone() } else { "$cwd/" }
+    std.text.strip_prefix(path, prefix) ?? std.text.strip_prefix(path, "/private$prefix") ?? path.clone()
+}
+
+priv fn unified(before: str, after: str, old: str, new: str) -> str {
+    diff.format_unified(before, after, old, new, 3).to_str() ?? ""
+}
+
+// Claude reports actual line positions, including edits the user modified.
+// Use the returned patch instead of guessing which duplicate string changed.
+priv fn claude_patch(cwd: str, data: std.json.Value) -> str {
+    let path = relative(cwd, field(data, "filePath"))
+    if path == "" { return "" }
+    let hunks = member(data, "structuredPatch")
+    if hunks.len() > 0 {
+        let out = "--- a/$path\n+++ b/$path\n"
+        for i in 0..hunks.len() {
+            let .Some(h) = hunks.at_view(i) else { continue }
+            let a = member(h, "oldStart").as_u64() ?? 0
+            let b = member(h, "oldLines").as_u64() ?? 0
+            let c = member(h, "newStart").as_u64() ?? 0
+            let d = member(h, "newLines").as_u64() ?? 0
+            out.push("@@ -$a,$b +$c,$d @@\n")
+            let lines = member(h, "lines")
+            for j in 0..lines.len() {
+                let .Some(line) = lines.at_view(j) else { continue }
+                out.push(line.as_str() ?? "")
+                out.push("\n")
+            }
+        }
+        return out
+    }
+    if field(data, "type") == "create" {
+        return unified("", field(data, "content"), "/dev/null", "b/$path")
+    }
+    if field(data, "type") == "update" && member(data, "content").is_str() {
+        return unified(field(data, "originalFile"), field(data, "content"), "a/$path", "b/$path")
+    }
+    ""
+}
+
+// Codex sends full file contents for add/delete and headerless hunks for update.
+priv fn codex_patch(cwd: str, changes: std.json.Value) -> str {
+    let patch = ""
+    for i in 0..changes.len() {
+        let .Some(change) = changes.at_view(i) else { continue }
+        let path = relative(cwd, field(change, "path"))
+        let body = field(change, "diff")
+        let kind = member(change, "kind")
+        match field(kind, "type") {
+            "add" => patch.push(unified("", body, "/dev/null", "b/$path"))
+            "delete" => patch.push(unified(body, "", "a/$path", "/dev/null"))
+            "update" => {
+                let dest = relative(cwd, field(kind, "move_path"))
+                let new = if dest == "" { path.clone() } else { dest.clone() }
+                if !std.text.starts_with(body, "--- ") && !std.text.starts_with(body, "diff --git ") {
+                    patch.push("--- a/$path\n+++ b/$new\n")
+                }
+                patch.push(body)
+                if !std.text.ends_with(body, "\n") { patch.push("\n") }
+            }
+            _ => {}
+        }
+    }
+    patch
+}

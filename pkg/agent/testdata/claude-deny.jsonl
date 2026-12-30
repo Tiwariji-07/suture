@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","session_id":"id-1","cwd":"/Users/dev/project"}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"id-2","name":"Write","input":{"file_path":"/Users/dev/project/refused.txt","content":"hi"},"caller":{"type":"direct"}}]}}
+{"type":"control_request","request_id":"id-3","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"/Users/dev/project/refused.txt","content":"hi"},"description":"refused.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"id-2"}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Denied by user","is_error":true,"tool_use_id":"id-2"}]},"tool_use_result":"Error: Denied by user","tool_result_meta":[{"id":"id-2","non_execution_kind":"permission-rule","permission_decision":{"decision":"reject","source":"user_reject"}}]}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"DENIED"}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"DENIED"}]}}
+{"type":"result","subtype":"success","result":"DENIED","is_error":false,"session_id":"id-1"}

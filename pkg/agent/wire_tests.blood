@@ -1,0 +1,196 @@
+namespace suture.agent
+
+priv fn fixture(provider: suture.model.Provider, kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let name = if provider == .Claude { "claude" } else { "codex" }
+    std.sys.Fs.read_text("pkg/agent/testdata/$name-$kind.jsonl")?
+}
+
+priv fn recorded(provider: suture.model.Provider, kind: str) -> Wire needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let w = Wire { provider }
+    let text = fixture(provider, kind)?
+    let approvals = 0u64
+    for line in std.text.lines(text) {
+        decode_line(mut w, line)
+        if w.pending.len() == 0 { continue }
+        approvals = approvals + 1
+        assert !w.done
+        let id = w.pending[0].approval.request_id.clone()
+        let allow = kind != "deny"
+        w.output.clear()
+        assert !decide(mut w, "wrong", allow)
+        assert w.output.len() == 0
+        assert decide(mut w, id, allow)
+        assert !decide(mut w, id, allow)
+        let reply = std.json.Value.parse_bytes(w.output.view_of())?
+        if provider == .Claude {
+            let envelope = member(reply, "response")
+            assert field(envelope, "request_id") == id
+            let choice = member(envelope, "response")
+            assert field(choice, "behavior") == (if allow { "allow" } else { "deny" })
+            if allow { assert field(member(choice, "updatedInput"), "file_path") == "/Users/dev/project/hello.txt" }
+        } else {
+            assert member(reply, "id").as_u64() == .Some(0)
+            assert field(member(reply, "result"), "decision") == (if allow { "accept" } else { "decline" })
+        }
+    }
+    assert approvals == (if kind == "text" { 0 } else { 1 })
+    assert w.done
+    assert w.events[0] == suture.model.AgentEvent.SessionStarted { session_id: "id-1" }
+    assert w.events[w.events.len() - 1] is .TurnCompleted
+    w
+}
+
+test "both text turns stream once without the redundant final copy" {
+    provide { std.sys.Host } {
+        for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+            let w = recorded(p, "text")?
+            let text = ""
+            for ev in w.events {
+                if ev is .TextDelta { text: chunk } { text.push(chunk) }
+            }
+            assert text == "HELLO"
+            if p == .Codex { assert w.events.len() == 4 }
+        }
+    }
+}
+
+test "file creation with approval, command title and command output" {
+    provide { std.sys.Host } {
+        for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+            let w = recorded(p, "create")?
+            let .ToolStarted { call } = w.events[1] else { assert false; return }
+            assert call.title == "/Users/dev/project/hello.txt"
+            let .ApprovalRequested { approval } = w.events[2] else { assert false; return }
+            assert approval.tool_id == call.id
+            let .ToolUpdated { id, status, diff, output } = w.events[3] else { assert false; return }
+            assert id == call.id
+            assert status == .Done
+            assert diff == "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+hi\n"
+            if p == .Claude { assert std.text.contains(output, "created successfully") }
+            else {
+                let .ToolStarted { call: shell } = w.events[4] else { assert false; return }
+                assert shell.title == "/bin/zsh -lc 'od -An -tx1 hello.txt'"
+                let .ToolUpdated { id: cmd, output: bytes, .. } = w.events[5] else { assert false; return }
+                assert cmd == shell.id
+                assert std.text.contains(bytes, "68  69  0a")
+            }
+        }
+    }
+}
+
+test "approved edits produce hunks for the specific file" {
+    provide { std.sys.Host } {
+        for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+            let w = recorded(p, "edit")?
+            let count = 0u64
+            for ev in w.events {
+                if ev is .ToolUpdated { status, diff, .. } {
+                    assert status == .Done
+                    if diff == "" { continue }
+                    assert std.text.starts_with(diff, "--- a/hello.txt\n+++ b/hello.txt\n@@ ")
+                    assert std.text.ends_with(diff, "\n-hi\n+hello\n")
+                    count = count + 1
+                }
+            }
+            assert count == 1
+        }
+    }
+}
+
+test "denied tools report Denied and no file change" {
+    provide { std.sys.Host } {
+        for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+            let w = recorded(p, "deny")?
+            let .ToolUpdated { status, diff, .. } = w.events[3] else { assert false; return }
+            assert status == .Denied
+            assert diff == ""
+        }
+    }
+}
+
+test "both decoders retain partial UTF-8 and ignore unknown messages" {
+    for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+        let w = Wire { provider: p }
+        feed(mut w, "{\"type\":\"new\",\"method\":\"new\",\"params\":{}}\n")
+        assert w.events.len() == 0
+        if p == .Claude { feed(mut w, "{\"type\":\"stream_event\",\"event\":{\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"") }
+        else { feed(mut w, "{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"delta\":\"") }
+        feed(mut w, [0xe2u8])
+        assert w.events.len() == 0
+        feed(mut w, [0x82u8, 0xacu8])
+        feed(mut w, if p == .Claude { "\"}}}\n" } else { "\"}}\n" })
+        assert w.events.len() == 1
+        assert w.events[0] == suture.model.AgentEvent.ThinkingDelta { text: "€" }
+    }
+}
+
+test "both decoders report premature child exit only once" {
+    for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+        let w = Wire { provider: p }
+        eof(mut w)
+        eof(mut w)
+        assert w.events.len() == 1
+        assert w.events[0] is .Failed { .. }
+        let failed = Wire { provider: p }
+        if p == .Claude { feed(mut failed, "{\"type\":\"result\",\"is_error\":true,\"result\":\"stopped\"}\n") }
+        else { feed(mut failed, "{\"id\":1,\"error\":{\"message\":\"stopped\"}}\n") }
+        eof(mut failed)
+        assert failed.events.len() == 1
+        assert failed.events[0] == suture.model.AgentEvent.Failed { message: "stopped" }
+    }
+}
+
+test "splitting each recorded text line between reads preserves the result" {
+    provide { std.sys.Host } {
+        for p in [suture.model.Provider.Claude, suture.model.Provider.Codex] {
+            let expected = recorded(p, "text")?
+            let w = Wire { provider: p }
+            for line in std.text.lines(fixture(p, "text")?) {
+                let frame = "$line\n".into_bytes()
+                let bytes = frame.view_of()
+                let half = bytes.len() / 2
+                let before = w.events.len()
+                feed(mut w, bytes[0..half])
+                assert w.events.len() == before
+                feed(mut w, bytes[half..bytes.len()])
+            }
+            eof(mut w)
+            assert w.events == expected.events
+        }
+    }
+}
+
+test "Codex resumes with escaped inputs and sends one turn" {
+    let w = Wire { provider: .Codex, cwd: "/project", session: "saved", prompt: "x\"\ny", model: "custom" }
+    decode_line(mut w, r#"{"id":1,"result":{}}"#)
+    let frames = std.text.lines(w.output.to_str()?)
+    let resume = std.json.Value.parse(frames[1])?
+    assert field(resume, "method") == "thread/resume"
+    let params = member(resume, "params")
+    assert field(params, "threadId") == "saved"
+    assert field(params, "model") == "custom"
+    assert field(params, "sandbox") == "read-only"
+    w.output.clear()
+    decode_line(mut w, r#"{"id":2,"result":{"thread":{"id":"saved"}}}"#)
+    let turn = std.json.Value.parse_bytes(w.output.view_of())?
+    assert field(turn, "method") == "turn/start"
+    let input = member(member(turn, "params"), "input")
+    assert field(input.at(0)?, "text") == w.prompt
+}
+
+test "parallel Codex approvals keep their order and JSON id types" {
+    let w = Wire { provider: .Codex }
+    decode_line(mut w, r#"{"method":"item/commandExecution/requestApproval","id":"5","params":{"itemId":"a","command":"echo hi\necho ok"}} "#)
+    decode_line(mut w, r#"{"method":"item/permissions/requestApproval","id":6,"params":{"itemId":"b","permissions":{"network":{"enabled":true}}}}"#)
+    assert w.events.len() == 1
+    assert w.pending[0].approval.title == "echo hi"
+    assert !decide(mut w, "6", true)
+    assert decide(mut w, "5", true)
+    assert w.events.len() == 2
+    assert field(std.json.Value.parse_bytes(w.output.view_of())?, "id") == "5"
+    w.output.clear()
+    assert decide(mut w, "6", false)
+    let denied = std.json.Value.parse_bytes(w.output.view_of())?
+    assert member(denied, "id").as_u64() == .Some(6)
+    assert member(member(denied, "result"), "permissions").encode() == "{}"
+}

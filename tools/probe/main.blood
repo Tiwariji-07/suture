@@ -1,0 +1,81 @@
+namespace probe
+
+priv struct Options {
+    kind: str,
+    cwd: str,
+    prompt: str,
+    allow: bool = false,
+    session: str = "",
+    interval: u64 = 0,
+}
+
+priv fn parse(args: [str]) -> Option<Options> {
+    let words: Vec<str> = []
+    let approval: Option<bool> = .None
+    let session = ""
+    let interval = 0u64
+    let i = 0u64
+    while i < args.len() {
+        let word = args[i]
+        i = i + 1
+        if word == "--allow" || word == "--deny" {
+            if approval is .Some(_) { return .None }
+            approval = .Some(word == "--allow")
+        } else if word == "--resume" || word == "--interval-ms" {
+            if i == args.len() { return .None }
+            if word == "--resume" { session = args[i].clone() }
+            else {
+                let ms: Option<u64> = try std.text.parse_u64(args[i])
+                interval = ms?
+            }
+            i = i + 1
+        } else { words.push(word.clone()) }
+    }
+    if words.len() != 3 { return .None }
+    if words[0] != "claude" && words[0] != "codex" && words[0] != "fake" { return .None }
+    .Some(Options { kind: words[0].clone(), cwd: words[1].clone(), prompt: words[2].clone(), allow: approval ?? false, session, interval })
+}
+
+priv fn run(opts: Options) -> u8 needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let driver = if opts.kind == "fake" {
+        suture.agent.fake(opts.prompt, opts.interval)?
+    } else {
+        let provider: suture.model.Provider = if opts.kind == "claude" { .Claude } else { .Codex }
+        suture.agent.start(provider, opts.cwd, "", opts.session, opts.prompt)?
+    }
+    defer driver.close()
+    while true {
+        let batch = std.os.poll_batch(driver.fd(), std.os.POLLIN)
+        try {
+            let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), -1)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "poll")
+            }
+        }
+        let events = driver.drain()
+        for ev in events {
+            std.sys.Stdio.write_out("${std.json.encode(ev)}\n")?
+            match ev {
+                .ApprovalRequested { approval } => {
+                    if !driver.answer(approval.request_id, opts.allow) { return 1 }
+                }
+                .TurnCompleted => { return 0 }
+                .Failed { .. } => { return 1 }
+                _ => {}
+            }
+        }
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, suture.agent.Native, std.os.Libc } {
+        let .Some(opts) = parse(std.os.args()) else {
+            std.sys.Stdio.eprintln("usage: probe claude|codex|fake <cwd> <prompt-or-fixture> [--allow|--deny] [--resume ID] [--interval-ms N]")
+            return 2
+        }
+        try { run(opts)? } catch { err => { std.sys.Stdio.eprintln("probe: $err"); 1 } }
+    }
+}

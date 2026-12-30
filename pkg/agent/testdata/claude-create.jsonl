@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","session_id":"id-1","cwd":"/Users/dev/project"}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"id-2","name":"Write","input":{"file_path":"/Users/dev/project/hello.txt","content":"hi\n"},"caller":{"type":"direct"}}]}}
+{"type":"control_request","request_id":"id-3","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"/Users/dev/project/hello.txt","content":"hi\n"},"description":"hello.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"id-2"}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"id-2","type":"tool_result","content":"File created successfully at: /Users/dev/project/hello.txt (file state is current in your context — no need to Read it back)"}]},"tool_use_result":{"type":"create","filePath":"/Users/dev/project/hello.txt","content":"hi\n","structuredPatch":[],"originalFile":null,"userModified":false},"tool_result_meta":[{"id":"id-2","write_kind":"create","permission_decision":{"decision":"accept","source":"user_temporary"}}]}
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"DONE"}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"DONE"}]}}
+{"type":"result","subtype":"success","result":"DONE","is_error":false,"session_id":"id-1"}

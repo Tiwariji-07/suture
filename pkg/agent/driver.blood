@@ -1,0 +1,161 @@
+namespace suture.agent
+
+@repr(C)
+priv struct Transport {
+    queue: i32 = -1,
+    input: i32 = -1,
+    output: i32 = -1,
+    pid: i32 = 0,
+}
+
+pub extern service Native {
+    fn spawn(mut t: Transport, cwd: std.ffi.CStr, args: [u8]) -> i32 = "suture_agent_spawn"
+    fn timer(mut t: Transport, ms: i32) -> i32 = "suture_agent_timer"
+    fn ready(t: Transport) -> i32 = "suture_agent_ready"
+    fn read(t: Transport, mut bytes: [u8]) -> i32 = "suture_agent_read"
+    fn write(t: Transport, bytes: [u8]) -> i32 = "suture_agent_write"
+    fn stop(t: Transport) = "suture_agent_stop"
+    fn close(t: Transport, cancel: i32) = "suture_agent_close"
+}
+
+/// One owner per turn. Call close before dropping the driver.
+pub struct Driver {
+    priv io: Transport = Transport {},
+    priv wire: Wire,
+    priv lines: Vec<str> = [],
+    priv index: u64 = 0,
+    priv interval: i32 = 0,
+}
+
+pub fn start(provider: suture.model.Provider, cwd: str, model: str, session_id: str, prompt: str) -> Driver needs { Native, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    start_with_bin(provider, cwd, model, session_id, prompt, "")?
+}
+
+priv fn binary(provider: suture.model.Provider, path: str) -> str needs { std.sys.Env } {
+    let key = if provider == .Claude { "SUTURE_CLAUDE_BIN" } else { "SUTURE_CODEX_BIN" }
+    if std.sys.Env.var(key) is .Some(value) {
+        if value != "" { return value.clone() }
+    }
+    if path != "" { return path.clone() }
+    if provider == .Claude { "claude" } else { "codex" }
+}
+
+pub fn start_with_bin(provider: suture.model.Provider, cwd: str, model: str, session_id: str, prompt: str, path: str) -> Driver needs { Native, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let program = binary(provider, path)
+    if !std.sys.allows_native_spawn() { fail std.sys.io(.Denied, program) }
+    let w = Wire { provider, cwd: cwd.clone(), session: session_id.clone(), model: model.clone(), prompt: prompt.clone() }
+    let args: Vec<str> = [program.clone()]
+    if provider == .Claude {
+        for flag in ["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--permission-mode", "manual", "--permission-prompt-tool", "stdio"] {
+            args.push(flag.clone())
+        }
+        if model != "" { args.push("--model"); args.push(model.clone()) }
+        if session_id != "" { args.push("--resume"); args.push(session_id.clone()) }
+        send(mut w, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${std.json.encode(prompt)}}}")
+    } else {
+        args.push("app-server")
+        args.push("--stdio")
+        send(mut w, r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"suture","version":"0.1.0"}}}"#)
+    }
+    let argv = std.bytes.Bytes.new()
+    for arg in args {
+        if std.text.contains(arg, "\0") { fail std.sys.io(.Invalid, program) }
+        argv.push_str(arg)
+        argv.push_byte(0)
+    }
+    let d = Driver { wire: w }
+    provide { std.mem.Arena } {
+        let .Ok(dir) = try std.ffi.CStr.from_str(cwd) else { fail std.sys.io(.Invalid, cwd) }
+        let rc = Native.spawn(mut d.io, dir, argv.view_of())
+        if rc != 0 { fail std.sys.io_of(rc, program) }
+        flush(mut d)
+    }
+    d
+}
+
+/// Replay either CLI's JSONL recording. A zero interval plays all ready
+/// records together. A positive interval delays each record by that many ms.
+pub fn fake(path: str, interval_ms: u64) -> Driver needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path), _ => ? }
+    let lines = std.text.lines(text)
+    if lines.len() == 0 { fail std.sys.io(.Invalid, path) }
+    let first = std.json.Value.parse(lines[0]) ?? std.json.Value.Null
+    let provider: suture.model.Provider = if field(first, "type") != "" { .Claude } else { .Codex }
+    let d = Driver { wire: Wire { provider }, lines, interval: std.num.min(interval_ms, 2147483647).to_i32() }
+    let rc = Native.timer(mut d.io, 1)
+    if rc != 0 { Native.close(d.io, 0); fail std.sys.io_of(rc, path) }
+    d
+}
+
+pub fn Driver.fd(d: Driver) -> i32 { d.io.queue }
+
+priv fn flush(mut d: Driver) needs { Native } {
+    if d.io.pid == 0 { d.wire.output.clear(); return }
+    while d.wire.sent < d.wire.output.len() {
+        let bytes = d.wire.output.view_of()
+        let n = Native.write(d.io, bytes[d.wire.sent..bytes.len()])
+        if n < 0 { finish(mut d.wire, "Could not write to agent"); return }
+        if n == 0 { return }
+        d.wire.sent = d.wire.sent + n.to_u64()
+    }
+    d.wire.sent = 0
+    d.wire.output.clear()
+}
+
+priv fn replay(mut d: Driver) needs { Native } {
+    while !d.wire.done && d.wire.pending.len() == 0 {
+        if d.index == d.lines.len() { eof(mut d.wire); break }
+        decode_line(mut d.wire, d.lines[d.index])
+        d.index = d.index + 1
+        d.wire.output.clear()
+        if d.interval > 0 { break }
+    }
+    if !d.wire.done && d.wire.pending.len() == 0 && Native.timer(mut d.io, std.num.max(1, d.interval)) != 0 {
+        finish(mut d.wire, "Could not schedule replay")
+    }
+}
+
+pub fn Driver.drain(mut d: Driver) -> Vec<suture.model.AgentEvent> needs { Native } {
+    if !d.wire.done && d.io.queue >= 0 {
+        let n = Native.ready(d.io)
+        if n < 0 { finish(mut d.wire, "Agent descriptor failed") }
+        else if n > 0 && d.io.pid == 0 { replay(mut d) }
+        else if n > 0 {
+            // Bound the work per wake. Level-triggered stdout wakes us again.
+            let buf = [0u8; 16384]
+            for _ in 0..16 {
+                let count = Native.read(d.io, mut buf)
+                if count == -2 { break }
+                if count == 0 { eof(mut d.wire); break }
+                if count < 0 { finish(mut d.wire, "Could not read from agent"); break }
+                feed(mut d.wire, buf[0..count.to_u64()])
+                if d.wire.done { break }
+            }
+            if !d.wire.done { flush(mut d) }
+        }
+    }
+    std.mem.take(mut d.wire.events)
+}
+
+/// False means the id is stale or does not match the visible request.
+pub fn Driver.answer(mut d: Driver, request_id: str, allow: bool) -> bool needs { Native } {
+    if !decide(mut d.wire, request_id, allow) { return false }
+    flush(mut d)
+    if d.io.pid == 0 || d.wire.events.len() > 0 {
+        if Native.timer(mut d.io, 1) != 0 { finish(mut d.wire, "Agent wake failed") }
+    }
+    true
+}
+
+pub fn Driver.interrupt(mut d: Driver) needs { Native } {
+    if d.wire.done { return }
+    finish(mut d.wire, "Interrupted")
+    Native.stop(d.io)
+    let _ = Native.timer(mut d.io, 1)
+}
+
+pub fn Driver.close(mut d: Driver) needs { Native } {
+    Native.close(d.io, if d.wire.done { 0 } else { 1 })
+    d.io = Transport {}
+    d.wire.done = true
+}

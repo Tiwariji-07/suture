@@ -1,0 +1,121 @@
+namespace suture.agent
+
+// Client request ids: 1 initialize, 2 start/resume, 3 turn/start.
+// Server requests have a method and use an independent sequence of ids.
+priv fn codex_reply(mut w: Wire, v: std.json.Value) {
+    if v.get_view("error") is .Some(err) {
+        let why = field(err, "message")
+        finish(mut w, if why == "" { err.encode() } else { why })
+        return
+    }
+    let id = member(v, "id").as_u64() ?? 0
+    if id == 1 {
+        send(mut w, r#"{"method":"initialized"}"#)
+        let method = if w.session == "" { "thread/start" } else { "thread/resume" }
+        let params = "\"cwd\":${std.json.encode(w.cwd)},\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandbox\":\"read-only\""
+        if w.model != "" { params.push(",\"model\":${std.json.encode(w.model)}") }
+        if w.session != "" { params.push(",\"threadId\":${std.json.encode(w.session)}") }
+        send(mut w, "{\"id\":2,\"method\":\"$method\",\"params\":{$params}}")
+    } else if id == 2 && !w.started {
+        // Do not copy the history returned by thread/resume.
+        let .Some(response) = v.get_view("result") else { finish(mut w, "Missing Codex result"); return }
+        let .Some(thread) = response.get_view("thread") else { finish(mut w, "Missing Codex thread"); return }
+        let key = field(thread, "id")
+        if key == "" { finish(mut w, "Codex did not return a thread id"); return }
+        if field(thread, "cwd") != "" { w.cwd = field(thread, "cwd") }
+        session_started(mut w, key)
+        let prompt = std.json.encode(w.prompt)
+        send(mut w, "{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(key)},\"input\":[{\"type\":\"text\",\"text\":$prompt}]}}")
+    }
+}
+
+priv fn codex_item(mut w: Wire, item: std.json.Value, completed: bool) {
+    let kind = field(item, "type")
+    let id = field(item, "id")
+    if kind == "agentMessage" {
+        if !completed { w.streamed = false }
+        else if !w.streamed && field(item, "text") != "" {
+            w.events.push(.TextDelta { text: field(item, "text") })
+        }
+        return
+    }
+    let title = match kind {
+        "commandExecution" => field(item, "command")
+        "fileChange" => field(member(item, "changes").at(0) ?? std.json.Value.Null, "path")
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => field(item, "tool")
+        "webSearch" => field(item, "query")
+        "imageView" => field(item, "path")
+        _ => { return }
+    }
+    tool(mut w, id, kind, title, item)
+    if !completed { return }
+    let status: suture.model.ToolStatus = match field(item, "status") {
+        "failed" | "cancelled" => .Failed
+        "declined" | "denied" => .Denied
+        _ => .Done
+    }
+    let output = field(item, "aggregatedOutput")
+    if output == "" {
+        for key in ["error", "result", "contentItems", "agentsStates"] {
+            if item.get_view(key) is .Some(x) {
+                if !x.is_null() { output = x.encode(); break }
+            }
+        }
+    }
+    let patch = if kind == "fileChange" && status == .Done {
+        codex_patch(w.cwd, member(item, "changes"))
+    } else { "" }
+    result(mut w, id, status, output, patch)
+}
+
+priv fn codex_request(mut w: Wire, v: std.json.Value, p: std.json.Value, permissions: bool) {
+    let id = member(v, "id")
+    let rid = id.as_str() ?? id.encode()
+    let tool_id = field(p, "itemId")
+    let title = line_title(field(p, "command"))
+    let detail = field(p, "reason")
+    let input = member(p, "permissions").encode()
+    if permissions {
+        title = "Additional permissions"
+        detail.push("\n$input")
+    } else if w.tools.get_view(tool_id) is .Some(call) {
+        if title == "" { title = call.title.clone() }
+        detail.push("\n${call.input_json}")
+    } else {
+        detail.push("\n${p.encode()}")
+    }
+    if title == "" { title = "Approve tool" }
+    let approval = suture.model.Approval { request_id: rid, tool_id, title, detail: std.text.trim(detail) }
+    request(mut w, Request { approval, kind: if permissions { .Permissions } else { .Tool }, wire_id: id.encode(), input })
+}
+
+priv fn codex_line(mut w: Wire, v: std.json.Value) {
+    if field(v, "method") == "" { codex_reply(mut w, v); return }
+    let .Some(p) = v.get_view("params") else { return }
+    match field(v, "method") {
+        "item/agentMessage/delta" => {
+            w.streamed = true
+            w.events.push(.TextDelta { text: field(p, "delta") })
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            w.events.push(.ThinkingDelta { text: field(p, "delta") })
+        }
+        "item/started" => codex_item(mut w, member(p, "item"), false)
+        "item/completed" => codex_item(mut w, member(p, "item"), true)
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => codex_request(mut w, v, p, false)
+        "item/permissions/requestApproval" => codex_request(mut w, v, p, true)
+        "turn/completed" => {
+            let turn = member(p, "turn")
+            let status = field(turn, "status")
+            let error = field(member(turn, "error"), "message")
+            if status == "completed" { finish(mut w, "") }
+            else if error != "" { finish(mut w, error) }
+            else { finish(mut w, "Codex turn $status") }
+        }
+        _ => {
+            if v.get_view("id") is .Some(id) {
+                send(mut w, "{\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"Unsupported request\"}}")
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+namespace probe
+
+test "probe accepts resume and one approval policy" {
+    let .Some(opts) = parse(["codex", ".", "hello", "--resume", "session", "--allow"]) else { assert false; return }
+    assert opts.allow
+    assert opts.session == "session"
+    assert opts.prompt == "hello"
+    assert parse(["claude", ".", "hi", "--allow", "--deny"]) is .None
+    assert parse(["codex", ".", "hi", "--resume"]) is .None
+    assert parse(["bad", ".", "hi"]) is .None
+    assert parse(["fake", ".", "fixture", "--interval-ms", "-1"]) is .None
+}
+
+test "probe runs the descriptor loop with recorded approvals" {
+    provide { std.sys.Host, suture.agent.Native, std.os.Libc } {
+        for name in ["claude", "codex"] {
+            let path = "pkg/agent/testdata/$name-create.jsonl"
+            let .Some(opts) = parse(["fake", ".", path, "--allow", "--interval-ms", "1"]) else { assert false; return }
+            assert opts.interval == 1
+            assert run(opts)? == 0
+            let denied = Options { kind: "fake", cwd: ".", prompt: "pkg/agent/testdata/$name-deny.jsonl" }
+            assert run(denied)? == 0
+        }
+    }
+}

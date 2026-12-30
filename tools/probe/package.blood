@@ -1,0 +1,9 @@
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [
+        Dep { name: "suture.agent", allow_ffi: true, caps: [.Env, .Process, .Fs] }
+        Dep { name: "suture.model" }
+    ]
+    ffi: Ffi {}
+}
