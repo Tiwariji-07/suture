@@ -1,0 +1,7 @@
+/// Shared data model for Suture: threads, messages, agent events and the reducer.
+/// Pure Blood, no host access.
+Package {
+    name: "suture.model"
+    version: "0.1.0"
+    caps: []
+}

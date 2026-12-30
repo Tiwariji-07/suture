@@ -1,0 +1,39 @@
+namespace suture.model
+
+test "text deltas join into one part" {
+    let t = Thread.new(1, "demo", .Claude)
+    t.push_user("hi")
+    t.apply(AgentEvent.TextDelta { text: "Hel" })
+    t.apply(AgentEvent.TextDelta { text: "lo" })
+    assert t.messages.len() == 2
+    assert t.messages[1].parts.len() == 1
+    assert t.messages[1].parts[0] == Part.Text { md: "Hello" }
+    assert t.status == .Running
+}
+
+test "a tool call updates in place and the turn ends" {
+    let t = Thread.new(1, "demo", .Codex)
+    t.push_user("list files")
+    t.apply(AgentEvent.ToolStarted { call: ToolCall { id: "t1", name: "Bash", title: "ls" } })
+    t.apply(AgentEvent.ToolUpdated { id: "t1", status: .Done, output: "a.txt\n", diff: "" })
+    t.apply(AgentEvent.TextDelta { text: "Done." })
+    t.apply(AgentEvent.TurnCompleted)
+    assert t.messages[1].parts.len() == 2
+    if t.messages[1].parts[0] is .Tool { call } {
+        assert call.status == .Done
+        assert call.output == "a.txt\n"
+    } else {
+        assert false
+    }
+    assert t.status == .Idle
+}
+
+test "an approval request waits, then a failure clears it" {
+    let t = Thread.new(1, "demo", .Claude)
+    t.push_user("delete it")
+    t.apply(AgentEvent.ApprovalRequested { approval: Approval { request_id: "r1", tool_id: "t1", title: "rm -rf build" } })
+    assert t.status == .WaitingApproval
+    t.apply(AgentEvent.Failed { message: "agent stopped" })
+    assert t.approval is .None
+    assert t.error == "agent stopped"
+}

@@ -1,0 +1,174 @@
+namespace suture.model
+
+/// Which agent CLI runs a thread.
+@derive(Copy, Eq, Show)
+pub enum Provider { Claude, Codex }
+
+@derive(Copy, Eq, Show)
+pub enum Role { User, Assistant }
+
+@derive(Copy, Eq, Show)
+pub enum ToolStatus { Pending, Running, Done, Failed, Denied }
+
+@derive(Copy, Eq, Show)
+pub enum ThreadStatus { Idle, Running, WaitingApproval, Failed }
+
+/// One tool call that an agent made, for example a shell command or a file edit.
+@derive(Eq)
+pub struct ToolCall {
+    pub id: str,
+    /// Tool name from the agent, for example "Bash" or "Edit".
+    pub name: str,
+    /// One line for the card header, for example the command or the file path.
+    pub title: str,
+    /// Raw tool input as JSON text.
+    pub input_json: str = "",
+    /// Tool output as plain text. Empty until the tool finishes.
+    pub output: str = "",
+    /// Unified diff text when the tool changed a file. Empty when it did not.
+    pub diff: str = "",
+    pub status: ToolStatus = .Pending,
+}
+
+/// One block of a message, in display order.
+@derive(Eq)
+pub enum Part {
+    /// Markdown text.
+    Text { md: str },
+    Thinking { text: str },
+    Tool { call: ToolCall },
+}
+
+@derive(Eq)
+pub struct Message {
+    pub role: Role,
+    pub parts: Vec<Part> = [],
+}
+
+/// A request from the agent for permission to run a tool.
+@derive(Eq)
+pub struct Approval {
+    pub request_id: str,
+    pub tool_id: str,
+    pub title: str,
+    pub detail: str = "",
+}
+
+@derive(Eq)
+pub struct Thread {
+    pub id: u64,
+    pub title: str,
+    pub provider: Provider,
+    pub model: str = "",
+    /// Working directory of the agent, usually a git worktree.
+    pub cwd: str = "",
+    /// Session id from the agent CLI, used to resume. Empty before the first turn.
+    pub session_id: str = "",
+    pub status: ThreadStatus = .Idle,
+    pub messages: Vec<Message> = [],
+    pub approval: Option<Approval> = .None,
+    /// Last error text. Empty when there is none.
+    pub error: str = "",
+}
+
+/// What an agent driver reports. Drivers translate each CLI's wire format into these.
+@derive(Eq)
+pub enum AgentEvent {
+    SessionStarted { session_id: str },
+    TextDelta { text: str },
+    ThinkingDelta { text: str },
+    ToolStarted { call: ToolCall },
+    ToolUpdated { id: str, status: ToolStatus, output: str, diff: str },
+    ApprovalRequested { approval: Approval },
+    TurnCompleted,
+    Failed { message: str },
+}
+
+/// Returns a new thread with no messages.
+pub fn Thread.new(id: u64, title: str, provider: Provider) -> Thread {
+    Thread { id, title: title.clone(), provider }
+}
+
+/// Adds the user's prompt and marks the thread as running.
+pub fn Thread.push_user(mut t: Thread, text: str) {
+    t.messages.push(Message { role: .User, parts: [Part.Text { md: text.clone() }] })
+    t.status = .Running
+    t.error = ""
+}
+
+/// Applies one agent event to the thread. This is the only place that changes a thread
+/// in response to an agent.
+pub fn Thread.apply(mut t: Thread, move ev: AgentEvent) {
+    match move ev {
+        .SessionStarted { session_id } => t.session_id = session_id
+        .TextDelta { text } => {
+            let m = t.assistant_tail()
+            let n = t.messages[m].parts.len()
+            if n > 0 {
+                if t.messages[m].parts[n - 1] is .Text { md } {
+                    let joined = md.clone()
+                    joined.push(text)
+                    t.messages[m].parts[n - 1] = Part.Text { md: joined }
+                    return
+                }
+            }
+            t.messages[m].parts.push(Part.Text { md: text })
+        }
+        .ThinkingDelta { text } => {
+            let m = t.assistant_tail()
+            let n = t.messages[m].parts.len()
+            if n > 0 {
+                if t.messages[m].parts[n - 1] is .Thinking { text: old } {
+                    let joined = old.clone()
+                    joined.push(text)
+                    t.messages[m].parts[n - 1] = Part.Thinking { text: joined }
+                    return
+                }
+            }
+            t.messages[m].parts.push(Part.Thinking { text })
+        }
+        .ToolStarted { call } => {
+            let m = t.assistant_tail()
+            t.messages[m].parts.push(Part.Tool { call })
+        }
+        .ToolUpdated { id, status, output, diff } => {
+            for m in 0..t.messages.len() {
+                for p in 0..t.messages[m].parts.len() {
+                    if t.messages[m].parts[p] is .Tool { call } {
+                        if call.id == id {
+                            let next = call.clone()
+                            next.status = status
+                            if output.len() > 0 { next.output = output.clone() }
+                            if diff.len() > 0 { next.diff = diff.clone() }
+                            t.messages[m].parts[p] = Part.Tool { call: next }
+                        }
+                    }
+                }
+            }
+        }
+        .ApprovalRequested { approval } => {
+            t.approval = .Some(approval)
+            t.status = .WaitingApproval
+        }
+        .TurnCompleted => {
+            t.approval = .None
+            t.status = .Idle
+        }
+        .Failed { message } => {
+            t.approval = .None
+            t.error = message
+            t.status = .Failed
+        }
+    }
+}
+
+/// Index of the assistant message that the current turn writes to. Adds one if the last
+/// message is from the user.
+fn Thread.assistant_tail(mut t: Thread) -> u64 {
+    let n = t.messages.len()
+    if n > 0 {
+        if t.messages[n - 1].role == .Assistant { return n - 1 }
+    }
+    t.messages.push(Message { role: .Assistant })
+    n
+}
