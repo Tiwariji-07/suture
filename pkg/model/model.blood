@@ -1,20 +1,20 @@
 namespace suture.model
 
 /// Which agent CLI runs a thread.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Provider { Claude, Codex }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Role { User, Assistant }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum ToolStatus { Pending, Running, Done, Failed, Denied }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum ThreadStatus { Idle, Running, WaitingApproval, Failed }
 
 /// One tool call that an agent made, for example a shell command or a file edit.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ToolCall {
     pub id: str,
     /// Tool name from the agent, for example "Bash" or "Edit".
@@ -31,7 +31,7 @@ pub struct ToolCall {
 }
 
 /// One block of a message, in display order.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub enum Part {
     /// Markdown text.
     Text { md: str },
@@ -39,14 +39,14 @@ pub enum Part {
     Tool { call: ToolCall },
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Message {
     pub role: Role,
     pub parts: Vec<Part> = [],
 }
 
 /// A request from the agent for permission to run a tool.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Approval {
     pub request_id: str,
     pub tool_id: str,
@@ -54,7 +54,7 @@ pub struct Approval {
     pub detail: str = "",
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Thread {
     pub id: u64,
     pub title: str,
@@ -72,7 +72,7 @@ pub struct Thread {
 }
 
 /// What an agent driver reports. Drivers translate each CLI's wire format into these.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub enum AgentEvent {
     SessionStarted { session_id: str },
     TextDelta { text: str },

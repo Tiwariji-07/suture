@@ -37,3 +37,12 @@ test "an approval request waits, then a failure clears it" {
     assert t.approval is .None
     assert t.error == "agent stopped"
 }
+
+test "a thread survives a JSON round trip" {
+    let t = Thread.new(7, "demo", .Codex)
+    t.push_user("hi")
+    t.apply(AgentEvent.ToolStarted { call: ToolCall { id: "t1", name: "Bash", title: "ls" } })
+    t.apply(AgentEvent.TextDelta { text: "ok" })
+    let back = std.json.decode<Thread>(std.json.encode(t))?
+    assert back == t
+}
