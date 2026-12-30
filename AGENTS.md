@@ -18,22 +18,27 @@ Read-only reference checkouts:
 
 ## Rules
 
+- The repository is `~/Documents/oss/suture`. Several agents edit this one checkout at the same time, each in its own folders.
+- Change only the folders your task names. If you need a change anywhere else, `pkg/model` included, describe it in your final report.
+- The orchestrator runs git. Leave the index and the branches alone: no `git add`, no commit, no stash, no checkout.
+- Name your folder in each Blood command (`blood test pkg/agent/`), so that another agent's half-written file does not fail your run. `blood build` loads every package: if it reports a syntax error in a folder that is not yours, wait a minute and run it again.
+- Add a dependency with `blood pkg add` from your package folder, one at a time. `package.lock` in the root is shared.
+- Run `export BLOOD_JOBS=3` in every shell. This Mac has little free memory. If a command reports a lock or a busy store, wait and run it again. Keep the cache in `~/.cache/blood`.
 - The toolchain is pinned in `workspace.blood`. Keep the pin.
-- Each package folder has one owner task. Change only the folders your task names. If you need a change in `pkg/model`, describe it in your final report.
 - Background input reaches the window through `Shell.fd(fd, msg)` in the `ui.app.Runner` loop. All app state lives on that one loop.
 - Network traffic goes through the agent CLIs, `git` or `curl` as child processes. Blood's TLS is unaudited.
 - Every package has tests in a sibling `*_tests.blood` file. Tests run with no network and no agent CLI: use recorded fixtures under the package's `testdata/` folder.
-- Commit messages are plain English in the imperative mood, with no AI attribution of any kind.
+- This repository is public. Keep the home folder path, email addresses, account ids and tokens out of every file.
+- The user works on this Mac. Look at UI work through an off-screen screenshot. Open a real window only for a short check of input, then close it.
 
 ## Finish gate
 
-Run from the repository root. All four pass before you report done:
+Run from the repository root, for each folder you own. All pass before you report done:
 
 ```sh
-blood test
-blood check
-blood lint
-blood build suture.main -o build/suture
+blood test <folder>/
+blood check <folder>/
+blood lint <folder>/
 ```
 
-A UI change also needs a look: `build/suture --screenshot /tmp/suture.png`, then open the PNG and compare it with the target.
+A program also builds: `blood build <entry> -o build/<name>`. A UI change also needs a look: run the program with `--screenshot build/shots/<name>.png`, open the PNG and compare it with the target.
