@@ -194,3 +194,58 @@ test "parallel Codex approvals keep their order and JSON id types" {
     assert member(denied, "id").as_u64() == .Some(6)
     assert member(member(denied, "result"), "permissions").encode() == "{}"
 }
+
+test "the end of a turn says if the CLI gave a result, was lost or was interrupted" {
+    let done = Wire { provider: .Claude }
+    assert done.end == .Open
+    decode_line(mut done, r#"{"type":"result","subtype":"success","result":"ok"}"#)
+    assert done.end == .Result
+    let failed = Wire { provider: .Claude }
+    decode_line(mut failed, r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"}"#)
+    assert failed.end == .Result
+    assert failed.events[0] == suture.model.AgentEvent.Failed { message: "boom" }
+    // The stream ends and the turn has no result.
+    let lost = Wire { provider: .Codex }
+    eof(mut lost)
+    assert lost.end == .Lost
+    assert lost.events.len() == 1
+    // The stream ends after a stop signal: the caller asked for it.
+    let stopped = Wire { provider: .Claude, stopping: true }
+    eof(mut stopped)
+    assert stopped.end == .Interrupted
+    assert stopped.events[0] == suture.model.AgentEvent.Failed { message: "Interrupted" }
+    // A line that was not complete at the stop signal gives no event at the end.
+    let cut = Wire { provider: .Claude, stopping: true }
+    cut.partial.push_str(r#"{"type":"result","subtype":"success","result":"ok"}"#)
+    eof(mut cut)
+    assert cut.end == .Interrupted
+    assert cut.events.len() == 1
+    // An empty thinking delta makes no thinking block.
+    let quiet = Wire { provider: .Claude }
+    decode_line(mut quiet, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}}"#)
+    assert quiet.events.len() == 0
+    decode_line(mut quiet, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}}"#)
+    assert quiet.events == [suture.model.AgentEvent.ThinkingDelta { text: "hm" }]
+}
+
+test "Codex tool cards have short names and no item type" {
+    let w = Wire { provider: .Codex }
+    let items = [
+        (r#"{"id":"a","type":"commandExecution","command":"ls"}"#, "Bash", "ls"),
+        (r#"{"id":"b","type":"fileChange","changes":[{"path":"a.txt","kind":{"type":"update"},"diff":""}]}"#, "Edit", "a.txt"),
+        (r#"{"id":"c","type":"fileChange","changes":[{"path":"b.txt","kind":{"type":"add"},"diff":"hi"}]}"#, "Write", "b.txt"),
+        (r#"{"id":"d","type":"mcpToolCall","tool":"search"}"#, "MCP", "search"),
+        (r#"{"id":"e","type":"dynamicToolCall","tool":"lookup"}"#, "Tool", "lookup"),
+        (r#"{"id":"f","type":"collabAgentToolCall","tool":"spawn"}"#, "Agent", "spawn"),
+        (r#"{"id":"g","type":"webSearch","query":"blood language"}"#, "WebSearch", "blood language"),
+        (r#"{"id":"h","type":"imageView","path":"shot.png"}"#, "Read", "shot.png"),
+    ]
+    for row in items {
+        let (item, name, title) = row
+        w.events.clear()
+        decode_line(mut w, "{\"method\":\"item/started\",\"params\":{\"item\":$item}}")
+        let .ToolStarted { call } = w.events[0] else { assert false; return }
+        assert call.name == name
+        assert call.title == title
+    }
+}

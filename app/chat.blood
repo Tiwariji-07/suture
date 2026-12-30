@@ -5,16 +5,17 @@ namespace suture
 /// and the button of the Changes panel. A small header drops the model, then the directory.
 pub fn draw_header(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
+    let mark = thread_mark(t)
     // The status label takes room while a turn runs, and the title comes first.
-    let label_w = if t.status == .Idle { 0.0 } else { HEADER_STATUS_W }
+    let label_w = if mark == .Idle { 0.0 } else { HEADER_STATUS_W }
     let full = v.vp().w - SIDEBAR_W - app.panel_w()
     let room = full - label_w
     let tight = full < HEADER_TIGHT_W
     let pad = ui.Insets.xy(TOPBAR_PAD_X, 0.0)
     v.row("header", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, gap: 12.0, pad }) { mut v =>
         let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
-        v.text_box("title", t.title, .Fill, .Fixed(20.0), title)
-        draw_status_label(p, t.status, !tight, mut v)
+        v.text_box("title", one_line(t.title), .Fill, .Fixed(20.0), title)
+        draw_status_label(p, mark, !tight, mut v)
         // Beside the Changes panel the header can be small. The composer shows the provider too.
         if !tight {
             let chip = v.style(ui.Style { radius: RADIUS_SM + 2.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(8.0, 3.0) })
@@ -67,16 +68,36 @@ pub fn provider_symbol(provider: suture.model.Provider) -> str {
     }
 }
 
-priv fn draw_status_label(p: Palette, status: suture.model.ThreadStatus, words: bool, mut v: ui.View<Msg>) {
-    if status == .Idle { return }
-    let (word, ink) = match status {
+/// What the mark of a thread shows: its status, and a stop or a restart that is in progress.
+@derive(Copy, Eq, Show)
+pub enum Mark { Idle, Running, Waiting, Failed, Stopping, Restarting }
+
+/// The mark of a thread, from its run state and its status.
+pub fn thread_mark(t: suture.model.Thread) -> Mark {
+    match t.turn.run {
+        .Stopping { reason: _ } => .Stopping
+        .Restarting { prompt: _ } => .Restarting
+        _ => match t.status {
+            .Running => .Running
+            .WaitingApproval => .Waiting
+            .Failed => .Failed
+            .Idle => .Idle
+        }
+    }
+}
+
+priv fn draw_status_label(p: Palette, mark: Mark, words: bool, mut v: ui.View<Msg>) {
+    if mark == .Idle { return }
+    let (word, ink) = match mark {
         .Running => ("Working", p.running)
-        .WaitingApproval => ("Waiting for approval", p.warning)
+        .Waiting => ("Waiting for approval", p.warning)
         .Failed => ("Failed", p.error)
+        .Stopping => ("Stopping", p.muted)
+        .Restarting => ("Restarting", p.running)
         .Idle => ("", p.muted)
     }
     v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-        draw_thread_mark(p, status, mut v)
+        draw_thread_mark(p, mark, mut v)
         if words {
             let label = v.style(ui.Style { color: .Some(ink), font: font_small_medium() })
             v.text("word", word, label)
@@ -126,6 +147,7 @@ pub fn draw_messages(app: App, p: Palette, mut v: ui.View<Msg>) {
                         }
                     }
                     draw_tail(t, p, mut v)
+                    draw_queue(app, t, p, app.column_w(), mut v)
                 }
             }
         }
@@ -158,6 +180,10 @@ pub fn message_stamp(app: App, thread: u64, index: u64, m: suture.model.Message)
                     h.add(0)
                 }
             }
+            .Notice { text } => {
+                h.add(14)
+                h.text(text)
+            }
             .Tool { call } => {
                 h.add(13)
                 h.text(call.name)
@@ -182,6 +208,7 @@ priv fn tool_status_code(s: suture.model.ToolStatus) -> u64 {
         .Done => 3
         .Failed => 4
         .Denied => 5
+        .Interrupted => 6
     }
 }
 
@@ -273,6 +300,7 @@ priv fn draw_assistant_message(app: App, thread: u64, msg: u64, m: suture.model.
             .Text { md } => draw_text_part(app, key, md, .Reply, p, mut v)
             .Thinking { text } => draw_thinking(app, key, text, p, mut v)
             .Tool { call } => draw_tool(app, key, call, p, mut v)
+            .Notice { text } => draw_notice_part(key.part, text, p, mut v)
         }
     }
     // `pkg/ui` has no text selection, so each reply with text has a copy button. It is
@@ -288,6 +316,16 @@ priv fn draw_assistant_message(app: App, thread: u64, msg: u64, m: suture.model.
     v.row("copy", ui.Box { w: .Fixed(CONTROL_H - 6.0), h: .Fixed(CONTROL_H - 6.0), align: .Center, justify: .Center, style: copy }) { mut v =>
         v.on_click(Msg.CopyMessage { thread, msg })
         icon(mut v, "icon", "doc.on.doc", ICON_SM, p.muted)
+    }
+}
+
+/// One line from the app in a reply, for example "Stopped to send a new message" where a
+/// steer stopped the turn. T3 Code draws such a line as a row of its work log.
+priv fn draw_notice_part(part: u64, text: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row_at("notice", part, ui.Box { align: .Center, gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, TOOL_ROW_PAD_Y) }) { mut v =>
+        icon(mut v, "icon", "stop.circle", ICON_SM, p.muted)
+        let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+        v.text_box("label", text, .Fill, .Hug, label)
     }
 }
 
@@ -340,6 +378,10 @@ priv fn draw_tool(app: App, key: CardKey, call: suture.model.ToolCall, p: Palett
                 let tag = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
                 v.text("tag", "Denied", tag)
             }
+            if call.status == .Interrupted {
+                let tag = v.style(ui.Style { color: .Some(p.muted), font: font_small_medium() })
+                v.text("tag", "Interrupted", tag)
+            }
             icon(mut v, "arrow", if open { "chevron.down" } else { "chevron.right" }, 11.0, p.label)
         }
         if open { draw_tool_body(app, key, call, p, mut v) }
@@ -353,6 +395,7 @@ priv fn draw_tool_mark(p: Palette, status: suture.model.ToolStatus, mut v: ui.Vi
         .Done => icon(mut v, "done", "checkmark", ICON_SM, p.success)
         .Failed => icon(mut v, "failed", "xmark", ICON_SM, p.error)
         .Denied => icon(mut v, "denied", "nosign", ICON_SM, p.warning)
+        .Interrupted => icon(mut v, "interrupted", "stop.circle", ICON_SM, p.muted)
     }
 }
 
@@ -406,37 +449,75 @@ priv fn tool_wait_note(status: suture.model.ToolStatus) -> str {
         .Done => "No output."
         .Failed => "Failed with no output."
         .Denied => "Denied."
+        .Interrupted => "Interrupted before it ended."
     }
 }
 
-/// The end of the list: a "working" line while the thread runs, or the error after it failed.
+/// The end of the list: a line while the turn works, stops or restarts, and after the
+/// turn how it ended (`thread.turn.outcome`). T3 Code shows the end of a run as a row of
+/// its timeline: "Run interrupted" with the reason, or the error of the run.
 priv fn draw_tail(t: suture.model.Thread, p: Palette, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+    let row = ui.Box { align: .Center, gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, 0.0) }
+    match t.turn.run {
+        .Stopping { reason: _ } => {
+            v.row("stopping", row) { mut v =>
+                spinner(mut v, "spin", ICON_SM, p.muted)
+                v.text("label", "Stopping…", label)
+            }
+            return
+        }
+        .Restarting { prompt: _ } => {
+            v.row("restarting", row) { mut v =>
+                spinner(mut v, "spin", ICON_SM, p.running)
+                v.text("label", "Stopping the turn to send your message…", label)
+            }
+            return
+        }
+        _ => {}
+    }
     if t.status == .Running {
-        v.row("working", ui.Box { align: .Center, gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("working", row) { mut v =>
             spinner(mut v, "spin", ICON_SM, p.running)
-            let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
             v.text("label", "Working…", label)
         }
+        return
     }
-    if t.status == .Idle && !t.error.is_empty() {
-        // A turn that the user stopped, or that the end of the app stopped, is no failure.
-        v.row("stopped", ui.Box { align: .Center, gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+    match t.turn.outcome {
+        .Interrupted { reason } => draw_outcome("Run interrupted", reason, p, mut v)
+        .Cancelled { reason } => draw_outcome("Run cancelled", reason, p, mut v)
+        .Failed { message } => draw_failure(message, p, mut v)
+        // A thread from a version with no outcome keeps its error text.
+        _ => if t.status == .Failed && !t.error.is_empty() { draw_failure(t.error, p, mut v) }
+    }
+}
+
+/// One line for a turn that ended early and did not fail: what happened, then why.
+priv fn draw_outcome(what: str, why: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row("outcome", ui.Box { gap: TOOL_ROW_GAP, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(ICON_SM), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
             icon(mut v, "icon", "stop.circle", ICON_SM, p.muted)
-            let label = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
-            v.text_box("label", t.error, .Fill, .Hug, label)
+        }
+        let strong = v.style(ui.Style { color: .Some(p.muted), font: ui.Font { line_height: 20.0, ..font_ui() } })
+        v.text("what", what, strong)
+        if !why.is_empty() {
+            let soft = v.style(ui.Style { color: .Some(ui.Color.over_srgb(p.bg, p.muted, 0.7)), font: ui.Font { line_height: 20.0, ..font_ui() } })
+            v.text_box("why", why, .Fill, .Hug, soft)
         }
     }
-    if t.status == .Failed && !t.error.is_empty() {
-        let banner = v.style(ui.Style {
-            bg: .Some(p.error_surface), radius: RADIUS_XL, pad: ui.Insets.xy(12.0, 10.0)
-        })
-        v.row("error", ui.Box { gap: TOOL_ROW_GAP, style: banner }) { mut v =>
-            v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(LEADING_RELAXED - 3.0), align: .Center, justify: .Center }) { mut v =>
-                icon(mut v, "icon", "exclamationmark.triangle.fill", ICON_SM, p.error)
-            }
-            let text = v.style(ui.Style { color: .Some(p.error), font: font_body() })
-            v.text_box("text", t.error, .Fill, .Hug, text)
+}
+
+/// The banner of a failed turn, with the text of the failure.
+priv fn draw_failure(message: str, p: Palette, mut v: ui.View<Msg>) {
+    let banner = v.style(ui.Style {
+        bg: .Some(p.error_surface), radius: RADIUS_XL, pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.row("error", ui.Box { gap: TOOL_ROW_GAP, style: banner }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(LEADING_RELAXED - 3.0), align: .Center, justify: .Center }) { mut v =>
+            icon(mut v, "icon", "exclamationmark.triangle.fill", ICON_SM, p.error)
         }
+        let text = v.style(ui.Style { color: .Some(p.error), font: font_body() })
+        v.text_box("text", message, .Fill, .Hug, text)
     }
 }
 

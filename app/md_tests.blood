@@ -190,7 +190,7 @@ priv fn link_point(w: ui.Scene<Msg>, app: App, block: u64, n: u64) -> Option<(f3
     .Some((at.x + hit.x + hit.w * 0.5, at.y + top + hit.y + hit.h * 0.5))
 }
 
-test "a click on a link in a reply asks for the browser, and a mail link stays text" {
+test "a click on a link in a reply asks for the browser, and a mail link is plain text" {
     provide { std.sys.Host, suture.agent.Native } {
         let app = reply_app(SAMPLE)
         let w = open_scene(app)
@@ -202,11 +202,13 @@ test "a click on a link in a reply asks for the browser, and a mail link stays t
         input(mut w, mut app, .Up { x, y })
         assert app.open_request == .Some("https://example.com/docs")
         app.open_request = .None
-        let .Some((mx, my)) = link_point(w, app, 1, 1) else { assert false; return }
-        input(mut w, mut app, .Move { x: mx, y: my })
-        input(mut w, mut app, .Down { x: mx, y: my })
-        input(mut w, mut app, .Up { x: mx, y: my })
-        assert app.open_request is .None
+        // The mail link is the second link of the paragraph. The view draws it as plain
+        // text, so it has no place that takes a click.
+        assert link_point(w, app, 1, 1) is .None
+        let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg: 1, part: 0 }) else { assert false; return }
+        assert app.md.threads[k].msgs[1][j].doc.block_layout(1).hits.len() == 1
+        assert app.md.threads[k].msgs[1][j].doc.dump().contains("\"mail\"")
+        assert !app.md.threads[k].msgs[1][j].doc.dump().contains("mailto:")
     }
 }
 
@@ -269,11 +271,6 @@ test "a click on the copy button of a code block sends the copy message" {
 }
 
 test "a user message draws as Markdown and keeps each line that the user typed" {
-    assert hard_breaks("one line") == "one line"
-    assert hard_breaks("a\nb") == "a  \nb"
-    assert hard_breaks("a\n\nb") == "a\n\nb"
-    assert hard_breaks("a  \nb\\\nc") == "a  \nb\\\nc"
-    assert hard_breaks("run:\n```sh\nls\npwd\n```\ndone\nnow") == "run:  \n```sh\nls\npwd\n```\ndone  \nnow"
     provide { std.sys.Host, suture.agent.Native } {
         let app = new_app()
         type_text(mut app, "Fix **this**\nand `that`")

@@ -1,0 +1,1007 @@
+/// Tests for the window on the turn rules of `suture.turns`: each effect, the queue, steer,
+/// stop, recovery and refusals. The turns play recordings through the replay driver of
+/// `suture.agent`. No test starts an agent CLI.
+namespace suture
+
+/// One line each ten seconds: the turn runs and no event arrives during a test.
+priv fn slow_app() -> App {
+    let app = replay_app(TEXT)
+    app.turns.mode = .Replay { path: TEXT, interval_ms: 10000 }
+    app
+}
+
+/// Gives the app one message and returns the timers that `on` asked for.
+priv fn act_timers(mut app: App, msg: Msg) -> Vec<Msg> needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, msg.clone(), mut cmds)
+    let out: Vec<Msg> = []
+    while cmds.len() > 0 {
+        let .Some(effect) = cmds.pop() else { break }
+        if effect is .After { delay_ns, msg: later } {
+            let _ = delay_ns
+            out.push(later.clone())
+        }
+    }
+    out
+}
+
+/// The timer of the last interrupt among `timers`.
+priv fn stop_timer(timers: Vec<Msg>) -> Option<Msg> {
+    let found: Option<Msg> = .None
+    for m in timers {
+        if m is .StopCheck { .. } { found = .Some(m.clone()) }
+    }
+    found
+}
+
+/// Sends the wake of the driver of the thread with `id`, as the loop does, until its queue
+/// has fewer than `len` prompts.
+priv fn wake_until_queue(mut app: App, id: u64, len: u64) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..3000u64 {
+        let .Some(i) = thread_index(app.threads, id) else { return }
+        if app.threads[i].turn.queue.len() < len { return }
+        act(mut app, .AgentWake { thread: id })
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Sends the wake of the driver of the thread with `id` until the thread has a reply.
+priv fn wake_until_reply(mut app: App, id: u64) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..3000u64 {
+        let .Some(i) = thread_index(app.threads, id) else { return }
+        if app.threads[i].messages.len() > 1 { return }
+        act(mut app, .AgentWake { thread: id })
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Puts `text` in the composer and sends it with the other delivery (Cmd+Enter).
+priv fn prompt_alt(mut app: App, text: str) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    act(mut app, .Edit { op: .Insert { text: text.clone() } })
+    act(mut app, .SendAlt)
+}
+
+/// The texts of the queue of the thread at `i`, with a `*` in front of a held prompt.
+priv fn queue_of(app: App, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in app.threads[i].turn.queue {
+        out.push(if q.held { "*${q.text}" } else { q.text.clone() })
+    }
+    out
+}
+
+/// The id of the queued prompt with `text`.
+priv fn queued_id(app: App, text: str) -> u64 {
+    for q in app.threads[app.selected].turn.queue {
+        if q.text == text { return q.id }
+    }
+    0
+}
+
+/// The text of the user messages of a thread, in order.
+priv fn prompts_of(t: suture.model.Thread) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in t.messages {
+        if m.role == .User { out.push(message_text(m)) }
+    }
+    out
+}
+
+priv fn interrupted(reason: str) -> suture.model.TurnOutcome { .Interrupted { reason: reason.clone() } }
+
+test "StartTurn starts a driver, and SaveThread writes the thread with its turn state" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(work.clone()) }, "/", "/home/me", data)
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 10000 }
+        prompt(mut app, "first")
+        // `StartTurn`: the window holds one driver, in the folder of the thread.
+        assert app.turns.count() == 1
+        assert app.turns.active(1)
+        // `SaveThread`: the file has the prompt and the run state.
+        let saved = suture.store.load_thread(data, 1)?
+        assert prompts_of(saved) == ["first"]
+        assert saved.turn.run == suture.model.Run.Running
+        // A queued prompt is saved too, and it is not in the transcript.
+        prompt_alt(mut app, "second")
+        let again = suture.store.load_thread(data, 1)?
+        assert again.turn.queue.len() == 1
+        assert again.turn.queue[0].text == "second"
+        assert prompts_of(again) == ["first"]
+    }
+}
+
+test "Answer reaches the driver, and CloseDriver ends it when the turn ends" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "change hi to hello")
+        pump(mut app, 1)
+        let .Some(request) = app.threads[0].approval.clone() else { assert false; return }
+        // `Answer`: the driver takes the answer and the recording goes on to its end.
+        act(mut app, .Approve)
+        assert app.threads[0].turn.last_request == .Some(suture.model.ClosedRequest { id: request.request_id.clone(), status: .Resolved })
+        pump(mut app, 1)
+        assert app.threads[0].turn.outcome == suture.model.TurnOutcome.Completed
+        // `CloseDriver`: no driver and no descriptor stays after the turn.
+        assert app.turns.count() == 0
+        assert app.turns.watches().is_empty()
+        // With no open request, Allow gives the rules no input.
+        act(mut app, .Approve)
+        assert app.notice_now() is .None
+    }
+}
+
+test "an answer that the driver does not take shows the delivery text" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        prompt(mut app, "change hi to hello")
+        pump(mut app, 1)
+        let .Some(request) = app.threads[0].approval.clone() else { assert false; return }
+        // The driver is gone before the answer: the window gives `AnswerNotDelivered`.
+        app.turns.close(1)
+        act(mut app, .Approve)
+        assert app.threads[0].approval is .None
+        assert app.notice_now() == .Some("Suture could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.")
+        let _ = request
+    }
+}
+
+test "Interrupt reaches the driver and starts the timer of the 2 second rule" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "say hello")
+        let timers = act_timers(mut app, .Stop)
+        // `Interrupt`: one timer for this interrupt, and the driver stays until the turn ends.
+        let .Some(check) = stop_timer(timers) else { assert false; return }
+        assert check == Msg.StopCheck { thread: 1, stop: 1 }
+        assert app.stopping()
+        assert app.turns.count() == 1
+        // The replay driver reports the end of the turn at its next wake (rule T2).
+        pump(mut app, 1)
+        assert app.threads[0].turn.outcome == interrupted("Stopped by user")
+        assert app.turns.count() == 0
+        // The timer comes later and finds no stop in progress.
+        act(mut app, check)
+        assert app.threads[0].turn.outcome == interrupted("Stopped by user")
+        assert app.threads[0].status == .Idle
+    }
+}
+
+test "a stop that the driver does not confirm ends the turn after the wait" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "say hello")
+        let .Some(check) = stop_timer(act_timers(mut app, .Stop)) else { assert false; return }
+        // No wake comes: the driver did not confirm the stop.
+        assert app.stopping()
+        // The timer of another interrupt does nothing.
+        act(mut app, .StopCheck { thread: 1, stop: 99 })
+        act(mut app, .StopCheck { thread: 7, stop: 1 })
+        assert app.stopping()
+        // `STOP_CONFIRM_MS` passed: the window gives `StopUnconfirmed` (rule T3).
+        act(mut app, check)
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].turn.outcome == interrupted("Stopped by user")
+        assert app.threads[0].error == ""
+        assert app.turns.count() == 0
+        assert !app.busy()
+    }
+}
+
+test "the timer of an old interrupt does not end a later turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "first")
+        let .Some(old) = stop_timer(act_timers(mut app, .Stop)) else { assert false; return }
+        pump(mut app, 1)
+        prompt(mut app, "second")
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        act(mut app, old)
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        // A stop of the new turn has its own number.
+        let .Some(new) = stop_timer(act_timers(mut app, .Stop)) else { assert false; return }
+        assert new == Msg.StopCheck { thread: 1, stop: 2 }
+        act(mut app, old)
+        assert app.stopping()
+        act(mut app, new)
+        assert !app.busy()
+    }
+}
+
+test "a second Stop while the stop is in progress force stops the turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "say hello")
+        prompt_alt(mut app, "next")
+        act(mut app, .Stop)
+        assert app.stopping()
+        assert app.turns.count() == 1
+        // Rule T4: the driver is closed at once, with no wait for the agent.
+        act(mut app, .Stop)
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].turn.outcome == interrupted("Force stopped by user")
+        assert app.turns.count() == 0
+        assert app.turns.watches().is_empty()
+        // The queue stays held, so the prompt does not start by itself.
+        assert queue_of(app, 0) == ["*next"]
+        // Escape is the same key for both stops when the composer is empty.
+        prompt(mut app, "again")
+        act(mut app, .Escape)
+        assert app.stopping()
+        act(mut app, .Escape)
+        assert app.threads[0].turn.outcome == interrupted("Force stopped by user")
+    }
+}
+
+test "Escape with text in the composer stops no turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "say hello")
+        act(mut app, .Edit { op: .Insert { text: "a draft" } })
+        act(mut app, .Escape)
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        assert app.composer.text == "a draft"
+    }
+}
+
+test "a prompt sent while a turn runs waits in the queue and starts by itself when the turn ends" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "first")
+        prompt_alt(mut app, "second")
+        prompt_alt(mut app, "third")
+        // Rule S4: the prompts wait, and the transcript does not have them.
+        assert queue_of(app, 0) == ["second", "third"]
+        assert prompts_of(app.threads[0]) == ["first"]
+        assert app.composer.text == ""
+        assert app.turns.count() == 1
+        // The first turn ends: the window closes its driver and starts the next prompt
+        // with no input from the user (rules E1 and Q11).
+        wake_until_queue(mut app, 1, 2)
+        assert queue_of(app, 0) == ["third"]
+        assert prompts_of(app.threads[0]) == ["first", "second"]
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        assert app.turns.count() == 1
+        // Then the third one, and then the thread is free.
+        pump(mut app, 1)
+        let t = app.threads[0]
+        assert t.status == .Idle
+        assert t.turn.queue.is_empty()
+        assert prompts_of(t) == ["first", "second", "third"]
+        assert t.messages.len() == 6
+        assert message_text(t.messages[1]) == "HELLO"
+        assert message_text(t.messages[3]) == "HELLO"
+        assert message_text(t.messages[5]) == "HELLO"
+        assert t.turn.outcome == suture.model.TurnOutcome.Completed
+        assert app.turns.count() == 0
+    }
+}
+
+test "Stop holds the queue, and a new prompt runs first and releases the held ones" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "first")
+        prompt_alt(mut app, "second")
+        act(mut app, .Stop)
+        // Rule T1: the queue is held when the Stop is accepted.
+        assert queue_of(app, 0) == ["*second"]
+        pump(mut app, 1)
+        assert app.threads[0].turn.outcome == interrupted("Stopped by user")
+        assert queue_of(app, 0) == ["*second"]
+        assert app.turns.count() == 0
+        // Rule S1: the new prompt starts now, and the held prompt runs after it.
+        prompt(mut app, "third")
+        assert queue_of(app, 0) == ["second"]
+        assert prompts_of(app.threads[0]) == ["first", "third"]
+        pump(mut app, 1)
+        assert prompts_of(app.threads[0]) == ["first", "third", "second"]
+        assert app.threads[0].turn.queue.is_empty()
+        assert app.threads[0].status == .Idle
+    }
+}
+
+test "the round button resumes a held queue when the composer is empty" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "first")
+        prompt_alt(mut app, "second")
+        act(mut app, .Stop)
+        pump(mut app, 1)
+        assert app.send_action() == .Resume
+        assert app.send_hint() == "The queue is held"
+        // Rule Q1: each hold ends and the first prompt starts.
+        act(mut app, .ResumeQueue)
+        assert app.threads[0].turn.queue.is_empty()
+        assert prompts_of(app.threads[0]) == ["first", "second"]
+        assert app.busy()
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+    }
+}
+
+test "the queue controls move, edit and remove a prompt" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "first")
+        prompt_alt(mut app, "a")
+        prompt_alt(mut app, "b")
+        prompt_alt(mut app, "c")
+        assert queue_of(app, 0) == ["a", "b", "c"]
+        // Move (rule Q8).
+        act(mut app, .QueueMove { id: queued_id(app, "c"), up: true })
+        assert queue_of(app, 0) == ["a", "c", "b"]
+        act(mut app, .QueueMove { id: queued_id(app, "a"), up: false })
+        assert queue_of(app, 0) == ["c", "a", "b"]
+        act(mut app, .QueueMove { id: queued_id(app, "a"), up: false })
+        assert queue_of(app, 0) == ["c", "b", "a"]
+        // The first prompt cannot go up, and the last one cannot go down.
+        act(mut app, .QueueMove { id: queued_id(app, "c"), up: true })
+        act(mut app, .QueueMove { id: queued_id(app, "a"), up: false })
+        assert queue_of(app, 0) == ["c", "b", "a"]
+        // Edit in the composer (rule Q10). The draft comes back after the save.
+        act(mut app, .Edit { op: .Insert { text: "my draft" } })
+        act(mut app, .QueueEdit { id: queued_id(app, "b") })
+        assert app.composer.text == "b"
+        assert app.editing(0) == .Some(queued_id(app, "b"))
+        assert app.send_action() == .Save
+        // A second edit does not start while one is open.
+        act(mut app, .QueueEdit { id: queued_id(app, "a") })
+        assert app.composer.text == "b"
+        act(mut app, .Edit { op: .Insert { text: " changed" } })
+        act(mut app, .Send)
+        assert queue_of(app, 0) == ["c", "b changed", "a"]
+        assert app.editing(0) is .None
+        assert app.composer.text == "my draft"
+        // The transcript did not change: the save is no send.
+        assert prompts_of(app.threads[0]) == ["first"]
+        // Cancel, by the button and by Escape, changes nothing.
+        act(mut app, .QueueEditLast)
+        assert app.composer.text == "a"
+        act(mut app, .Edit { op: .Insert { text: "zzz" } })
+        act(mut app, .QueueEditCancel)
+        assert queue_of(app, 0) == ["c", "b changed", "a"]
+        assert app.composer.text == "my draft"
+        act(mut app, .QueueEdit { id: queued_id(app, "c") })
+        act(mut app, .Escape)
+        assert app.editing(0) is .None
+        assert app.composer.text == "my draft"
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        // Remove (rule Q9): the prompt never shows in the transcript.
+        act(mut app, .QueueRemove { id: queued_id(app, "b changed") })
+        assert queue_of(app, 0) == ["c", "a"]
+        assert prompts_of(app.threads[0]) == ["first"]
+    }
+}
+
+test "a queued prompt that leaves the queue during its edit leaves its text as a draft" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "first")
+        prompt_alt(mut app, "a")
+        act(mut app, .QueueEdit { id: queued_id(app, "a") })
+        act(mut app, .Edit { op: .Insert { text: " and more" } })
+        act(mut app, .QueueRemove { id: queued_id(app, "a") })
+        assert app.editing(0) is .None
+        assert app.composer.text == "a and more"
+        // The next Enter is a send, not a save.
+        assert app.send_action() != .Save
+    }
+}
+
+test "send now steers the turn with a queued prompt, and starts a held one when the thread is free" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "first")
+        prompt_alt(mut app, "a")
+        prompt_alt(mut app, "b")
+        // Rule Q4: the prompt leaves the queue and steers the turn that runs.
+        act(mut app, .QueueSend { id: queued_id(app, "b") })
+        assert queue_of(app, 0) == ["a"]
+        assert prompts_of(app.threads[0]) == ["first", "b"]
+        assert app.threads[0].turn.run == suture.model.Run.Restarting { prompt: "b" }
+        // The key of T3 Code sends the first queued prompt: it joins the restart (rule Q7).
+        act(mut app, .QueueSendFirst)
+        assert app.threads[0].turn.queue.is_empty()
+        assert app.threads[0].turn.run == suture.model.Run.Restarting { prompt: "b\n\na" }
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        // A held prompt of a free thread starts with "send now", and the others follow (rule Q2).
+        prompt(mut app, "again")
+        prompt_alt(mut app, "x")
+        prompt_alt(mut app, "y")
+        act(mut app, .Stop)
+        pump(mut app, 1)
+        assert queue_of(app, 0) == ["*x", "*y"]
+        act(mut app, .QueueSend { id: queued_id(app, "y") })
+        assert queue_of(app, 0) == ["x"]
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        pump(mut app, 1)
+        assert prompts_of(app.threads[0]) == ["first", "b", "a", "again", "y", "x"]
+        assert app.threads[0].turn.queue.is_empty()
+    }
+}
+
+test "send now is refused while a stop is in progress, and the user sees why" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "first")
+        prompt_alt(mut app, "a")
+        prompt_alt(mut app, "/compact")
+        act(mut app, .Stop)
+        // The button does not show for a prompt, and it shows for a command.
+        assert !can_send_now(app.threads[0], 0)
+        assert can_send_now(app.threads[0], 1)
+        // Rule Q6.
+        let timers = act_timers(mut app, .QueueSend { id: queued_id(app, "a") })
+        assert app.notice_now() == .Some("The turn is stopping and cannot be steered.")
+        assert queue_of(app, 0) == ["*a", "*/compact"]
+        // The line goes away when its timer ends, and an older timer does not take it.
+        assert timers.len() == 1
+        act(mut app, .NoticeDone { n: 0 })
+        assert app.notice_now() is .Some(_)
+        act(mut app, timers[0])
+        assert app.notice_now() is .None
+        // The key does nothing for a prompt that cannot be sent now.
+        act(mut app, .QueueSendFirst)
+        assert app.notice_now() is .None
+    }
+}
+
+test "a steer stops the turn and starts it again with the message, in the same session" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "first")
+        // Let the session id and the first text arrive, then steer.
+        app.threads[0].session_id = "id-1"
+        act(mut app, .Edit { op: .Insert { text: "second" } })
+        let timers = act_timers(mut app, .Send)
+        // Rule S5: the prompt is in the transcript now, with one line that says why the
+        // turn stops, and the driver has an interrupt.
+        let t = app.threads[0]
+        assert t.turn.run == suture.model.Run.Restarting { prompt: "second" }
+        assert prompts_of(t) == ["first", "second"]
+        assert t.messages.len() == 3
+        assert t.messages[1].parts == [suture.model.Part.Notice { text: "Stopped to send a new message" }]
+        assert stop_timer(timers) is .Some(_)
+        assert thread_mark(t) == .Restarting
+        assert app.composer.text == ""
+        assert app.turns.count() == 1
+        // Rule E5: the old turn ends, its driver is closed, and a turn starts for the steer.
+        pump(mut app, 1)
+        let done = app.threads[0]
+        assert done.status == .Idle
+        assert done.session_id == "id-1"
+        assert done.turn.outcome == suture.model.TurnOutcome.Completed
+        assert prompts_of(done) == ["first", "second"]
+        assert message_text(done.messages[3]) == "HELLO"
+        assert app.turns.count() == 0
+    }
+}
+
+test "a steer whose old turn does not end starts again after the wait" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        prompt(mut app, "first")
+        act(mut app, .Edit { op: .Insert { text: "second" } })
+        let .Some(check) = stop_timer(act_timers(mut app, .Send)) else { assert false; return }
+        assert app.turns.count() == 1
+        act(mut app, check)
+        // The driver of the old turn is closed and a new one runs the steer.
+        assert app.threads[0].turn.run == suture.model.Run.Running
+        assert app.turns.count() == 1
+        assert !app.turns.stop_is_current(1, 1)
+    }
+}
+
+test "Enter steers or queues by the delivery choice, and Cmd gives the other one" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        // A free thread starts a turn with each key.
+        assert app.send_action() == .Off
+        act(mut app, .Edit { op: .Insert { text: "first" } })
+        assert app.send_action() == .Start
+        act(mut app, .Send)
+        // The default of T3 Code is to steer.
+        assert app.follow_up_steer
+        assert app.send_action() == .Stop
+        assert app.send_hint() == "⏎ to steer  ·  ⌘⏎ to queue"
+        act(mut app, .Edit { op: .Insert { text: "x" } })
+        assert app.send_action() == .Steer
+        act(mut app, .ComposerMods { cmd: true })
+        assert app.send_action() == .Queue
+        // A click on the button with Cmd down queues.
+        act(mut app, .SendClick)
+        assert queue_of(app, 0) == ["x"]
+        act(mut app, .ComposerMods { cmd: false })
+        // The other choice: Enter queues, and Cmd+Enter steers.
+        act(mut app, .PickFollowUp { steer: false })
+        assert app.send_hint() == "⏎ to queue  ·  ⌘⏎ to steer"
+        act(mut app, .Edit { op: .Insert { text: "y" } })
+        assert app.send_action() == .Queue
+        act(mut app, .Send)
+        assert queue_of(app, 0) == ["x", "y"]
+        act(mut app, .Edit { op: .Insert { text: "z" } })
+        act(mut app, .SendAlt)
+        assert app.threads[0].turn.run == suture.model.Run.Restarting { prompt: "z" }
+        // A slash command does not steer: it waits (rule S6).
+        act(mut app, .Edit { op: .Insert { text: "/compact" } })
+        act(mut app, .SendAlt)
+        assert queue_of(app, 0) == ["x", "y", "/compact"]
+        // After Stop each prompt waits (rule S8).
+        act(mut app, .Stop)
+        act(mut app, .Edit { op: .Insert { text: "w" } })
+        assert app.send_action() == .Queue
+        assert app.send_hint() == "Stopping…  ·  esc again to force stop"
+    }
+}
+
+test "a prompt sent while an approval request is open steers the turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(EDIT)
+        act(mut app, .PickFollowUp { steer: false })
+        prompt(mut app, "change hi to hello")
+        pump(mut app, 1)
+        let .Some(request) = app.threads[0].approval.clone() else { assert false; return }
+        // T3 Code: a send here declines the request and redirects the agent.
+        assert app.steers(0)
+        prompt(mut app, "do it in another way")
+        assert app.threads[0].approval is .None
+        assert app.threads[0].turn.run == suture.model.Run.Restarting { prompt: "do it in another way" }
+        assert app.threads[0].turn.last_request == .Some(suture.model.ClosedRequest { id: request.request_id.clone(), status: .Cancelled })
+    }
+}
+
+test "a prompt that is too long is refused, shows the text of the rules and stays in the composer" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        let long = ""
+        for _ in 0..12001u64 { long.push("0123456789") }
+        act(mut app, .Edit { op: .Insert { text: long.clone() } })
+        let timers = act_timers(mut app, .Send)
+        // Rule S3 and rule X1.
+        assert app.notice_now() == .Some("Message exceeds 120,000 characters (it has 120,010). Shorten it and try again.")
+        assert app.composer.text == long
+        assert app.threads[0].messages.is_empty()
+        assert app.turns.count() == 0
+        assert !app.busy()
+        // The line is for this thread only.
+        assert timers.len() == 1
+        act(mut app, .NewThread)
+        assert app.notice_now() is .None
+    }
+}
+
+test "a driver process that ends with no result fails the turn and holds the queue" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        // A recording that ends before the result of the turn: the stream closes.
+        let cut = tmp.join("cut.jsonl")?
+        std.sys.write_text(cut, "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"id-9\",\"cwd\":\"/x\"}\n")?
+        let app = replay_app(cut)
+        prompt(mut app, "first")
+        prompt_alt(mut app, "second")
+        pump(mut app, 1)
+        // Rule E4: `DriverEnded`, with the text of the rules and not the text of the driver.
+        let t = app.threads[0]
+        assert t.status == .Failed
+        assert t.session_id == "id-9"
+        assert t.error == "The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider."
+        assert t.turn.outcome == suture.model.TurnOutcome.Failed { message: t.error.clone() }
+        assert queue_of(app, 0) == ["*second"]
+        assert app.turns.count() == 0
+    }
+}
+
+test "the provider picker follows the rules for a switch" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        app.threads[0].model = "claude-opus-5-6"
+        // Rule P4: the same provider and model change nothing.
+        act(mut app, .PickProvider { provider: .Claude })
+        assert app.threads[0].model == "claude-opus-5-6"
+        assert app.notice_now() is .None
+        prompt(mut app, "first")
+        app.threads[0].session_id = "claude-1"
+        // Rule P3: refused while a turn runs.
+        act(mut app, .PickProvider { provider: .Codex })
+        assert app.threads[0].provider == .Claude
+        assert app.notice_now() is .Some(_)
+        act(mut app, .Stop)
+        pump(mut app, 1)
+        // Rule P2: the free thread takes the other provider and keeps the old session.
+        act(mut app, .PickProvider { provider: .Codex })
+        assert app.threads[0].provider == .Codex
+        assert app.threads[0].model == ""
+        assert app.threads[0].session_id == ""
+        assert app.threads[0].turn.parked_session == "claude-1"
+        assert app.provider == .Codex
+    }
+}
+
+test "a delete of a thread ends its turn through the rules and closes its driver" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(work.clone()) }, "/", "/home/me", data)
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 10000 }
+        prompt(mut app, "first")
+        act(mut app, .NewThread)
+        act(mut app, .Select { index: 0 })
+        assert app.turns.count() == 1
+        act(mut app, .DeleteThread { id: 1 })
+        act(mut app, .DeleteThread { id: 1 })
+        assert app.threads.len() == 1
+        assert app.threads[0].id == 2
+        assert app.turns.count() == 0
+        assert !std.sys.Fs.exists("$data/threads/1.json")?
+    }
+}
+
+test "a delete removes the worktree of the thread and keeps its branch" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let repo = clean_path(tmp.path())
+        repo.push("/project")
+        init_repo(repo)?
+        let data = clean_path(tmp.path())
+        data.push("/data")
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }, "/", "/home/me", data)
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        act(mut app, .ToggleWorktree)
+        prompt(mut app, "say hello")
+        pump(mut app, 1)
+        let made = "${app.data}/worktrees/project-thread-1"
+        assert app.threads[0].cwd == made
+        // The thread knows its project folder and the commit that its changes start from.
+        assert app.threads[0].project == repo
+        assert app.threads[0].base_commit.len() == 40
+        act(mut app, .DeleteThread { id: 1 })
+        act(mut app, .DeleteThread { id: 1 })
+        assert !std.sys.Fs.exists(made)?
+        assert app.notice_now() is .None
+        let .Ok(trees) = try suture.gitx.list_worktrees(repo) else { assert false; return }
+        assert trees.len() == 1
+        // The branch stays.
+        git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/suture/thread-1"])?
+    }
+}
+
+test "a worktree with changes stays after the delete, and one line says so" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let repo = clean_path(tmp.path())
+        repo.push("/project")
+        init_repo(repo)?
+        let data = clean_path(tmp.path())
+        data.push("/data")
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }, "/", "/home/me", data)
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        act(mut app, .ToggleWorktree)
+        prompt(mut app, "say hello")
+        pump(mut app, 1)
+        let made = app.threads[0].cwd.clone()
+        std.sys.write_text("${made}/new.txt", "work that is not committed\n")?
+        act(mut app, .DeleteThread { id: 1 })
+        act(mut app, .DeleteThread { id: 1 })
+        // Git refuses, so the folder and the work in it stay.
+        assert std.sys.Fs.exists("${made}/new.txt")?
+        assert app.notice_now() == .Some("Kept the worktree project-thread-1: it has changes.")
+        // The thread is gone in each case.
+        assert app.threads.len() == 1
+        assert app.threads[0].id == 2
+    }
+}
+
+test "the Changes panel compares with the base commit, so a commit of the agent still shows" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let repo = clean_path(tmp.path())
+        repo.push("/project")
+        init_repo(repo)?
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(repo.clone()) }, "/", "/home/me", "")
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
+        prompt(mut app, "say hello")
+        pump(mut app, 1)
+        let base = app.threads[0].base_commit.clone()
+        assert base.len() == 40
+        // The agent changes a file and commits it. The folder then has no change from HEAD.
+        std.sys.write_text("$repo/hello.txt", "hello\n")?
+        git(repo, ["add", "--", "."])?
+        git(repo, ["-c", "user.name=Test", "-c", "user.email=test.invalid", "commit", "--no-gpg-sign", "-qm", "agent"])?
+        assert suture.gitx.worktree_diff(repo, "HEAD")? == ""
+        act(mut app, .ToggleChanges)
+        assert app.changes.note == ""
+        assert app.changes.files == 1
+        // A second prompt does not move the base.
+        prompt(mut app, "again")
+        pump(mut app, 1)
+        assert app.threads[0].base_commit == base
+        assert app.changes.files == 1
+        // A base commit that the repository does not have falls back to the last commit.
+        app.threads[0].base_commit = "0000000000000000000000000000000000000000"
+        act(mut app, .ToggleChanges)
+        act(mut app, .ToggleChanges)
+        assert app.changes.note == ""
+        assert app.changes.files == 0
+    }
+}
+
+test "the height of the terminal panel and the delivery choice are in the settings" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        // A file of an earlier version is read one time, and then it is gone.
+        std.sys.write_text("$data/layout.json", "{\"terminal_height\":333}")?
+        let app = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert app.terms.height == 333.0
+        assert !std.sys.Fs.exists("$data/layout.json")?
+        assert suture.store.load_settings(data)?.terminal_height == 333.0
+        assert app.warnings.is_empty()
+        act(mut app, .TermDrag { step: .Start })
+        act(mut app, .TermDrag { step: .Move { dy: 40.0 } })
+        act(mut app, .TermDrag { step: .End })
+        act(mut app, .PickFollowUp { steer: false })
+        let saved = suture.store.load_settings(data)?
+        assert saved.terminal_height == app.terms.height
+        assert saved.follow_up == "queue"
+        let again = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert again.terms.height == app.terms.height
+        assert !again.follow_up_steer
+        assert !std.sys.Fs.exists("$data/layout.json")?
+    }
+}
+
+test "the app saves a turn in progress as it is when it ends, and the next start cancels it" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(work.clone()) }, "/", "/home/me", data)
+        app.turns.mode = .Replay { path: TEXT, interval_ms: 30 }
+        prompt(mut app, "first")
+        prompt_alt(mut app, "second")
+        // Some text arrives. The rules ask for no save for it.
+        wake_until_reply(mut app, 1)
+        assert app.threads[0].messages.len() > 1
+        app.park()
+        app.turns.close_all()
+        let saved = suture.store.load_thread(data, 1)?
+        assert saved.turn.run == suture.model.Run.Running
+        assert saved.messages.len() == app.threads[0].messages.len()
+        // Rule V1.
+        let again = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
+        assert again.threads[0].turn.run == suture.model.Run.Idle
+        assert again.threads[0].turn.outcome == suture.model.TurnOutcome.Cancelled { reason: "Cancelled because Suture restarted before the provider work completed." }
+        assert queue_of(again, 0) == ["*second"]
+        assert again.turns.count() == 0
+        assert again.send_action() == .Resume
+    }
+}
+
+test "the queue draws above the composer with a row of controls for each prompt" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        let w = open_scene(app)
+        let queue = messages_id(1).child("lane").child("column").child("queue")
+        assert w.rect_of(queue) is .None
+        prompt(mut app, "first")
+        prompt_alt(mut app, "one")
+        prompt_alt(mut app, "two")
+        prompt_alt(mut app, "three")
+        w.invalidate()
+        frame(mut w, app)
+        let .Some(area) = w.rect_of(queue) else { assert false; return }
+        let .Some(composer) = w.rect_of(ui.key("root").child("main").child("composer")) else { assert false; return }
+        assert area.y + area.h <= composer.y + 1.0
+        let first = queue.child("item").index(queued_id(app, "one"))
+        // The bubble is on the right and takes at most 80% of the column.
+        let .Some(bubble) = w.rect_of(first.child("lane").child("bubble")) else { assert false; return }
+        assert bubble.x + bubble.w >= area.x + area.w - 1.0
+        assert bubble.w <= CHAT_MAX_W * BUBBLE_MAX_FRACTION
+        for name in ["up", "down", "send", "edit", "remove"] {
+            assert w.rect_of(first.child("controls").child(name)) is .Some(_)
+        }
+        assert w.rect_of(first.child("controls").child("held")) is .None
+        // Three prompts show in full. A longer queue shows two and a button for the rest.
+        assert w.rect_of(queue.child("more")) is .None
+        prompt_alt(mut app, "four")
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(queue.child("item").index(queued_id(app, "two"))) is .Some(_)
+        assert w.rect_of(queue.child("item").index(queued_id(app, "three"))) is .None
+        input(mut w, mut app, .Activate { id: queue.child("more").child("toggle") })
+        assert app.queue_all
+        assert w.rect_of(queue.child("item").index(queued_id(app, "four"))) is .Some(_)
+        // Each control sends its message.
+        input(mut w, mut app, .Activate { id: queue.child("item").index(queued_id(app, "four")).child("controls").child("up") })
+        assert queue_of(app, 0) == ["one", "two", "four", "three"]
+        input(mut w, mut app, .Activate { id: queue.child("item").index(queued_id(app, "two")).child("controls").child("remove") })
+        assert queue_of(app, 0) == ["one", "four", "three"]
+        let edited = queue.child("item").index(queued_id(app, "four")).child("controls")
+        input(mut w, mut app, .Activate { id: edited.child("edit") })
+        assert app.composer.text == "four"
+        assert w.rect_of(edited.child("cancel")) is .Some(_)
+        assert w.rect_of(edited.child("edit")) is .None
+        input(mut w, mut app, .Activate { id: edited.child("cancel") })
+        assert app.editing(0) is .None
+        input(mut w, mut app, .Activate { id: first.child("controls").child("send") })
+        assert prompts_of(app.threads[0]) == ["first", "one"]
+        // A held prompt has its mark, and no "send now" while the stop is in progress.
+        input(mut w, mut app, .Key { key: .Escape, mods: ui.Mods {} })
+        assert app.stopping()
+        let held = queue.child("item").index(queued_id(app, "four")).child("controls")
+        assert w.rect_of(held.child("held")) is .Some(_)
+        assert w.rect_of(held.child("send")) is .None
+    }
+}
+
+test "the composer shows the delivery choice while a turn runs, and the notice of a refusal" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = slow_app()
+        let w = open_scene(app)
+        let composer = ui.key("root").child("main").child("composer")
+        let bar = composer.child("card").child("bar")
+        assert w.rect_of(bar.child("follow")) is .None
+        assert w.rect_of(composer.child("notice")) is .None
+        prompt(mut app, "first")
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(bar.child("follow")) is .Some(_)
+        input(mut w, mut app, .Activate { id: bar.child("follow").child("option").index(1) })
+        assert !app.follow_up_steer
+        // With text, the round button sends, and it is no stop button.
+        app.composer.insert("next")
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(bar.child("send")) is .Some(_)
+        assert w.rect_of(bar.child("stop")) is .None
+        input(mut w, mut app, .Activate { id: bar.child("send") })
+        assert queue_of(app, 0) == ["next"]
+        // A refusal shows above the composer.
+        input(mut w, mut app, .Activate { id: bar.child("provider").index(1) })
+        assert app.threads[0].provider == .Claude
+        assert w.rect_of(composer.child("notice")) is .Some(_)
+        // The key of the queue works when the composer does not have the keyboard.
+        input(mut w, mut app, .Key { key: .Enter, mods: ui.Mods { cmd: true, shift: true } })
+        assert app.threads[0].turn.run == suture.model.Run.Restarting { prompt: "next" }
+        // While a stop is in progress, the stop button stays beside a send button.
+        input(mut w, mut app, .Key { key: .Escape, mods: ui.Mods {} })
+        assert app.stopping()
+        assert w.rect_of(bar.child("stop")) is .Some(_)
+        app.composer.insert("more")
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(bar.child("stop")) is .Some(_)
+        assert w.rect_of(bar.child("send")) is .Some(_)
+        assert w.rect_of(bar.child("follow")) is .None
+    }
+}
+
+test "a notice in a reply and an interrupted tool draw, and change the stamp of the message" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app(TEXT)
+        prompt(mut app, "first")
+        prompt(mut app, "second")
+        let w = open_scene(app)
+        let column = messages_id(1).child("lane").child("column")
+        assert w.rect_of(column.index(1).child("notice").index(0)) is .Some(_)
+        assert w.rect_of(column.child("restarting")) is .Some(_)
+        let plain = suture.model.Message { role: .Assistant, parts: [.Text { md: "a" }] }
+        let noted = suture.model.Message { role: .Assistant, parts: [.Text { md: "a" }, .Notice { text: "n" }] }
+        assert message_stamp(app, 1, 1, plain) != message_stamp(app, 1, 1, noted)
+        let run = suture.model.ToolCall { id: "t", name: "Bash", title: "ls", status: .Running }
+        let cut = suture.model.ToolCall { status: .Interrupted, ..run.clone() }
+        let a = suture.model.Message { role: .Assistant, parts: [.Tool { call: run }] }
+        let b = suture.model.Message { role: .Assistant, parts: [.Tool { call: cut }] }
+        assert message_stamp(app, 1, 1, a) != message_stamp(app, 1, 1, b)
+    }
+}
+
+test "one_line joins the lines of a title" {
+    assert one_line("plain title") == "plain title"
+    assert one_line("say hello\nand more") == "say hello and more"
+    assert one_line("a \n\t b\r\nc") == "a b c"
+    assert one_line("\nlead") == "lead"
+}
+
+test "a result file of a diff read keeps the diff, the missing repository and the failure" {
+    let patch = DiffRead.Patch { text: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n" }
+    assert parse_diff_result(diff_result_text(patch)) == patch
+    assert parse_diff_result(diff_result_text(DiffRead.Patch { text: "" })) == DiffRead.Patch { text: "" }
+    assert parse_diff_result(diff_result_text(.NoRepository)) == DiffRead.NoRepository
+    let failed = DiffRead.Failed { message: "No diff: fatal: bad revision" }
+    assert parse_diff_result(diff_result_text(failed)) == failed
+    // A failure with more than one line keeps its first line.
+    assert parse_diff_result(diff_result_text(.Failed { message: "one\ntwo" })) == DiffRead.Failed { message: "one" }
+    // A file that the program did not write gives a failure, and no diff.
+    assert parse_diff_result("") is .Failed { .. }
+    assert parse_diff_result("--- a/x\n+++ b/x\n") is .Failed { .. }
+}
+
+test "the Changes panel reads its diff in another process and shows the result when it is there" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(work.clone()) }, "/", "/home/me", data)
+        // A program that starts and writes no file stands for the program of the window.
+        app.exe = "/usr/bin/true"
+        app.run_id = 7
+        assert app.temp_dir() == "${app.data}/tmp"
+        act(mut app, .ToggleChanges)
+        // The call came back with no result: the read is in progress, and the loop goes on.
+        assert app.changes.reading()
+        assert app.changes.views.is_empty()
+        assert app.changes.note == ""
+        act(mut app, .ChangesPoll)
+        assert app.changes.reading()
+        // The other process writes its result.
+        let out = "${app.data}/tmp/suture-diff-7-1.txt"
+        std.sys.Fs.make_dir_all("${app.data}/tmp")?
+        std.sys.write_text(out, diff_result_text(.Patch { text: "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n" }))?
+        let before = app.rev
+        act(mut app, .ChangesPoll)
+        assert !app.changes.reading()
+        assert app.changes.files == 1
+        assert app.changes.views.len() == 1
+        assert app.rev > before
+        // The window removes the file that it read.
+        assert !std.sys.Fs.exists(out)?
+        // A second read keeps the diff in view until the new one is there.
+        act(mut app, .ToggleChanges)
+        act(mut app, .ToggleChanges)
+        let second = "${app.data}/tmp/suture-diff-7-2.txt"
+        assert app.changes.reading()
+        std.sys.write_text(second, diff_result_text(.NoRepository))?
+        act(mut app, .ChangesPoll)
+        assert app.changes.note.ends_with("is not a git repository.")
+        assert app.changes.views.is_empty()
+        // A failure of the read is one line in the panel.
+        app.load_changes()
+        std.sys.write_text("${app.data}/tmp/suture-diff-7-3.txt", diff_result_text(.Failed { message: "No diff: fatal: bad revision" }))?
+        act(mut app, .ChangesPoll)
+        assert app.changes.note == "No diff: fatal: bad revision"
+    }
+}
+
+test "a diff read for a thread that is no longer in view is not shown, and its file is removed" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let app = start_app(Args { replay: .Some(TEXT), cwd: .Some(work.clone()) }, "/", "/home/me", data)
+        app.exe = "/usr/bin/true"
+        app.run_id = 9
+        act(mut app, .ToggleChanges)
+        assert app.changes.reading()
+        // The user closes the panel while git works.
+        act(mut app, .ToggleChanges)
+        assert !app.changes.reading()
+        let late = "${app.data}/tmp/suture-diff-9-1.txt"
+        std.sys.Fs.make_dir_all("${app.data}/tmp")?
+        std.sys.write_text(late, diff_result_text(.Patch { text: "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n" }))?
+        act(mut app, .ChangesPoll)
+        assert !std.sys.Fs.exists(late)?
+        assert app.changes.files == 0
+        assert app.changes.views.is_empty()
+        // A program that does not start falls back to a read on the loop.
+        app.exe = "/no/such/program"
+        act(mut app, .ToggleChanges)
+        assert !app.changes.reading()
+        assert app.changes.note.ends_with("is not a git repository.")
+    }
+}

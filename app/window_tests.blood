@@ -27,6 +27,17 @@ priv fn input(mut w: ui.Scene<Msg>, mut app: App, ev: ui.Input) needs { suture.a
     frame(mut w, app)
 }
 
+/// Runs the demo timer until the thread at `i` has no turn.
+priv fn free(mut w: ui.Scene<Msg>, mut app: App, i: u64) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    for _ in 0..4000u64 {
+        if !app.threads[i].turn.has_driver() { break }
+        on(mut app, .Tick, mut cmds)
+    }
+    w.invalidate()
+    frame(mut w, app)
+}
+
 priv fn open_scene(app: App) -> ui.Scene<Msg> {
     let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
     w.prefer(.Instant)
@@ -168,8 +179,9 @@ test "the approval bar shows only for a waiting thread, and Allow answers it" {
         assert w.rect_of(bar) is .Some(_)
         input(mut w, mut app, .Activate { id: bar.child("actions").child("allow") })
         assert app.threads[2].approval is .None
-        assert app.threads[2].status == .Idle
         assert w.rect_of(bar) is .None
+        free(mut w, mut app, 2)
+        assert app.threads[2].status == .Idle
     }
 }
 
@@ -181,6 +193,7 @@ test "Deny answers the approval bar" {
         let bar = ui.key("root").child("main").child("composer").child("approval")
         input(mut w, mut app, .Activate { id: bar.child("actions").child("deny") })
         assert app.threads[2].approval is .None
+        free(mut w, mut app, 2)
         if app.threads[2].messages[1].parts[1] is .Tool { call } {
             assert call.status == .Denied
         } else {
@@ -223,6 +236,11 @@ test "the send button sends and becomes a stop button while the thread runs" {
         assert w.rect_of(bar.child("send")) is .None
         assert w.rect_of(bar.child("stop")) is .Some(_)
         input(mut w, mut app, .Activate { id: bar.child("stop") })
+        // The button stays while the stop is in progress, and the header says so.
+        assert app.stopping()
+        assert w.rect_of(bar.child("stop")) is .Some(_)
+        assert thread_mark(app.threads[0]) == .Stopping
+        free(mut w, mut app, 0)
         assert app.threads[0].status == .Idle
         assert w.rect_of(bar.child("stop")) is .None
     }
@@ -566,24 +584,45 @@ test "each warning is one line in the sidebar, and a long list is cut" {
     }
 }
 
-test "a stopped thread shows its note, and a failed thread shows its error" {
+test "the end of the message list shows how the turn ended" {
     provide { std.sys.Host, suture.agent.Native } {
         let app = new_app()
         app.composer.insert("go")
         let w = open_scene(app)
         let bar = ui.key("root").child("main").child("composer").child("card").child("bar")
-        input(mut w, mut app, .Activate { id: bar.child("send") })
-        input(mut w, mut app, .Activate { id: bar.child("stop") })
-        assert app.threads[0].error == STOPPED_NOTE
         let column = messages_id(1).child("lane").child("column")
-        assert w.rect_of(column.child("stopped")) is .Some(_)
+        input(mut w, mut app, .Activate { id: bar.child("send") })
+        assert w.rect_of(column.child("working")) is .Some(_)
+        input(mut w, mut app, .Activate { id: bar.child("stop") })
+        assert w.rect_of(column.child("stopping")) is .Some(_)
+        assert w.rect_of(column.child("working")) is .None
+        free(mut w, mut app, 0)
+        // Stopped by the user: one line, no error text and no error banner.
+        assert app.threads[0].error == ""
+        assert w.rect_of(column.child("outcome")) is .Some(_)
         assert w.rect_of(column.child("error")) is .None
-        app.threads[0].apply(.Failed { message: "Claude did not start" })
-        app.rev += 1
+        // Each other way that a turn ends early.
+        app.threads[0].turn.outcome = .Interrupted { reason: "Force stopped by user" }
         w.invalidate()
         frame(mut w, app)
-        assert w.rect_of(column.child("stopped")) is .None
+        assert w.rect_of(column.child("outcome")) is .Some(_)
+        app.threads[0].turn.outcome = .Cancelled { reason: "Cancelled because Suture restarted before the provider work completed." }
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(column.child("outcome")) is .Some(_)
+        assert w.rect_of(column.child("error")) is .None
+        app.threads[0].turn.outcome = .Failed { message: "Claude did not start" }
+        app.threads[0].status = .Failed
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(column.child("outcome")) is .None
         assert w.rect_of(column.child("error")) is .Some(_)
+        app.threads[0].turn.outcome = .Completed
+        app.threads[0].status = .Idle
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(column.child("outcome")) is .None
+        assert w.rect_of(column.child("error")) is .None
     }
 }
 

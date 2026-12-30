@@ -150,6 +150,9 @@ priv fn steer(
         // starts it again with the message.
         .Active | .InterruptRestart => {
             close_request(mut thread, .Cancelled)
+            // Suture: the user sees the turn stop and start again, and this line of the
+            // transcript says why. T3 Code steers inside the turn and needs no line.
+            thread.push_notice(STOPPED_FOR_NEW_MESSAGE)
             thread.push_user(text)
             thread.turn.run = .Restarting { prompt: text.clone() }
             out.push(.Interrupt)
@@ -441,8 +444,8 @@ priv fn close_request(mut thread: suture.model.Thread, status: suture.model.Requ
     thread.turn.last_request = .Some(suture.model.ClosedRequest { id, status })
 }
 
-/// A tool call that did not finish when its turn ended early becomes failed. T3 Code gives
-/// such an item the status `interrupted`, which `suture.model.ToolStatus` does not have.
+/// A tool call that did not finish when its turn ended early becomes interrupted. T3 Code:
+/// the item status `interrupted`.
 priv fn settle_tools(mut thread: suture.model.Thread) {
     let open: Vec<str> = []
     for m in thread.messages {
@@ -453,7 +456,7 @@ priv fn settle_tools(mut thread: suture.model.Thread) {
         }
     }
     for id in move open {
-        thread.apply(.ToolUpdated { id, status: .Failed, output: "", diff: "" })
+        thread.apply(.ToolUpdated { id, status: .Interrupted, output: "", diff: "" })
     }
 }
 

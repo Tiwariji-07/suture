@@ -119,6 +119,11 @@ priv fn commit(dir: str, base: str) -> str needs { std.sys.Process, std.sys.Env 
     without_lf(git(dir, ["rev-parse", "--verify", "--end-of-options", "$base^{commit}"])?)
 }
 
+/// The id of the commit that the folder has checked out. A repository with no commit fails.
+pub fn head_commit(dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    commit(dir, "HEAD")?
+}
+
 pub struct WorktreeSpec {
     pub path: str,
     pub slug: str,

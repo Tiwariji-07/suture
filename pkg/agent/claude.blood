@@ -68,7 +68,10 @@ priv fn claude_line(mut w: Wire, v: std.json.Value) {
                     w.streamed = true
                     w.events.push(.TextDelta { text: field(delta, "text") })
                 }
-                "thinking_delta" => w.events.push(.ThinkingDelta { text: field(delta, "thinking") })
+                // A delta with no text would make an empty thinking block.
+                "thinking_delta" => {
+                    if field(delta, "thinking") != "" { w.events.push(.ThinkingDelta { text: field(delta, "thinking") }) }
+                }
                 _ => {}
             }
         }

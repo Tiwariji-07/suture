@@ -23,20 +23,28 @@ pub struct Document {
     priv faces: Faces
     /// The first block whose layout is not current.
     priv dirty: u64
+    /// How the document reads its text.
+    priv options: Options
 }
 
 /// An empty document that expects streamed text.
-pub fn Document.new() -> Document {
+pub fn Document.new() -> Document { Document.with(Options {}) }
+
+/// An empty document that expects streamed text and reads it with `options`.
+pub fn Document.with(options: Options) -> Document {
     Document {
         src: "", blocks: [], stable: 0, tail_at: 0, streaming: true, rev: 0,
         stream: md.EventStream.new(md.Flavor.Gfm),
-        tops: [], height: 0.0, width: 0.0, sizes: Sizes {}, faces: Faces {}, dirty: 0,
+        tops: [], height: 0.0, width: 0.0, sizes: Sizes {}, faces: Faces {}, dirty: 0, options,
     }
 }
 
 /// A document for a complete text.
-pub fn Document.from_text(text: str) -> Document {
-    let d = Document.new()
+pub fn Document.from_text(text: str) -> Document { Document.from_text_with(text, Options {}) }
+
+/// A document for a complete text, read with `options`.
+pub fn Document.from_text_with(text: str, options: Options) -> Document {
+    let d = Document.with(options)
     d.streaming = false
     d.src.push(text)
     d.reparse()
@@ -108,6 +116,15 @@ pub fn Document.top(d: Document, ix: u64) -> f32 {
 /// changes and when the width or the theme changes, and before the document is drawn. A block
 /// that did not change keeps its layout, so a call after `append` costs the last block only.
 pub fn Document.layout(mut d: Document, width: f32, theme: Theme, metrics: Metrics) {
+    d.layout_links(width, theme, metrics) { _ => true }
+}
+
+/// `layout` with the caller's rule for links. `permit` gets the target of each link of a
+/// block that has no layout yet, as a click gives it. A link with a false result is plain
+/// text: it has the color of the text around it and takes no click. A target that the
+/// parser calls unsafe, for example `javascript:`, is plain text before `permit` sees it.
+/// Give the same rule in each call for one document.
+pub fn Document.layout_links(mut d: Document, width: f32, theme: Theme, metrics: Metrics, permit: |str| -> bool) {
     let w: f32 = if std.f32.is_finite(width) && width > 32.0 { if width > 100000.0 { 100000.0 } else { width } } else { 32.0 }
     if w != d.width || !(theme.sizes == d.sizes) || !(theme.faces == d.faces) {
         d.width = w
@@ -120,7 +137,10 @@ pub fn Document.layout(mut d: Document, width: f32, theme: Theme, metrics: Metri
     if d.dirty >= n && d.tops.len() == n { return }
     let from = std.num.min(d.dirty, d.tops.len())
     for i in from..n {
-        if !d.blocks[i].laid.valid { layout_block(mut d.blocks[i], w, theme, metrics) }
+        if !d.blocks[i].laid.valid {
+            d.blocks[i].filter_links(permit)
+            layout_block(mut d.blocks[i], w, theme, metrics)
+        }
     }
     d.tops.truncate(from)
     let y: f32 = 0.0
@@ -272,7 +292,7 @@ priv struct Parsed {
 /// become a marker. The blocks before the last one that starts on a complete line are final,
 /// because no later text can change them. The blocks after them are parsed a second time with
 /// the open construct at the end finished, and those are for display only.
-priv fn parse_streaming(mut stream: md.EventStream, src: str, tail_at: u64) -> Parsed {
+priv fn parse_streaming(mut stream: md.EventStream, src: str, tail_at: u64, options: Options) -> Parsed {
     let tail: view str = src[tail_at..]
     let hold = withheld(tail)
     let text: view str = tail[0..tail.len() - hold]
@@ -288,11 +308,11 @@ priv fn parse_streaming(mut stream: md.EventStream, src: str, tail_at: u64) -> P
     let bld = Builder.new(tail_at)
     stream.reset()
     stream.feed(text) { batch, mut inlines =>
-        convert(mut bld, batch, mut inlines)
+        convert(mut bld, batch, mut inlines, options)
         if probe_fix(batch, content_end, breaks, mut bld.row) is .Some(f) { fix = .Some(move f) }
     }
     stream.finish { batch, mut inlines =>
-        convert(mut bld, batch, mut inlines)
+        convert(mut bld, batch, mut inlines, options)
         if probe_fix(batch, content_end, breaks, mut bld.row) is .Some(f) { fix = .Some(move f) }
     }
     let blocks = Builder.into_blocks(move bld)
@@ -316,7 +336,7 @@ priv fn parse_streaming(mut stream: md.EventStream, src: str, tail_at: u64) -> P
             let fixed = src[next_at..keep].clone()
             fixed.push(f.suffix)
             blocks.truncate(commit)
-            for b in move parse_blocks(mut stream, fixed, next_at) {
+            for b in move parse_blocks_with(mut stream, fixed, next_at, options) {
                 b.provisional = true
                 blocks.push(move b)
             }
@@ -329,9 +349,9 @@ priv fn parse_streaming(mut stream: md.EventStream, src: str, tail_at: u64) -> P
 priv fn Document.reparse(mut d: Document) {
     let total = d.src.len()
     let parsed = if d.streaming {
-        parse_streaming(mut d.stream, d.src, d.tail_at)
+        parse_streaming(mut d.stream, d.src, d.tail_at, d.options)
     } else {
-        Parsed { blocks: parse_blocks(mut d.stream, d.src[d.tail_at..], d.tail_at), commit: 0, tail_at: d.tail_at }
+        Parsed { blocks: parse_blocks_with(mut d.stream, d.src[d.tail_at..], d.tail_at, d.options), commit: 0, tail_at: d.tail_at }
     }
     let Parsed { blocks: fresh, commit, tail_at } = move parsed
     // Take the old blocks of the tail out. One that did not change keeps its layout.

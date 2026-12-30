@@ -256,3 +256,69 @@ test "a link without a target has the link color and no click area" {
     assert d.block_layout(0).runs[1].x == x
     assert d.block_layout(0).hits.len() == 1
 }
+
+test "the hard break option makes a single line break a new line, and keeps code as it is" {
+    let text = "one\ntwo\n\nthree\n\n```sh\nls\npwd\n```\n\n- item\n  more\n"
+    // The default: a single line break is a space.
+    assert Document.from_text(text).dump() == "p \"one two\"\np \"three\"\ncode(sh) \"ls\\npwd\\n\"\nul tight\n  li\n    p \"item more\"\n"
+    let opts = Options { hard_breaks: true }
+    let whole = Document.from_text_with(text, opts)
+    assert whole.dump() == "p \"one\" br \"two\"\np \"three\"\ncode(sh) \"ls\\npwd\\n\"\nul tight\n  li\n    p \"item\" br \"more\"\n"
+    // Streamed text reads in the same way.
+    let d = Document.with(opts)
+    for i in 0..text.len() { d.append(text[i..i + 1]) }
+    d.finish()
+    assert d.dump() == whole.dump()
+    // Each line has its own row.
+    let theme = Theme.dark()
+    whole.layout(WIDE, theme, Metrics.estimate(theme))
+    let lay = whole.block_layout(0)
+    assert lay.runs.len() == 2
+    assert lay.runs[1].y > lay.runs[0].y
+}
+
+test "the caller's rule for links draws a link that it does not permit as plain text" {
+    let text = "see [docs](https://example.com/a), [file](file:///etc/passwd), <mailto:a@b.c> and www.example.org"
+    let theme = Theme.dark()
+    let m = Metrics.estimate(theme)
+    // With no rule, each link that the parser calls safe is a link. The parser calls a
+    // `file:` target unsafe, so that one is plain text in each case.
+    let open = Document.from_text(text)
+    open.layout(WIDE, theme, m)
+    assert open.block_layout(0).hits.len() == 3
+    // The rule sees each target as a click gives it.
+    let seen: Vec<str> = []
+    let d = Document.from_text(text)
+    d.layout_links(WIDE, theme, m) { href =>
+        seen.push(href.clone())
+        href.starts_with("https://") || href.starts_with("http://")
+    }
+    assert seen == ["https://example.com/a", "mailto:a@b.c", "http://www.example.org"]
+    let lay = d.block_layout(0)
+    assert lay.hits.len() == 2
+    assert std.text.from_utf8_lossy(d.blocks()[0].link(lay.hits[0].link)) == "https://example.com/a"
+    assert std.text.from_utf8_lossy(d.blocks()[0].link(lay.hits[1].link)) == "http://www.example.org"
+    // The text of a refused link stays, in the color of the text around it.
+    assert d.dump() == "p \"see \" <https://example.com/a>\"docs\" \", file, \" \"mailto:a@b.c\" \" and \" <http://www.example.org>\"www.example.org\"\n"
+    let links: u64 = 0
+    for r in lay.runs {
+        if r.ink == Ink.Link { links = links + 1 }
+    }
+    assert links == 2
+    // The rule runs one time for a block: a second layout asks nothing.
+    seen.clear()
+    d.layout_links(WIDE - 100.0, theme, m) { href =>
+        seen.push(href.clone())
+        true
+    }
+    assert seen.is_empty()
+    assert d.block_layout(0).hits.len() == 2
+    // A block that grows is parsed again, and the rule sees its links again.
+    let s = Document.new()
+    s.append("a [x](mailto:a@b.c) ")
+    s.layout_links(WIDE, theme, m) { href => href.starts_with("http") }
+    assert s.block_layout(0).hits.len() == 0
+    s.append("b [y](http://b.c)")
+    s.layout_links(WIDE, theme, m) { href => href.starts_with("http") }
+    assert s.block_layout(0).hits.len() == 1
+}

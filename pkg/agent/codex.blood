@@ -29,6 +29,30 @@ priv fn codex_reply(mut w: Wire, v: std.json.Value) {
     }
 }
 
+// The name on the tool card, of the same kind as the Claude tool names. The item type of
+// the app-server, for example `commandExecution`, stays out of the card.
+priv fn codex_tool_name(kind: str, item: std.json.Value) -> str {
+    match kind {
+        "commandExecution" => "Bash"
+        "fileChange" => {
+            // A change that only adds files is a write, as the Claude tool `Write`.
+            let changes = member(item, "changes")
+            let adds = changes.len() > 0
+            for i in 0..changes.len() {
+                let .Some(change) = changes.at_view(i) else { continue }
+                if field(member(change, "kind"), "type") != "add" { adds = false }
+            }
+            if adds { "Write" } else { "Edit" }
+        }
+        "mcpToolCall" => "MCP"
+        "dynamicToolCall" => "Tool"
+        "collabAgentToolCall" => "Agent"
+        "webSearch" => "WebSearch"
+        "imageView" => "Read"
+        _ => "Tool"
+    }
+}
+
 priv fn codex_item(mut w: Wire, item: std.json.Value, completed: bool) {
     let kind = field(item, "type")
     let id = field(item, "id")
@@ -47,7 +71,7 @@ priv fn codex_item(mut w: Wire, item: std.json.Value, completed: bool) {
         "imageView" => field(item, "path")
         _ => { return }
     }
-    tool(mut w, id, kind, title, item)
+    tool(mut w, id, codex_tool_name(kind, item), title, item)
     if !completed { return }
     let status: suture.model.ToolStatus = match field(item, "status") {
         "failed" | "cancelled" => .Failed

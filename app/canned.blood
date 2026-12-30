@@ -1,5 +1,6 @@
-/// The canned stream of `--demo`: a fixed list of `AgentEvent` values that a timer feeds
-/// into `Thread.apply` a few characters at a time. It needs no agent, no file and no network.
+/// The canned stream of `--demo`: a fixed list of `AgentEvent` values that a timer gives to
+/// the window a few characters at a time. The window passes each one to the turn rules, as it
+/// does with the events of a driver. It needs no agent, no file and no network.
 /// `Turns` in `turns.blood` owns the one value of `Canned`.
 namespace suture
 
@@ -9,6 +10,9 @@ pub const TICK_MS: i64 = 30
 priv const CHARS_PER_TICK: u64 = 7
 /// Steps that a tool stays in one state, so that each state is visible.
 priv const TOOL_PAUSE: u64 = 14
+/// Steps between an interrupt and the end of the turn, so that "a stop is in progress" is
+/// visible.
+pub const CANNED_STOP_TICKS: u64 = 12
 
 /// One running turn of the canned stream.
 pub struct CannedTurn {
@@ -24,6 +28,17 @@ pub struct CannedTurn {
     pause: u64 = 0
     /// True while the turn waits for the answer to an approval request.
     pub waiting: bool = false
+    /// True for a turn that gives no event until it is stopped: the running demo thread.
+    pub idle: bool = false
+    /// Steps until an interrupted turn ends. Zero when the turn has no interrupt.
+    pub stopping: u64 = 0
+}
+
+/// One event of a canned turn, for the thread with the id `thread`.
+@derive(Eq)
+pub struct CannedEvent {
+    pub thread: u64
+    pub event: suture.model.AgentEvent
 }
 
 /// The canned turns that are in progress, at most one for each thread.
@@ -33,10 +48,10 @@ pub struct Canned {
     seq: u64 = 0
 }
 
-/// True when the timer has work: a turn streams and does not wait for the user.
+/// True when the timer has work: a turn streams, or a turn with an interrupt is on its way out.
 pub fn Canned.streaming(ts: Canned) -> bool {
     for t in ts.live {
-        if !t.waiting { return true }
+        if t.stopping > 0 || (!t.waiting && !t.idle) { return true }
     }
     false
 }
@@ -48,23 +63,40 @@ priv fn Canned.find(ts: Canned, thread_id: u64) -> Option<u64> {
     .None
 }
 
-/// Starts a turn for `thread`. The caller has already added the prompt with `push_user`.
-pub fn Canned.start(mut ts: Canned, thread: suture.model.Thread, prompt: str) {
-    if ts.find(thread.id) is .Some(_) { return }
+/// Starts a turn for the thread with `thread_id`.
+pub fn Canned.start(mut ts: Canned, thread_id: u64, prompt: str) {
+    if ts.find(thread_id) is .Some(_) { return }
     ts.seq += 1
     ts.live.push(CannedTurn {
-        thread_id: thread.id
+        thread_id
         script: demo_script(ts.seq, prompt)
         denied: demo_denied(ts.seq)
     })
+}
+
+/// Gives the thread with `thread_id` a turn that waits for the answer to an approval request
+/// that the thread already shows. `allowed` plays after Allow, and `denied` after Deny.
+pub fn Canned.seed_waiting(
+    mut ts: Canned, thread_id: u64, move allowed: Vec<suture.model.AgentEvent>, move denied: Vec<suture.model.AgentEvent>,
+) {
+    if ts.find(thread_id) is .Some(_) { return }
+    ts.live.push(CannedTurn { thread_id, script: allowed, denied, waiting: true })
+}
+
+/// Gives the thread with `thread_id` a turn that runs with no event until it is stopped.
+pub fn Canned.seed_idle(mut ts: Canned, thread_id: u64) {
+    if ts.find(thread_id) is .Some(_) { return }
+    ts.live.push(CannedTurn { thread_id, script: [], denied: [], idle: true })
 }
 
 /// True when a canned turn of the thread with `thread_id` is in progress.
 pub fn Canned.has(ts: Canned, thread_id: u64) -> bool { ts.find(thread_id) is .Some(_) }
 
 /// Lets the turn that waits for an approval continue. A denied turn plays its other ending.
-pub fn Canned.answer(mut ts: Canned, thread_id: u64, allow: bool) {
-    let .Some(i) = ts.find(thread_id) else { return }
+/// Returns false when no turn of the thread waits.
+pub fn Canned.answer(mut ts: Canned, thread_id: u64, allow: bool) -> bool {
+    let .Some(i) = ts.find(thread_id) else { return false }
+    if !ts.live[i].waiting { return false }
     if !allow {
         ts.live[i].script = std.mem.take(mut ts.live[i].denied)
         ts.live[i].at = 0
@@ -72,6 +104,14 @@ pub fn Canned.answer(mut ts: Canned, thread_id: u64, allow: bool) {
     }
     ts.live[i].pause = 0
     ts.live[i].waiting = false
+    true
+}
+
+/// Asks the turn of the thread with `thread_id` to stop. It ends with a `Failed` event after
+/// `CANNED_STOP_TICKS` steps, as a driver does after its process ended.
+pub fn Canned.interrupt(mut ts: Canned, thread_id: u64) {
+    let .Some(i) = ts.find(thread_id) else { return }
+    if ts.live[i].stopping == 0 { ts.live[i].stopping = CANNED_STOP_TICKS }
 }
 
 /// Ends the turn of the thread with `thread_id`. The rest of its script is lost.
@@ -79,17 +119,24 @@ pub fn Canned.stop(mut ts: Canned, thread_id: u64) {
     if ts.find(thread_id) is .Some(i) { drop_at(mut ts.live, i) }
 }
 
-/// One step of the timer: each streaming turn gives its thread the next piece.
-/// Returns true when a thread changed.
-pub fn Canned.tick(mut ts: Canned, mut threads: Vec<suture.model.Thread>) -> bool {
-    let changed = false
+/// One step of the timer: each streaming turn gives the next piece for its thread. A turn
+/// that gave its last event is gone when this function returns.
+pub fn Canned.tick(mut ts: Canned) -> Vec<CannedEvent> {
+    let out: Vec<CannedEvent> = []
     let i: u64 = 0
     while i < ts.live.len() {
-        let .Some(ti) = thread_index(threads, ts.live[i].thread_id) else {
-            drop_at(mut ts.live, i)
+        let thread = ts.live[i].thread_id
+        if ts.live[i].stopping > 0 {
+            ts.live[i].stopping -= 1
+            if ts.live[i].stopping == 0 {
+                out.push(CannedEvent { thread, event: .Failed { message: "Interrupted" } })
+                drop_at(mut ts.live, i)
+            } else {
+                i += 1
+            }
             continue
         }
-        if ts.live[i].waiting {
+        if ts.live[i].waiting || ts.live[i].idle {
             i += 1
             continue
         }
@@ -102,64 +149,55 @@ pub fn Canned.tick(mut ts: Canned, mut threads: Vec<suture.model.Thread>) -> boo
             drop_at(mut ts.live, i)
             continue
         }
-        changed = true
-        let done = step(mut ts.live[i], mut threads[ti])
+        let event = step(mut ts.live[i])
+        let done = event is .TurnCompleted | .Failed { .. }
+        out.push(CannedEvent { thread, event })
         if done {
             drop_at(mut ts.live, i)
         } else {
             i += 1
         }
     }
-    changed
+    out
 }
 
-/// Applies the next piece of `t` to `thread`. Returns true when the turn ended.
-priv fn step(mut t: CannedTurn, mut thread: suture.model.Thread) -> bool {
+/// The next piece of `t`.
+priv fn step(mut t: CannedTurn) -> suture.model.AgentEvent {
     let ev = t.script[t.at].clone()
     match move ev {
         .TextDelta { text } => {
             let end = chunk_end(text, t.sent)
-            thread.apply(.TextDelta { text: text[t.sent..end].clone() })
+            let piece = text[t.sent..end].clone()
             t.advance_text(end, text.len())
-            false
+            .TextDelta { text: piece }
         }
         .ThinkingDelta { text } => {
             let end = chunk_end(text, t.sent)
-            thread.apply(.ThinkingDelta { text: text[t.sent..end].clone() })
+            let piece = text[t.sent..end].clone()
             t.advance_text(end, text.len())
-            false
+            .ThinkingDelta { text: piece }
         }
         .ToolStarted { call } => {
-            thread.apply(.ToolStarted { call })
             t.at += 1
             t.pause = TOOL_PAUSE
-            false
+            .ToolStarted { call }
         }
         .ToolUpdated { id, status, output, diff } => {
-            thread.apply(.ToolUpdated { id, status, output, diff })
             t.at += 1
             t.pause = TOOL_PAUSE / 2
-            false
+            .ToolUpdated { id, status, output, diff }
         }
         .ApprovalRequested { approval } => {
-            thread.apply(.ApprovalRequested { approval })
             t.at += 1
             t.waiting = true
-            false
+            .ApprovalRequested { approval }
         }
         .SessionStarted { session_id } => {
-            thread.apply(.SessionStarted { session_id })
             t.at += 1
-            false
+            .SessionStarted { session_id }
         }
-        .TurnCompleted => {
-            thread.apply(.TurnCompleted)
-            true
-        }
-        .Failed { message } => {
-            thread.apply(.Failed { message })
-            true
-        }
+        .TurnCompleted => .TurnCompleted
+        .Failed { message } => .Failed { message }
     }
 }
 

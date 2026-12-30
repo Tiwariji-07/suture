@@ -15,13 +15,106 @@ pub enum PlayStep {
     Click { target: PlayTarget }
     /// `drag:DY`: a drag of the top edge of the terminal panel by DY points. Up is negative.
     Drag { dy: f32 }
-    /// `wait:MS`: frames for MS milliseconds, for the output of a shell.
+    /// `wait:MS`: frames for MS milliseconds, for the output of a shell. The agents work
+    /// in this time: only `wait` and `until` give the wake of a driver to the window.
     Wait { ms: u64 }
+    /// `until:idle:MS`, `until:busy:MS`, `until:approval:MS`, `until:text:MS`,
+    /// `until:drained:MS`: lets the
+    /// agents work until the selected thread is in that state, for at most MS milliseconds.
+    Until { what: PlayState, ms: u64 }
+    /// `shot:PATH`: writes a PNG of the window as it is now.
+    Shot { path: str }
 }
+
+/// A state of the selected thread that `until` waits for.
+@derive(Copy, Eq, Show)
+pub enum PlayState {
+    /// No turn is in progress.
+    Idle
+    /// A turn is in progress.
+    Busy
+    /// An approval request is open.
+    Approval
+    /// The reply of the turn that runs has text or a tool call.
+    Text
+    /// No prompt waits in the queue.
+    Drained
+}
+
+/// A control under a queued prompt.
+@derive(Copy, Eq, Show)
+pub enum QueueControl { SendNow, Edit, Up, Down, Remove, Cancel }
 
 /// A part of the window that a step can click.
 @derive(Copy, Eq, Show)
-pub enum PlayTarget { Terminal, Composer, TerminalButton, StartShell }
+pub enum PlayTarget {
+    Terminal
+    Composer
+    TerminalButton
+    StartShell
+    /// `click:send` and `click:stop`: the round button of the composer.
+    Send
+    Stop
+    /// `click:allow` and `click:deny`: the buttons of the approval bar.
+    Allow
+    Deny
+    /// `click:claude` and `click:codex`: the provider picker.
+    Claude
+    Codex
+    /// `click:queue-send:N`, `queue-edit`, `queue-up`, `queue-down`, `queue-remove` and
+    /// `queue-cancel`: a control of the queued prompt in row N, counted from 1.
+    Queue { control: QueueControl, row: u64 }
+}
+
+/// True when the selected thread of `app` is in the state `what`.
+pub fn play_reached(app: App, what: PlayState) -> bool {
+    if !app.has_thread() { return true }
+    let t = app.threads[app.selected]
+    match what {
+        .Idle => t.turn.run is .Idle
+        .Busy => !(t.turn.run is .Idle)
+        .Approval => t.approval is .Some(_)
+        .Text => {
+            let n = t.messages.len()
+            t.turn.run is .Running && n > 0 && t.messages[n - 1].role == .Assistant && t.messages[n - 1].parts.len() > 0
+        }
+        .Drained => t.turn.queue.is_empty()
+    }
+}
+
+/// Reads the target of a click step.
+priv fn parse_target(arg: str) -> Option<PlayTarget> {
+    if arg == "terminal" { return .Some(.Terminal) }
+    if arg == "composer" { return .Some(.Composer) }
+    if arg == "terminal-button" { return .Some(.TerminalButton) }
+    if arg == "start-shell" { return .Some(.StartShell) }
+    if arg == "send" { return .Some(.Send) }
+    if arg == "stop" { return .Some(.Stop) }
+    if arg == "allow" { return .Some(.Allow) }
+    if arg == "deny" { return .Some(.Deny) }
+    if arg == "claude" { return .Some(.Claude) }
+    if arg == "codex" { return .Some(.Codex) }
+    let colon = arg.find(":") ?? arg.len()
+    if colon == arg.len() { return .None }
+    let .Some(row) = parse_number(arg[colon + 1..arg.len()]) else { return .None }
+    let name = arg[0..colon]
+    let control: QueueControl = if name == "queue-send" {
+        .SendNow
+    } else if name == "queue-edit" {
+        .Edit
+    } else if name == "queue-up" {
+        .Up
+    } else if name == "queue-down" {
+        .Down
+    } else if name == "queue-remove" {
+        .Remove
+    } else if name == "queue-cancel" {
+        .Cancel
+    } else {
+        return .None
+    }
+    .Some(.Queue { control, row })
+}
 
 /// Reads one key with its modifiers, for example `cmd+shift+l`, `enter` or `cmd+1`.
 pub fn parse_key(text: str) -> Option<(ui.KeyIn, ui.Mods)> {
@@ -82,18 +175,30 @@ pub fn parse_play(text: str) -> Result<Vec<PlayStep>, str> {
         } else if verb == "type" {
             out.push(.Type { text: arg.clone() })
         } else if verb == "click" {
-            let target: PlayTarget = if arg == "terminal" {
-                .Terminal
-            } else if arg == "composer" {
-                .Composer
-            } else if arg == "terminal-button" {
-                .TerminalButton
-            } else if arg == "start-shell" {
-                .StartShell
+            let .Some(target) = parse_target(arg) else { return .Err(step) }
+            out.push(.Click { target })
+        } else if verb == "until" {
+            let cut = arg.find(":") ?? arg.len()
+            if cut == arg.len() { return .Err(step) }
+            let .Some(ms) = parse_number(arg[cut + 1..arg.len()]) else { return .Err(step) }
+            let name = arg[0..cut]
+            let what: PlayState = if name == "idle" {
+                .Idle
+            } else if name == "busy" {
+                .Busy
+            } else if name == "approval" {
+                .Approval
+            } else if name == "text" {
+                .Text
+            } else if name == "drained" {
+                .Drained
             } else {
                 return .Err(step)
             }
-            out.push(.Click { target })
+            out.push(.Until { what, ms })
+        } else if verb == "shot" {
+            if arg.is_empty() { return .Err(step) }
+            out.push(.Shot { path: arg.clone() })
         } else if verb == "drag" {
             let .Some(dy) = parse_signed(arg) else { return .Err(step) }
             out.push(.Drag { dy })
@@ -122,8 +227,36 @@ priv fn last_lines(app: App) -> str {
     if before.is_empty() { last } else { "${before} | ${last}" }
 }
 
+/// The turn of the selected thread in one piece of text: its run state, how its last turn
+/// ended, and its queue with a `*` for each held prompt.
+pub fn play_turn(app: App) -> str {
+    if !app.has_thread() { return "none" }
+    let t = app.threads[app.selected]
+    let run = match t.turn.run {
+        .Idle => "idle"
+        .Running => if t.approval is .Some(_) { "approval" } else { "running" }
+        .Stopping { reason: _ } => "stopping"
+        .Restarting { prompt: _ } => "restarting"
+    }
+    let outcome = match t.turn.outcome {
+        .NoTurn => "none"
+        .Completed => "completed"
+        .Interrupted { reason } => "interrupted(${reason})"
+        .Failed { message } => "failed(${first_line(message, 60)})"
+        .Cancelled { reason: _ } => "cancelled"
+    }
+    let queue = ""
+    for q in t.turn.queue {
+        if !queue.is_empty() { queue.push(",") }
+        if q.held { queue.push("*") }
+        queue.push(first_line(q.text, 24))
+    }
+    "${run} outcome=${outcome} queue=[${queue}] messages=${t.messages.len()} session=${t.session_id}"
+}
+
 /// One line about the state that the steps change.
 pub fn play_state(app: App) -> str {
     let focus = if app.term_focused() { "terminal" } else if app.composer_focused { "composer" } else { "none" }
-    "panel=${app.term_shown()} height=${app.term_h().to_u64()} keyboard=${focus} threads=${app.threads.len()} changes=${app.changes.open} draft=\"${app.composer.text}\" terminal=\"${last_lines(app)}\""
+    let notice = app.notice_now() ?? ""
+    "turn=${play_turn(app)} notice=\"${notice}\" panel=${app.term_shown()} height=${app.term_h().to_u64()} keyboard=${focus} threads=${app.threads.len()} changes=${app.changes.open} draft=\"${app.composer.text}\" terminal=\"${last_lines(app)}\""
 }

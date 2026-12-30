@@ -8,6 +8,7 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "suture.model" }
+        Dep { name: "suture.turns", source: .Path { path: "../pkg/turns" } }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "suture.agent", source: .Path { path: "../pkg/agent" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "suture.store", source: .Path { path: "../pkg/store" }, caps: [.Fs] }

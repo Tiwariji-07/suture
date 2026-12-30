@@ -109,8 +109,37 @@ test "a save and load keep the prompt order, holds and stop in progress" {
         t.turn.next_id = 5
         save_thread("/data", t)?
         let json = std.sys.Fs.read_text("/data/threads/3.json")?
-        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 2
+        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 3
         assert load_thread("/data", 3)? == t
         assert list_threads("/data")?.threads == [t]
+    }
+}
+
+test "settings keep the terminal height and the delivery choice, and version one loads" {
+    provide { std.sys.MemFs } {
+        let s = Settings { theme: "light", terminal_height: 333.0, follow_up: "queue" }
+        save_settings("/data", s)?
+        assert load_settings("/data")? == s
+        let json = std.sys.Fs.read_text("/data/settings.json")?
+        assert std.json.decode<Record<Settings>>(json)?.version == SETTINGS_VERSION
+        // Output of the version 1 writer, before the two fields.
+        std.sys.write_text("/data/settings.json", r#"{"version":1,"data":{"theme":"dark","selected_thread":4,"default_provider":"Codex","default_model":"m","projects":["/w"]}}"#)?
+        let old = load_settings("/data")?
+        assert old.selected_thread == .Some(4)
+        assert old.terminal_height == 0.0
+        assert old.follow_up == "steer"
+    }
+}
+
+test "a version two thread loads with no project folder and no base commit" {
+    provide { std.sys.MemFs } {
+        let old = r#"{"version":2,"data":{"id":7,"title":"old","provider":"Claude","model":"","cwd":"/w","session_id":"s","status":"Idle","messages":[{"role":"User","parts":[{"Text":{"md":"hello"}}]}],"approval":null,"error":"","turn":{"run":"Idle","queue":[],"last_request":null,"outcome":"Completed","next_id":1,"parked_session":""}}}"#
+        std.sys.Fs.make_dir_all("/data/threads")?
+        std.sys.write_text("/data/threads/7.json", old)?
+        let t = load_thread("/data", 7)?
+        assert t.project == ""
+        assert t.base_commit == ""
+        assert t.turn.outcome == suture.model.TurnOutcome.Completed
+        assert t.messages.len() == 1
     }
 }

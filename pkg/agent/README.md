@@ -17,16 +17,28 @@ descriptors and a process group. Always call `close()` when you remove it.
    takes priority over that path and the default command.
 2. Register `driver.fd()` with `Shell.fd`. The descriptor is a kqueue.
    It signals stdout, a blocked write that can continue, or a replay timer.
-   Call `driver.drain()` on each wake. Pass each returned event to
-   `Thread.apply`. An empty batch is valid.
+   Call `driver.drain()` on each wake. Give each returned event to the turn
+   rules (`suture.turns.step` with `Input.Agent`). An empty batch is valid.
 3. For `ApprovalRequested`, show the title and full detail. Call
-   `driver.answer(request_id, allow)` once. If it returns true, clear the
-   thread's approval and set its status to `.Running`. The next request,
-   if any, arrives on another wake. A false return means the id is stale.
-4. Call `driver.interrupt()` to stop the process group. The next drain
-   returns a single `Failed` event for the interruption.
-5. On `TurnCompleted` or `Failed`, stop watching the descriptor and call
+   `driver.answer(request_id, allow)` once. The next request, if any,
+   arrives on another wake. A false return means the id is stale.
+4. Call `driver.interrupt()` to stop the turn. The process group gets a stop
+   signal. The turn ends when the output of the CLI ends: the next drain
+   after that returns a single `Failed` event, and `driver.end()` is
+   `.Interrupted`. The driver drops what the CLI writes between the two, so
+   the turn gives no other event after `interrupt()`. A process that does
+   not end keeps the turn open. Set a time limit, then call `close()`.
+5. `driver.end()` says how the turn ended. `.Result` means that the CLI
+   reported `TurnCompleted` or `Failed` with its own text. `.Lost` means
+   that the process ended, or its stream broke, with no result: the drain
+   returns one `Failed` event for it, and the rules take `Input.DriverEnded`
+   in its place. `.Open` means that the turn is in progress.
+6. When the turn ended, stop watching the descriptor and call
    `driver.close()`. Keep the session id for the next turn.
+
+Tool cards have short names of one kind for both CLIs. A Codex command is
+`Bash`, a file change is `Edit` or `Write`, an image view is `Read`, and the
+other Codex tools are `MCP`, `Tool`, `Agent` and `WebSearch`.
 
 ## Replay
 

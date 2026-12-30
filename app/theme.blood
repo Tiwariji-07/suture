@@ -51,6 +51,9 @@ pub struct Palette {
     pub error: ui.Color
     /// `--error-surface` on the canvas.
     pub error_surface: ui.Color
+    /// `--destructive` at 90%: the stop button, and its hover color.
+    pub destructive: ui.Color
+    pub destructive_hover: ui.Color
     /// `--diff-addition-foreground` and its row tint.
     pub diff_add: ui.Color
     pub diff_add_bg: ui.Color
@@ -98,6 +101,8 @@ pub fn Palette.dark() -> Palette {
         warning_surface: ui.Color.over_srgb(card, hex(0xfe9a00), 0.16)
         error
         error_surface: ui.Color.over_srgb(black, hex(0xfb424b), 0.16)
+        destructive: ui.Color.over_srgb(card, hex(0xfb424b), 0.9)
+        destructive_hover: hex(0xfb424b)
         diff_add: add
         diff_add_bg: ui.Color.over_srgb(card, hex(0x00bc7d), 0.14)
         diff_del: error
@@ -137,6 +142,8 @@ pub fn Palette.light() -> Palette {
         warning_surface: ui.Color.over_srgb(white, hex(0xfe9a00), 0.08)
         error: hex(0xc10007)
         error_surface: ui.Color.over_srgb(bg, hex(0xfb2c36), 0.08)
+        destructive: ui.Color.over_srgb(white, hex(0xfb2c36), 0.9)
+        destructive_hover: hex(0xfb2c36)
         diff_add: hex(0x007a55)
         diff_add_bg: ui.Color.over_srgb(white, hex(0x00bc7d), 0.12)
         diff_del: hex(0xc10007)
@@ -238,6 +245,18 @@ pub const COMPOSER_BOTTOM_GAP: f32 = 16.0
 pub const SEND_BUTTON: f32 = 32.0
 pub const CONTROL_H: f32 = 28.0
 pub const CARET_W: f32 = 1.5
+
+// The queue above the composer: `QUEUE_VISIBLE_ROWS` of T3 Code, and the sizes of its rows.
+/// A longer queue shows its first prompts and a button that shows the rest.
+pub const QUEUE_VISIBLE_ROWS: u64 = 3
+pub const QUEUE_GAP: f32 = 12.0
+pub const QUEUE_PAD_X: f32 = 12.0
+pub const QUEUE_PAD_Y: f32 = 8.0
+pub const QUEUE_LINE_H: f32 = 20.0
+/// Lines of a queued prompt that show before the rest is counted.
+pub const QUEUE_MAX_LINES: u64 = 8
+/// The small buttons under a queued prompt.
+pub const QUEUE_BUTTON: f32 = 24.0
 
 // Approval bar.
 pub const APPROVAL_PAD: f32 = 12.0

@@ -204,30 +204,6 @@ pub fn Markdown.stamp(md: Markdown, key: CardKey, text: str, mut h: Stamp) {
     }
 }
 
-/// Makes each single line break of `text` a hard break, as T3 Code does for a user
-/// message: a line that the user typed stays a line. Lines of a fenced code block stay as
-/// they are.
-pub fn hard_breaks(text: str) -> str {
-    if !text.contains("\n") { return text.clone() }
-    let out = ""
-    let fenced = false
-    let lines = text.split("\n")
-    for i in 0..lines.len() {
-        let line = lines[i]
-        let trimmed = line.trim()
-        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~")
-        out.push(line)
-        if i + 1 < lines.len() {
-            // A break before an empty line ends a paragraph, and needs no mark.
-            let plain = !fenced && !fence && !trimmed.is_empty() && !lines[i + 1].trim().is_empty()
-            if plain && !line.ends_with("\\") && !line.ends_with("  ") { out.push("  ") }
-            out.push("\n")
-        }
-        if fence { fenced = !fenced }
-    }
-    out
-}
-
 /// True for an address that a click opens in the browser: `http` or `https` with a host,
 /// and no space or control character.
 pub fn opens_in_browser(href: str) -> bool {
@@ -291,9 +267,10 @@ priv fn look_w(look: MdLook, column: f32) -> f32 {
     }
 }
 
-/// Lays out one document for a column that is `column` wide.
+/// Lays out one document for a column that is `column` wide. A link that a click does not
+/// open in the browser draws as plain text.
 priv fn lay(mut d: PartDoc, column: f32, theme: suture.mdview.Theme, metrics: suture.mdview.Metrics) {
-    d.doc.layout(look_w(d.look, column), theme, metrics)
+    d.doc.layout_links(look_w(d.look, column), theme, metrics) { href => opens_in_browser(href) }
     if d.look == .Bubble {
         // The advance tables have no kerning, so the bubble gets a little more room.
         d.wide = std.num.min(std.f32.ceil(natural_width(d.doc)) + 2.0, look_w(.Bubble, column))
@@ -302,11 +279,11 @@ priv fn lay(mut d: PartDoc, column: f32, theme: suture.mdview.Theme, metrics: su
 
 /// What `feed` did to a document.
 @derive(Copy, Eq, Show)
-priv enum Fed { Same, Grew, Made, Ended }
+priv enum DocFed { Same, Grew, Made, Ended }
 
 /// Makes one document agree with `text`. `live` is true while the turn can still add text.
-priv fn feed(mut d: PartDoc, text: str, live: bool) -> Fed {
-    let out = Fed.Same
+priv fn feed(mut d: PartDoc, text: str, live: bool) -> DocFed {
+    let out = DocFed.Same
     if d.fed != text.len() {
         let grows = d.look != .Bubble && d.fed > 0 && text.len() > d.fed && text.is_char_boundary(d.fed) && text[0..d.fed] == d.doc.text()
         if grows {
@@ -314,7 +291,8 @@ priv fn feed(mut d: PartDoc, text: str, live: bool) -> Fed {
             d.doc.append(text[d.fed..text.len()])
             out = .Grew
         } else if d.look == .Bubble {
-            d.doc = suture.mdview.Document.from_text(hard_breaks(text))
+            // T3 Code keeps each line that the user typed: a single line break is a new line.
+            d.doc = suture.mdview.Document.from_text_with(text, suture.mdview.Options { hard_breaks: true })
             d.top = -1.0
             out = .Made
         } else {
@@ -369,7 +347,7 @@ pub fn App.sync_docs(mut app: App) {
                     if !app.open.contains(CardKey { thread: id, msg: m, part: p }) { continue }
                     .Quiet
                 }
-                .Tool { .. } => continue
+                .Tool { .. } | .Notice { .. } => continue
             }
             let have = j < app.md.threads[k].msgs[m].len() && app.md.threads[k].msgs[m][j].part == p && app.md.threads[k].msgs[m][j].look == look
             if !have {
@@ -381,7 +359,7 @@ pub fn App.sync_docs(mut app: App) {
             let fed = match app.threads[t].messages[m].parts[p] {
                 .Text { md } => feed(mut app.md.threads[k].msgs[m][j], md, live)
                 .Thinking { text } => feed(mut app.md.threads[k].msgs[m][j], text, live)
-                .Tool { .. } => Fed.Same
+                .Tool { .. } | .Notice { .. } => DocFed.Same
             }
             if fed == .Grew { app.md.appends += 1 }
             if fed == .Made {

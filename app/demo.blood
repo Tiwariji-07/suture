@@ -56,6 +56,7 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
 
     let running = thread(2, "Fix the flaky reducer test", .Codex, "gpt-6.3-astra", suture_dir)
     running.status = .Running
+    running.turn.run = .Running
     running.messages = [
         user("The test \"text deltas join\" fails on some runs. Find the cause and fix it.")
         assistant([
@@ -69,6 +70,7 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
 
     let waiting = thread(3, "Update the release notes", .Claude, "claude-sonnet-5-6", suture_dir)
     waiting.status = .WaitingApproval
+    waiting.turn.run = .Running
     waiting.messages = [
         user("Add the new flags to README.md.")
         assistant([
@@ -86,6 +88,7 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
     let failed = thread(4, "Port the tokenizer to views", .Codex, "gpt-6.3-astra", blood_dir)
     failed.status = .Failed
     failed.error = "The agent stopped: the process ended with status 1 before the turn was complete."
+    failed.turn.outcome = .Failed { message: failed.error.clone() }
     failed.messages = [
         user("Change the tokenizer so that it returns views into the source and makes no copies.")
         assistant([
@@ -113,6 +116,23 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
     ]
 
     [done, running, waiting, failed, idle, notes]
+}
+
+/// Gives the built-in threads that run their canned turns: the running thread works until
+/// the user stops it, and the waiting thread goes on after Allow or Deny. The turn rules then
+/// see these threads as they see a thread with a driver.
+pub fn seed_demo_turns(mut canned: Canned) {
+    canned.seed_idle(2)
+    canned.seed_waiting(3, [
+        .ToolUpdated { id: "demo-3-edit", status: .Running, output: "", diff: "" }
+        .ToolUpdated { id: "demo-3-edit", status: .Done, output: "Added 3 rows to README.md.", diff: "" }
+        .TextDelta { text: "\n\nThe table of flags now lists --light, --demo and --screenshot." }
+        .TurnCompleted
+    ], [
+        .ToolUpdated { id: "demo-3-edit", status: .Denied, output: "The user denied this edit.", diff: "" }
+        .TextDelta { text: "\n\nYou denied the edit, so README.md did not change." }
+        .TurnCompleted
+    ])
 }
 
 /// The cards that `--demo` starts with open: the edit with a diff in the first thread.
@@ -150,7 +170,7 @@ pub fn all_cards(app: App, index: u64) -> Vec<CardKey> {
     let id = app.threads[index].id
     for m in 0..app.threads[index].messages.len() {
         for p in 0..app.threads[index].messages[m].parts.len() {
-            if !(app.threads[index].messages[m].parts[p] is .Text { .. }) {
+            if app.threads[index].messages[m].parts[p] is .Thinking { .. } | .Tool { .. } {
                 out.push(CardKey { thread: id, msg: m, part: p })
             }
         }

@@ -1,27 +1,49 @@
 /// Tests for the canned stream of `--demo`.
 namespace suture
 
+/// A thread whose first prompt started a turn, as the turn rules leave it.
 priv fn fresh(id: u64) -> suture.model.Thread {
     let t = suture.model.Thread.new(id, "t", .Claude)
-    t.push_user("do the thing")
+    let _ = suture.turns.step(mut t, .Send { text: "do the thing", delivery: .Auto })
     t
+}
+
+/// One step of the timer. Each event goes to its thread through the turn rules, as the
+/// window does it. Returns the number of events.
+priv fn tick_into(mut ts: Canned, mut threads: Vec<suture.model.Thread>) -> u64 {
+    let events = ts.tick()
+    let n = events.len()
+    for e in move events {
+        let CannedEvent { thread, event } = move e
+        if thread_index(threads, thread) is .Some(i) {
+            let _ = suture.turns.step(mut threads[i], .Agent { event })
+        }
+    }
+    n
 }
 
 priv fn tick_until_pause(mut ts: Canned, mut threads: Vec<suture.model.Thread>) -> u64 {
     let n: u64 = 0
     while ts.streaming() && n < 5000 {
-        let _ = ts.tick(mut threads)
+        let _ = tick_into(mut ts, mut threads)
         n += 1
     }
     n
 }
 
+priv fn answer(mut ts: Canned, mut thread: suture.model.Thread, allow: bool) {
+    let request_id = if thread.approval is .Some(a) { a.request_id.clone() } else { "" }
+    let _ = suture.turns.step(mut thread, .AnswerApproval { request_id, allow })
+    assert ts.answer(thread.id, allow)
+}
+
 test "the stream arrives in small pieces and joins to the whole text" {
     let threads: Vec<suture.model.Thread> = [fresh(1)]
     let ts = Canned {}
-    ts.start(threads[0], "do the thing")
-    let _ = ts.tick(mut threads)
-    let _ = ts.tick(mut threads)
+    ts.start(1, "do the thing")
+    let _ = tick_into(mut ts, mut threads)
+    let _ = tick_into(mut ts, mut threads)
+    let _ = tick_into(mut ts, mut threads)
     // The first text part grows a few bytes at a time.
     let early = if threads[0].messages[1].parts[0] is .Thinking { text } { text.len() } else { 0u64 }
     assert early > 0 && early <= 14
@@ -37,24 +59,24 @@ test "the stream arrives in small pieces and joins to the whole text" {
 }
 
 test "a second start for the same thread does nothing" {
-    let threads: Vec<suture.model.Thread> = [fresh(1)]
     let ts = Canned {}
-    ts.start(threads[0], "a")
-    ts.start(threads[0], "b")
+    ts.start(1, "a")
+    ts.start(1, "b")
     assert ts.live.len() == 1
 }
 
 test "two turns in one thread have different tool ids" {
     let threads: Vec<suture.model.Thread> = [fresh(1)]
     let ts = Canned {}
-    ts.start(threads[0], "a")
+    ts.start(1, "a")
     let _ = tick_until_pause(mut ts, mut threads)
-    threads[0].answer_approval()
-    ts.answer(1, true)
+    answer(mut ts, mut threads[0], true)
     let _ = tick_until_pause(mut ts, mut threads)
     assert threads[0].status == .Idle
-    threads[0].push_user("again")
-    ts.start(threads[0], "again")
+    // The turn gave its last event, so it is gone.
+    assert ts.live.is_empty()
+    let _ = suture.turns.step(mut threads[0], .Send { text: "again", delivery: .Auto })
+    ts.start(1, "again")
     let _ = tick_until_pause(mut ts, mut threads)
     let ids: Vec<str> = []
     for m in threads[0].messages {
@@ -71,25 +93,50 @@ test "two turns in one thread have different tool ids" {
 test "two threads stream at the same time" {
     let threads: Vec<suture.model.Thread> = [fresh(1), fresh(2)]
     let ts = Canned {}
-    ts.start(threads[0], "a")
-    ts.start(threads[1], "b")
+    ts.start(1, "a")
+    ts.start(2, "b")
     let _ = tick_until_pause(mut ts, mut threads)
     assert threads[0].status == .WaitingApproval
     assert threads[1].status == .WaitingApproval
-    threads[1].answer_approval()
-    ts.answer(2, false)
+    answer(mut ts, mut threads[1], false)
     let _ = tick_until_pause(mut ts, mut threads)
     assert threads[0].status == .WaitingApproval
     assert threads[1].status == .Idle
     assert ts.live.len() == 1
 }
 
-test "a turn whose thread is gone ends on the next tick" {
-    let threads: Vec<suture.model.Thread> = [fresh(1)]
+test "an interrupted turn gives one failure after a few steps and is gone" {
     let ts = Canned {}
-    ts.start(threads[0], "a")
-    let none: Vec<suture.model.Thread> = []
-    assert !ts.tick(mut none)
+    ts.start(1, "a")
+    let _ = ts.tick()
+    ts.interrupt(1)
+    // A second interrupt does not start the count again.
+    let _ = ts.tick()
+    ts.interrupt(1)
+    assert ts.streaming()
+    let events: Vec<CannedEvent> = []
+    for _ in 0..CANNED_STOP_TICKS {
+        for e in ts.tick() { events.push(e.clone()) }
+    }
+    assert events == [CannedEvent { thread: 1, event: .Failed { message: "Interrupted" } }]
+    assert ts.live.is_empty()
+    assert !ts.streaming()
+}
+
+test "a seeded turn waits for the answer, and an idle one gives no event until it stops" {
+    let ts = Canned {}
+    ts.seed_idle(2)
+    ts.seed_waiting(3, [.TextDelta { text: "ok" }, .TurnCompleted], [.TurnCompleted])
+    assert !ts.streaming()
+    assert ts.tick().is_empty()
+    // An answer for a thread that does not wait is not taken.
+    assert !ts.answer(2, true)
+    assert ts.answer(3, true)
+    assert !ts.answer(3, true)
+    assert ts.tick() == [CannedEvent { thread: 3, event: .TextDelta { text: "ok" } }]
+    assert ts.tick() == [CannedEvent { thread: 3, event: .TurnCompleted }]
+    assert !ts.has(3)
+    ts.stop(2)
     assert ts.live.is_empty()
 }
 

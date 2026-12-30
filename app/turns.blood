@@ -1,13 +1,12 @@
-/// The one seam between the window and an agent. The window calls only the functions of
-/// `Turns`: `start`, `wake`, `answer`, `stop`, `tick`, `watches` and `close_all`.
+/// The drivers of the turns that are in progress. The turn rules of `suture.turns` decide
+/// what a send, a stop or an agent event does. `rules.blood` gives them each input and runs
+/// their effects with the functions of `Turns`: `open`, `drain`, `answer`, `interrupt` and
+/// `close`.
 ///
 /// A turn runs in one of three ways. `Live` starts the CLI of the provider through
 /// `suture.agent`. `Replay` plays a recording through the fake driver of `suture.agent`,
 /// for tests. `Canned` plays the built-in stream of `canned.blood` on a timer, for `--demo`.
 /// Each thread that runs has its own driver, so threads run at the same time.
-///
-/// The rules for what a send or a stop does in each thread state move to `suture.turns`
-/// later. This file then runs the effects that those rules give.
 namespace suture
 
 /// How a turn reaches an agent.
@@ -21,13 +20,12 @@ pub enum AgentMode {
     Replay { path: str, interval_ms: u64 }
 }
 
-/// The note that a thread keeps after the user stopped its turn.
-pub const STOPPED_NOTE: str = "You stopped this turn."
-
 /// One turn that a driver runs.
 priv struct Run {
     thread_id: u64
     driver: suture.agent.Driver
+    /// True after `drain` reported that the driver lost its process.
+    lost: bool = false
 }
 
 /// A descriptor that the loop must watch, and the thread that it belongs to.
@@ -37,20 +35,30 @@ pub struct Watch {
     pub thread: u64
 }
 
-/// What one wake of a driver did to its thread.
+/// The number of the last interrupt of one thread.
 @derive(Copy, Eq, Show)
-pub struct Woke {
-    /// The thread got one event or more.
-    pub changed: bool = false
-    /// The turn completed or failed, and its driver is closed.
-    pub ended: bool = false
+priv struct StopMark {
+    thread: u64
+    n: u64
 }
 
-/// The turns that are in progress, at most one for each thread.
+/// What a driver had ready.
+pub struct Drained {
+    pub events: Vec<suture.model.AgentEvent> = []
+    /// The driver process ended, or its stream broke, and the turn has no result. The rules
+    /// get `Input.DriverEnded` for it.
+    pub lost: bool = false
+}
+
+/// The drivers of the turns that are in progress, at most one for each thread.
 pub struct Turns {
     pub mode: AgentMode = .Canned
     priv runs: Vec<Run> = []
     pub canned: Canned = Canned {}
+    /// Counts the interrupts. The timer of an interrupt carries its number, so that the
+    /// timer of an old interrupt ends no later turn.
+    priv stops: u64 = 0
+    priv marks: Vec<StopMark> = []
 }
 
 priv fn Turns.find(ts: Turns, thread_id: u64) -> Option<u64> {
@@ -60,12 +68,12 @@ priv fn Turns.find(ts: Turns, thread_id: u64) -> Option<u64> {
     .None
 }
 
-/// True when a turn of the thread with `thread_id` is in progress.
+/// True when the window holds a driver for the thread with `thread_id`.
 pub fn Turns.active(ts: Turns, thread_id: u64) -> bool {
     ts.find(thread_id) is .Some(_) || ts.canned.has(thread_id)
 }
 
-/// The number of turns in progress.
+/// The number of drivers that the window holds.
 pub fn Turns.count(ts: Turns) -> u64 { ts.runs.len() + ts.canned.live.len() }
 
 /// True when the timer has work: a canned turn streams and does not wait for the user.
@@ -81,114 +89,93 @@ pub fn Turns.watches(ts: Turns) -> Vec<Watch> {
     out
 }
 
-/// Starts a turn for `thread`. The caller has already added the prompt with `push_user`.
-/// A driver that does not start gives the thread an error. It never fails the app.
-pub fn Turns.start(mut ts: Turns, mut thread: suture.model.Thread, prompt: str)
-    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
-    if ts.active(thread.id) { return }
+/// Starts a driver for one turn of the thread with `thread_id`, in the folder `cwd`. Gives
+/// what the driver said when it does not start. It never fails the app.
+pub fn Turns.open(
+    mut ts: Turns, thread_id: u64, cwd: str, provider: suture.model.Provider, model: str, session_id: str, prompt: str,
+) -> Option<str> needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    // The rules start no turn while the window holds a driver.
+    if ts.active(thread_id) { return .Some("a turn of this thread is in progress") }
     let started = match ts.mode {
         .Canned => {
-            ts.canned.start(thread, prompt)
-            return
+            ts.canned.start(thread_id, prompt)
+            return .None
         }
-        .Live => try suture.agent.start(thread.provider, thread.cwd, thread.model, thread.session_id, prompt)
+        .Live => try suture.agent.start(provider, cwd, model, session_id, prompt)
         .Replay { path, interval_ms } => try suture.agent.fake(path, interval_ms)
     }
     match move started {
-        .Ok(driver) => ts.runs.push(Run { thread_id: thread.id, driver })
-        .Err(e) => thread.apply(.Failed { message: "${provider_name(thread.provider)} did not start: ${e}" })
+        .Ok(driver) => {
+            ts.runs.push(Run { thread_id, driver })
+            .None
+        }
+        .Err(e) => .Some("${provider_name(provider)} did not start (${e})")
     }
 }
 
-/// Reads what the driver of `thread` has ready and applies each event. Call it when the
-/// descriptor of the driver has data. After the last event of the turn, the driver is closed.
-pub fn Turns.wake(mut ts: Turns, mut thread: suture.model.Thread) -> Woke needs { suture.agent.Native } {
-    let .Some(i) = ts.find(thread.id) else { return Woke {} }
-    let events = ts.runs[i].driver.drain()
-    let out = Woke { changed: !events.is_empty() }
-    for ev in move events {
-        if ev is .TurnCompleted | .Failed { .. } {
-            out.ended = true
-            // A tool with no result must not show as running after the turn.
-            settle_tools(mut thread, .Failed)
+/// Reads what the driver of the thread with `thread_id` has ready. Call it when the
+/// descriptor of the driver has data.
+pub fn Turns.drain(mut ts: Turns, thread_id: u64) -> Drained needs { suture.agent.Native } {
+    let .Some(i) = ts.find(thread_id) else { return Drained {} }
+    let out = Drained { events: ts.runs[i].driver.drain() }
+    if ts.runs[i].driver.end() == .Lost && !ts.runs[i].lost {
+        ts.runs[i].lost = true
+        out.lost = true
+        // The driver gives the loss as one `Failed` event at the end. The rules have their
+        // own input and their own text for it.
+        if out.events.len() > 0 {
+            if out.events[out.events.len() - 1] is .Failed { .. } { let _ = out.events.try_pop() }
         }
-        thread.apply(move ev)
     }
-    if out.ended { ts.end(i) }
     out
 }
 
-/// Answers the approval request of `thread` and lets its turn continue.
-pub fn Turns.answer(mut ts: Turns, mut thread: suture.model.Thread, allow: bool) needs { suture.agent.Native } {
-    let request_id = if thread.approval is .Some(approval) { approval.request_id.clone() } else { return }
-    if ts.find(thread.id) is .Some(i) {
-        // A false result means that the request is stale. The next wake brings the state.
-        if ts.runs[i].driver.answer(request_id, allow) { thread.answer_approval() }
-        return
-    }
-    thread.answer_approval()
-    if ts.canned.has(thread.id) {
-        ts.canned.answer(thread.id, allow)
-        return
-    }
-    // No turn holds this request: a built-in demo thread, or a thread from a file. End it here.
-    settle_tools(mut thread, if allow { .Done } else { .Denied })
-    thread.apply(.TurnCompleted)
+/// Gives the answer to an approval request to the driver. False means that the driver did
+/// not take it.
+pub fn Turns.answer(mut ts: Turns, thread_id: u64, request_id: str, allow: bool) -> bool needs { suture.agent.Native } {
+    if ts.find(thread_id) is .Some(i) { return ts.runs[i].driver.answer(request_id, allow) }
+    ts.canned.answer(thread_id, allow)
 }
 
-/// Stops the turn of `thread`. Tools that did not finish become failed.
-pub fn Turns.stop(mut ts: Turns, mut thread: suture.model.Thread) needs { suture.agent.Native } {
-    ts.drop_thread(thread.id)
-    if thread.status == .Idle || thread.status == .Failed { return }
-    settle_tools(mut thread, .Failed)
-    thread.apply(.TurnCompleted)
-    thread.error = STOPPED_NOTE
+/// Asks the driver of the thread with `thread_id` to stop its turn. Returns the number of
+/// this interrupt, for the timer that checks if the turn ended.
+pub fn Turns.interrupt(mut ts: Turns, thread_id: u64) -> u64 needs { suture.agent.Native } {
+    ts.stops += 1
+    ts.marks.retain { m => m.thread != thread_id }
+    ts.marks.push(StopMark { thread: thread_id, n: ts.stops })
+    if ts.find(thread_id) is .Some(i) { ts.runs[i].driver.interrupt() }
+    ts.canned.interrupt(thread_id)
+    ts.stops
 }
 
-/// Ends the turn of the thread with `thread_id` and changes no thread. For a deleted thread.
-pub fn Turns.drop_thread(mut ts: Turns, thread_id: u64) needs { suture.agent.Native } {
+/// True when `n` is the number of the last interrupt of the driver that the thread with
+/// `thread_id` has now.
+pub fn Turns.stop_is_current(ts: Turns, thread_id: u64, n: u64) -> bool {
+    ts.active(thread_id) && ts.marks.contains(StopMark { thread: thread_id, n })
+}
+
+/// Ends the driver of the thread with `thread_id`: its process and its descriptors.
+pub fn Turns.close(mut ts: Turns, thread_id: u64) needs { suture.agent.Native } {
+    ts.marks.retain { m => m.thread != thread_id }
     ts.canned.stop(thread_id)
     if ts.find(thread_id) is .Some(i) {
-        ts.runs[i].driver.interrupt()
-        // The driver reports the interruption as a failure. The user asked for it, so drop it.
-        let _ = ts.runs[i].driver.drain()
-        ts.end(i)
+        ts.runs[i].driver.close()
+        drop_at(mut ts.runs, i)
     }
 }
 
-/// Stops each agent process. Call it before the app ends.
+/// Ends each driver. Call it before the app ends.
 pub fn Turns.close_all(mut ts: Turns) needs { suture.agent.Native } {
     while ts.runs.len() > 0 {
-        ts.runs[0].driver.interrupt()
-        ts.end(0)
+        ts.runs[0].driver.close()
+        drop_at(mut ts.runs, 0)
     }
     ts.canned.live.clear()
+    ts.marks.clear()
 }
 
-priv fn Turns.end(mut ts: Turns, i: u64) needs { suture.agent.Native } {
-    ts.runs[i].driver.close()
-    drop_at(mut ts.runs, i)
-}
-
-/// One step of the timer for the canned turns. Returns true when a thread changed.
-pub fn Turns.tick(mut ts: Turns, mut threads: Vec<suture.model.Thread>) -> bool {
-    ts.canned.tick(mut threads)
-}
-
-/// Gives each tool call that did not finish the status `to`.
-pub fn settle_tools(mut thread: suture.model.Thread, to: suture.model.ToolStatus) {
-    let open: Vec<str> = []
-    for m in thread.messages {
-        for part in m.parts {
-            if part is .Tool { call } {
-                if call.status == .Pending || call.status == .Running { open.push(call.id.clone()) }
-            }
-        }
-    }
-    for id in move open {
-        thread.apply(.ToolUpdated { id, status: to, output: "", diff: "" })
-    }
-}
+/// One step of the timer for the canned turns: the events that they give.
+pub fn Turns.tick(mut ts: Turns) -> Vec<CannedEvent> { ts.canned.tick() }
 
 /// Index of the thread with `id`.
 pub fn thread_index(threads: Vec<suture.model.Thread>, id: u64) -> Option<u64> {

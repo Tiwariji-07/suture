@@ -527,7 +527,7 @@ test "story: a driver process that exits fails the turn and ends its running too
     assert step(mut t, .DriverEnded) == [Effect.CloseDriver, Effect.SaveThread]
     assert t.status == .Failed
     assert t.error.contains("provider event stream closed unexpectedly")
-    assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Failed
+    assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Interrupted
 }
 
 // T3 Code: "[#19127] fails the run when its event stream ends without a terminal".

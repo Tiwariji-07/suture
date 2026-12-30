@@ -8,7 +8,15 @@ pub enum Provider { Claude, Codex }
 pub enum Role { User, Assistant }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum ToolStatus { Pending, Running, Done, Failed, Denied }
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Denied,
+    /// The turn ended before the tool call did: a stop, a failed turn or a restart of the app.
+    Interrupted,
+}
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum ThreadStatus { Idle, Running, WaitingApproval, Failed }
@@ -37,6 +45,8 @@ pub enum Part {
     Text { md: str },
     Thinking { text: str },
     Tool { call: ToolCall },
+    /// One line from the app about the turn, for example why it stopped and started again.
+    Notice { text: str },
 }
 
 @derive(Eq, std.Json)
@@ -62,6 +72,13 @@ pub struct Thread {
     pub model: str = "",
     /// Working directory of the agent, usually a git worktree.
     pub cwd: str = "",
+    /// The project folder that the thread belongs to. For a thread in a worktree, this is
+    /// the repository that the worktree came from. Empty on threads saved before version 3.
+    pub project: str = "",
+    /// The commit that the folder had when the thread sent its first prompt. The changes of
+    /// the thread are the difference from this commit. Empty when the folder is no git
+    /// repository, and on threads saved before version 3.
+    pub base_commit: str = "",
     /// Session id from the agent CLI, used to resume. Empty before the first turn.
     pub session_id: str = "",
     pub status: ThreadStatus = .Idle,
@@ -162,6 +179,12 @@ pub fn Thread.apply(mut t: Thread, move ev: AgentEvent) {
             t.status = .Failed
         }
     }
+}
+
+/// Adds one line from the app to the reply of the current turn.
+pub fn Thread.push_notice(mut t: Thread, text: str) {
+    let m = t.assistant_tail()
+    t.messages[m].parts.push(Part.Notice { text: text.clone() })
 }
 
 /// Index of the assistant message that the current turn writes to. Adds one if the last

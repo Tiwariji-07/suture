@@ -94,7 +94,7 @@ priv fn flush(mut d: Driver) needs { Native } {
     while d.wire.sent < d.wire.output.len() {
         let bytes = d.wire.output.view_of()
         let n = Native.write(d.io, bytes[d.wire.sent..bytes.len()])
-        if n < 0 { finish(mut d.wire, "Could not write to agent"); return }
+        if n < 0 { lose(mut d.wire, "Could not write to agent"); return }
         if n == 0 { return }
         d.wire.sent = d.wire.sent + n.to_u64()
     }
@@ -111,14 +111,14 @@ priv fn replay(mut d: Driver) needs { Native } {
         if d.interval > 0 { break }
     }
     if !d.wire.done && d.wire.pending.len() == 0 && Native.timer(mut d.io, std.num.max(1, d.interval)) != 0 {
-        finish(mut d.wire, "Could not schedule replay")
+        lose(mut d.wire, "Could not schedule replay")
     }
 }
 
 pub fn Driver.drain(mut d: Driver) -> Vec<suture.model.AgentEvent> needs { Native } {
     if !d.wire.done && d.io.queue >= 0 {
         let n = Native.ready(d.io)
-        if n < 0 { finish(mut d.wire, "Agent descriptor failed") }
+        if n < 0 { lose(mut d.wire, "Agent descriptor failed") }
         else if n > 0 && d.io.pid == 0 { replay(mut d) }
         else if n > 0 {
             // Bound the work per wake. Level-triggered stdout wakes us again.
@@ -127,7 +127,10 @@ pub fn Driver.drain(mut d: Driver) -> Vec<suture.model.AgentEvent> needs { Nativ
                 let count = Native.read(d.io, mut buf)
                 if count == -2 { break }
                 if count == 0 { eof(mut d.wire); break }
-                if count < 0 { finish(mut d.wire, "Could not read from agent"); break }
+                if count < 0 { lose(mut d.wire, "Could not read from agent"); break }
+                // After `interrupt`, the turn gives no more events. The output is read to
+                // its end, so that the end of the process shows.
+                if d.wire.stopping { continue }
                 feed(mut d.wire, buf[0..count.to_u64()])
                 if d.wire.done { break }
             }
@@ -142,17 +145,33 @@ pub fn Driver.answer(mut d: Driver, request_id: str, allow: bool) -> bool needs 
     if !decide(mut d.wire, request_id, allow) { return false }
     flush(mut d)
     if d.io.pid == 0 || d.wire.events.len() > 0 {
-        if Native.timer(mut d.io, 1) != 0 { finish(mut d.wire, "Agent wake failed") }
+        if Native.timer(mut d.io, 1) != 0 { lose(mut d.wire, "Agent wake failed") }
     }
     true
 }
 
+/// Asks the turn to stop. A CLI process gets a stop signal for its process group, and the
+/// turn ends when its output stream ends: `drain` then gives one `Failed` event, and `end`
+/// is `.Interrupted`. The turn gives no other event after this call: what the CLI writes
+/// on its way out is dropped. A process that does not end keeps the turn open, so the
+/// caller sets its own time limit and then calls `close`. A replay has no process and ends
+/// at the next `drain`.
 pub fn Driver.interrupt(mut d: Driver) needs { Native } {
-    if d.wire.done { return }
-    finish(mut d.wire, "Interrupted")
+    if d.wire.done || d.wire.stopping { return }
+    if d.io.pid == 0 {
+        d.wire.end = .Interrupted
+        finish(mut d.wire, "Interrupted")
+        let _ = Native.timer(mut d.io, 1)
+        return
+    }
+    d.wire.stopping = true
+    // A line that is not complete yet belongs to the turn that stops.
+    d.wire.partial.clear()
     Native.stop(d.io)
-    let _ = Native.timer(mut d.io, 1)
 }
+
+/// How the turn ended. `.Open` while it is in progress.
+pub fn Driver.end(d: Driver) -> End { d.wire.end }
 
 pub fn Driver.close(mut d: Driver) needs { Native } {
     Native.close(d.io, if d.wire.done { 0 } else { 1 })

@@ -10,6 +10,20 @@ priv struct Request {
     input: str,
 }
 
+/// How the turn of a driver ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// The turn is in progress.
+    Open,
+    /// The CLI reported the result of the turn: `TurnCompleted`, or `Failed` with its text.
+    Result,
+    /// The process ended, or its stream broke, and the turn had no result. `drain` gives
+    /// one `Failed` event for it.
+    Lost,
+    /// `interrupt` ended the turn. `drain` gives one `Failed` event for it.
+    Interrupted,
+}
+
 /// One decoder per turn. Keep request ids in their original JSON representation
 /// because Codex accepts both numbers and strings, including numeric zero.
 priv struct Wire {
@@ -20,6 +34,9 @@ priv struct Wire {
     prompt: str = "",
     started: bool = false,
     done: bool = false,
+    end: End = .Open,
+    // The process group has a stop signal, and the turn ends when its stream ends.
+    stopping: bool = false,
     partial: std.bytes.Bytes = std.bytes.Bytes.new(),
     events: Vec<suture.model.AgentEvent> = [],
     pending: Vec<Request> = [],
@@ -51,8 +68,16 @@ priv fn send(mut w: Wire, line: str) {
 priv fn finish(mut w: Wire, message: str) {
     if w.done { return }
     w.done = true
+    if w.end == .Open { w.end = .Result }
     if message == "" { w.events.push(.TurnCompleted) }
     else { w.events.push(.Failed { message: message.clone() }) }
+}
+
+// The transport broke, or the process ended: the turn has no result.
+priv fn lose(mut w: Wire, message: str) {
+    if w.done { return }
+    w.end = .Lost
+    finish(mut w, message)
 }
 
 priv fn session_started(mut w: Wire, id: str) {
@@ -146,9 +171,15 @@ priv fn feed(mut w: Wire, bytes: [u8]) {
 }
 
 priv fn eof(mut w: Wire) {
-    if w.partial.len() > 0 {
+    if w.partial.len() > 0 && !w.stopping {
         let line = std.mem.replace(mut w.partial, std.bytes.Bytes.new())
         decode_line(mut w, line.view_of())
     }
-    finish(mut w, "Agent exited before the turn completed")
+    if w.done { return }
+    if w.stopping {
+        w.end = .Interrupted
+        finish(mut w, "Interrupted")
+    } else {
+        lose(mut w, "Agent exited before the turn completed")
+    }
 }

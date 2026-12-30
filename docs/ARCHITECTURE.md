@@ -6,13 +6,13 @@ Suture is one native process with one window. It starts agent CLIs as child proc
 
 | Folder | Package | Job | May depend on |
 |---|---|---|---|
-| `app/` | `suture` | The window: sidebar, chat column, composer, panels, theme. Owns the `Runner` loop and all app state. | every package below |
-| `pkg/model/` | `suture.model` | Threads, messages, tool calls, `AgentEvent` and the reducer `Thread.apply`. Pure. | nothing |
-| `pkg/agent/` | `suture.agent` | Drivers that start Claude Code and Codex, and translate their wire formats into `AgentEvent`. | `suture.model` |
-| `pkg/mdview/` | `suture.mdview` | Draws Markdown into a `ui.View`: headings, lists, inline styles, links, code blocks with colors. | none of ours |
-| `pkg/turns/` | `suture.turns` | The thread and turn rules, ported from T3 Code: what a send, a stop, an approval answer and an agent event do in each thread state. Pure. | `suture.model` |
-| `pkg/store/` | `suture.store` | Saves and loads threads. | `suture.model` |
-| `pkg/gitx/` | `suture.gitx` | Git worktrees for threads, and unified diff text parsed into hunks and lines. | none of ours |
+| `app/` | `suture` | The window: sidebar, chat column, queue, composer, panels, theme. Owns the `Runner` loop and all app state. It gives each user action and each driver event to `suture.turns` and runs the effects. | every package below |
+| `pkg/model/` | `suture.model` | Threads, messages, tool calls, the turn state of a thread (`TurnState`: run, queue, outcome), `AgentEvent` and the reducer `Thread.apply`. A thread also holds its project folder and the commit that its changes start from. Pure. | nothing |
+| `pkg/agent/` | `suture.agent` | Drivers that start Claude Code and Codex, and translate their wire formats into `AgentEvent`. A driver says how its turn ended: with a result, lost, or interrupted. | `suture.model` |
+| `pkg/mdview/` | `suture.mdview` | Draws Markdown into a `ui.View`: headings, lists, inline styles, links, code blocks with colors. An option makes a single line break a new line. The caller gives a rule for links, and a link that the rule refuses draws as plain text. | none of ours |
+| `pkg/turns/` | `suture.turns` | The thread and turn rules, ported from T3 Code: what a send, a stop, a queue command, an approval answer and an agent event do in each thread state. Pure. | `suture.model` |
+| `pkg/store/` | `suture.store` | Saves and loads threads with their turn state, and the settings: theme, selection, provider, projects, terminal height and the delivery choice. | `suture.model` |
+| `pkg/gitx/` | `suture.gitx` | Git worktrees for threads, the checked out commit, the diff of a folder against a base commit, and unified diff text parsed into hunks and lines. | none of ours |
 | `pkg/diffview/` | `suture.diffview` | Draws a parsed diff into a `ui.View`. | `suture.gitx` |
 | `pkg/termview/` | `suture.termview` | A terminal panel on `pkg/pty`, `pkg/vt` and `pkg/ui/terminal`. | none of ours |
 
@@ -22,23 +22,58 @@ Dependencies point down the table only. The packages under `pkg/` know nothing a
 
 ## The event contract
 
-`pkg/model/model.blood` is the contract between the drivers and the window. A driver never touches a `Thread`. It produces `AgentEvent` values, and the window passes each one to `Thread.apply`.
+`pkg/model/model.blood` is the contract between the drivers and the window. A driver never touches a `Thread`. It produces `AgentEvent` values. The window gives each one to the turn rules, and only the rules call `Thread.push_user`, `Thread.apply` and `Thread.answer_approval`.
 
 One turn looks like this:
 
-1. The user sends a prompt. The window calls `Thread.push_user`, then asks the driver to start a turn.
-2. The driver starts the CLI, or writes to its stdin, and returns the file descriptor of the CLI's stdout.
-3. The window registers that descriptor with `Shell.fd(fd, msg)`.
+1. The user sends a prompt. The window gives `Input.Send` to `suture.turns.step`.
+2. The rules add the prompt to the transcript and return the effect `StartTurn`. The window starts a driver with the folder of the thread.
+3. The driver starts the CLI and gives the file descriptor to watch. The window registers it with `Shell.fd(fd, msg)`.
 4. When the descriptor has data, the loop delivers `msg`. The window asks the driver to read what is ready. The driver returns zero or more `AgentEvent` values, and holds any partial line until the rest arrives.
-5. The window applies each event and redraws.
-6. `ApprovalRequested` stops the turn until the user answers. The window passes the answer to the driver, which writes it to the CLI.
-7. `TurnCompleted` or `Failed` ends the turn.
+5. The window gives each event to the rules as `Input.Agent`, runs the effects and redraws.
+6. `ApprovalRequested` stops the turn until the user answers. The window gives `Input.AnswerApproval` to the rules, and the effect `Answer` writes the answer to the CLI.
+7. `TurnCompleted` or `Failed` ends the turn. The rules return `CloseDriver`, and `StartTurn` for the next prompt of the queue when one waits.
 
 ## The turn rules
 
-`pkg/turns` decides, and the window acts. The window gives it a thread and a command (send, stop, answer an approval) or an agent event. It returns the changed thread and a list of effects, for example "start a turn with this prompt", "write this answer", "interrupt", "close the driver" and "save the thread". The window runs each effect with the driver and the store. The rules never touch a process, a file or the clock.
+`pkg/turns` decides, and the window acts. `app/rules.blood` is the one place that calls the rules. `App.feed` gives `step` a thread and one input, and runs the effects in order before the next input:
 
-These rules are a port of the thread and turn logic of T3 Code, with T3 Code's own test cases as the check.
+| Effect | What the window does |
+|---|---|
+| `StartTurn` | Starts a driver. A driver that does not start gives `Input.StartFailed`. |
+| `Answer` | Calls `answer` of the driver. A false result gives `Input.AnswerNotDelivered`. |
+| `Interrupt` | Calls `interrupt` of the driver, and starts a timer of `STOP_CONFIRM_MS` (2 seconds). When the timer ends and the same driver still has that interrupt, the window gives `Input.StopUnconfirmed`. |
+| `CloseDriver` | Stops watching the descriptor and closes the driver. |
+| `SaveThread` | Saves the thread with its turn state. |
+| `Refused` | Shows the text of the refusal in one line above the composer, for 8 seconds. |
+
+The rules never touch a process, a file or the clock. These rules are a port of the thread and turn logic of T3 Code, with T3 Code's own test cases as the check. `pkg/turns/RULES.md` has each rule and each place where Suture differs.
+
+What the window adds around the rules:
+
+- After a load, the window calls `recover` for each thread. A turn that was in progress when the app stopped shows as cancelled, and its queue is held.
+- When the app ends, the window saves each thread that has a turn in progress, as it is, and closes the drivers. It gives the rules no input, so the next start cancels those turns through `recover`.
+- A driver that lost its process (`Driver.end()` is `.Lost`) gives `Input.DriverEnded` in place of its last `Failed` event.
+- The first prompt of a thread makes its worktree when the user asked for one, and records the project folder and the base commit of the thread.
+- A delete of a thread gives `Input.Close`, then removes the worktree that the app made for it. Git refuses a worktree with changes. The worktree then stays, and one line tells the user.
+
+## The queue and the delivery choice
+
+A prompt that the user sends while a turn runs has one of two deliveries, as in T3 Code. It steers the turn, or it waits in the queue. The default is to steer, and the composer has a switch for it while a turn runs. The settings keep the choice.
+
+| Key or click | What it does |
+|---|---|
+| Enter, or a click on the round button | Sends with the default delivery. |
+| Cmd+Enter, or a click with Cmd down | Sends with the other delivery. The symbol of the button shows which one. |
+| Cmd+Shift+Enter, or Ctrl+Enter | "Send now" for the first queued prompt. |
+| Option+Up | Edits the last queued prompt in the composer. |
+| Escape | Ends the edit of a queued prompt. With an empty composer, it stops the turn. A second Escape during the stop is the force stop. |
+
+Suture's drivers cannot put a message into a turn that runs. So a steer stops the turn and starts it again with the message, in the same session (rule S5). The reply of the stopped turn gets the line "Stopped to send a new message".
+
+The queue is at the end of the message list, above the composer. Each waiting prompt is a bubble with a dashed edge. Under it are its controls: move up, move down, "Send now", edit and remove. A held prompt has the mark "Held". A queue with more than three prompts shows two and a button for the rest. While the queue of a free thread is held and the composer is empty, the round button releases the queue.
+
+The end of the message list shows how the last turn ended, from `thread.turn.outcome`: stopped by the user, force stopped, failed with its text, or cancelled by a restart of the app. The header and the sidebar show a stop that is in progress.
 
 ## The driver interface
 
@@ -48,14 +83,23 @@ A driver is a value that the window owns, one for each running thread. Every dri
 - `fd()` gives the descriptor to watch.
 - `drain()` reads what is ready without blocking and returns the events.
 - `answer(request_id, allow)` answers an approval request.
-- `interrupt()` stops the current turn.
+- `interrupt()` asks the current turn to stop. The CLI gets a stop signal. The turn ends when the output of the CLI ends, and it gives no other event before that.
+- `end()` says how the turn ended: with a result of the CLI, lost (the process ended with no result), or interrupted.
 - `close()` ends the child process and releases the descriptors.
 
 A second implementation, the fake driver, replays a recorded stream from a file with no child process. The window uses it for tests, screenshots and demo mode.
 
 ## Panels
 
-The window draws replies with `suture.mdview`, one `Document` for each text part. A document that is out of view draws as an empty box of its known height. Each thread has its own terminal from `suture.termview`, which starts the first time the user shows the panel for that thread. The Changes panel shows the diff of the thread's folder with `suture.diffview`.
+The window draws replies with `suture.mdview`, one `Document` for each text part. A document that is out of view draws as an empty box of its known height. A user message keeps each line that the user typed. A link that is no `http` or `https` address draws as plain text.
+
+Each thread has its own terminal from `suture.termview`, which starts the first time the user shows the panel for that thread.
+
+The Changes panel shows the diff of the thread's folder with `suture.diffview`. The diff is against the base commit of the thread: the commit that the folder had before the first prompt. So a commit that the agent makes still shows.
+
+Git needs about 150 ms for one diff, in six processes, and that is too long for the window loop. So the window starts itself a second time with `--diff-of DIR --base REV --out FILE --detach`. That process reads the diff and writes the result to FILE. A timer of 8 ms looks for the file, and the panel shows the result when it is there. With a diff of 5,000 lines, the longest stop of the loop is about 10 ms. Before this change it was about 175 ms. A run that does not know its own program, for example a test, reads the diff on the loop.
+
+All other git calls and the store run on the loop. Each of them is one or two short processes or one file.
 
 ## Look
 

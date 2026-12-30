@@ -1,0 +1,304 @@
+/// The window side of the turn rules. Each action of the user and each event of a driver
+/// becomes an `Input` for `suture.turns.step`, and `App.feed` runs the effects that come
+/// back: it starts and closes drivers, writes answers, saves the thread and shows a refusal.
+/// No other code of the window changes the turn of a thread.
+namespace suture
+
+/// One line that the window shows above the composer, for example why a command did nothing.
+@derive(Eq, Show)
+pub struct Notice {
+    /// The thread that the line is for. Zero shows it for each thread.
+    pub thread: u64
+    pub text: str
+    /// The number of the line among all that the app showed. Its timer carries it.
+    pub n: u64
+}
+
+/// Time that a notice stays.
+pub const NOTICE_MS: i64 = 8000
+
+/// A queued prompt that the user edits in the composer.
+@derive(Eq, Show)
+pub struct QueueEdit {
+    pub thread: u64
+    /// The id of the queued prompt.
+    pub id: u64
+    /// What the composer held before the edit. It comes back after the edit.
+    pub draft: Composer
+}
+
+/// What one input did, as far as the window must know.
+@derive(Copy, Eq, Show)
+pub struct Fed {
+    /// The rules refused the input, and the user sees why.
+    pub refused: bool = false
+    /// A driver was closed: a turn ended.
+    pub closed: bool = false
+    /// A turn started.
+    pub started: bool = false
+}
+
+/// Shows `text` above the composer of the thread with the id `thread` for a short time.
+pub fn App.tell(mut app: App, thread: u64, text: str, mut cmds: ui.Cmds<Msg>) {
+    app.notices += 1
+    app.notice = .Some(Notice { thread, text: text.clone(), n: app.notices })
+    cmds.after(std.time.millis(NOTICE_MS), Msg.NoticeDone { n: app.notices })
+}
+
+/// The notice for the selected thread.
+pub fn App.notice_now(app: App) -> Option<str> {
+    let .Some(n) = app.notice else { return .None }
+    if n.thread == 0 { return .Some(n.text.clone()) }
+    if app.has_thread() && app.threads[app.selected].id == n.thread { return .Some(n.text.clone()) }
+    .None
+}
+
+/// Gives one input for the thread at `i` to the turn rules and runs the effects in order,
+/// before the next input. A driver that does not start, and an answer that the driver does
+/// not take, go back to the rules as the next input.
+pub fn App.feed(mut app: App, i: u64, move input: suture.turns.Input, mut cmds: ui.Cmds<Msg>) -> Fed
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let out = Fed {}
+    if i >= app.threads.len() { return out }
+    let id = app.threads[i].id
+    let work: Vec<suture.turns.Input> = [input]
+    while work.len() > 0 {
+        let .Some(next) = work.try_remove(0) else { break }
+        let effects = suture.turns.step(mut app.threads[i], move next)
+        for effect in move effects {
+            match move effect {
+                .StartTurn { provider, model, session_id, prompt } => {
+                    out.started = true
+                    let cwd = app.threads[i].cwd.clone()
+                    if app.turns.open(id, cwd, provider, model, session_id, prompt) is .Some(message) {
+                        work.push(.StartFailed { message })
+                    }
+                }
+                .Answer { request_id, allow } => {
+                    if !app.turns.answer(id, request_id, allow) {
+                        work.push(.AnswerNotDelivered { request_id: request_id.clone() })
+                    }
+                }
+                .Interrupt => {
+                    let stop = app.turns.interrupt(id)
+                    cmds.after(std.time.millis(suture.turns.STOP_CONFIRM_MS.to_i64()), Msg.StopCheck { thread: id, stop })
+                }
+                .CloseDriver => {
+                    out.closed = true
+                    app.turns.close(id)
+                }
+                .SaveThread => app.save_thread(i)
+                .Refused { refusal } => {
+                    out.refused = true
+                    app.tell(id, refusal.text(), mut cmds)
+                }
+            }
+        }
+    }
+    // A queued prompt that started or left the queue is no longer the subject of an edit.
+    // The composer keeps the text, as a draft.
+    if app.queue_edit is .Some(edit) {
+        if edit.thread == id && app.threads[i].turn.find(edit.id) is .None { app.queue_edit = .None }
+    }
+    if out.closed && app.changes.open && app.selected == i { app.load_changes() }
+    out
+}
+
+/// Brings each thread back after a load: a turn that was in progress when the app stopped
+/// is cancelled, and the queue is held.
+pub fn App.recover_all(mut app: App) needs { std.sys.Fs } {
+    for i in 0..app.threads.len() {
+        for effect in suture.turns.recover(mut app.threads[i]) {
+            // `recover` starts no turn and holds no driver, so it gives only this effect.
+            if effect is .SaveThread { app.save_thread(i) }
+        }
+    }
+}
+
+/// True when Enter steers the turn of the thread at `i`, and false when it queues the
+/// prompt. T3 Code: `followUpBehavior`, and a send while an approval request is open steers.
+pub fn App.steers(app: App, i: u64) -> bool {
+    app.follow_up_steer || app.threads[i].approval is .Some(_)
+}
+
+/// How a prompt reaches the thread at `i`. `alternate` is true for Cmd+Enter and Cmd+click,
+/// which give the delivery that is not the default. T3 Code: `resolveComposerDispatchMode`.
+pub fn App.delivery(app: App, i: u64, alternate: bool) -> suture.turns.Delivery {
+    if app.threads[i].turn.run is .Idle { return .Auto }
+    if app.steers(i) != alternate { .Steer } else { .Queue }
+}
+
+/// Before the first prompt of the thread at `i`: makes its worktree when the user asked for
+/// one, and records its project folder and the commit that its changes start from. Returns
+/// false when the worktree could not be made. The user then sees why, and the draft stays.
+priv fn App.prepare_folder(mut app: App, i: u64, mut cmds: ui.Cmds<Msg>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let id = app.threads[i].id
+    if app.worktree_for == .Some(id) {
+        if app.make_worktree(i) is .Some(message) {
+            // The choice stays on, so the next send tries again.
+            app.tell(id, message, mut cmds)
+            return false
+        }
+        app.worktree_for = .None
+    }
+    let cwd = app.threads[i].cwd.clone()
+    app.know(cwd)
+    app.threads[i].project = app.project_of(cwd)
+    app.threads[i].base_commit = if app.turns.mode is .Canned {
+        ""
+    } else {
+        // A folder that is no repository, and a repository with no commit, have no base.
+        suture.gitx.head_commit(cwd) ?? ""
+    }
+    true
+}
+
+/// Sends the composer text as a prompt of the selected thread. While the composer edits a
+/// queued prompt, it saves that prompt.
+pub fn App.send(mut app: App, alternate: bool, mut cmds: ui.Cmds<Msg>)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !app.has_thread() || app.composer.is_blank() { return }
+    let i = app.selected
+    let id = app.threads[i].id
+    let text = app.composer.text.trim()
+    if app.queue_edit is .Some(edit) {
+        if edit.thread == id {
+            let fed = app.feed(i, .EditQueued { id: edit.id, text }, mut cmds)
+            // A refused edit stays in the composer.
+            if !fed.refused { app.end_queue_edit() }
+            app.rev += 1
+            return
+        }
+    }
+    if app.threads[i].cwd.is_empty() && !(app.turns.mode is .Canned) {
+        // An agent needs a folder. The draft stays until the user picks one.
+        app.pick_request = true
+        return
+    }
+    if app.threads[i].messages.is_empty() && app.threads[i].turn.run is .Idle {
+        if !app.prepare_folder(i, mut cmds) { return }
+    }
+    let delivery = app.delivery(i, alternate)
+    let fed = app.feed(i, .Send { text, delivery }, mut cmds)
+    // A refused prompt stays in the composer.
+    if fed.refused { return }
+    app.composer.apply(.Clear)
+    app.follow = true
+    app.rev += 1
+}
+
+/// Gives an input of the user for the selected thread to the rules.
+pub fn App.act(mut app: App, move input: suture.turns.Input, mut cmds: ui.Cmds<Msg>) -> Fed
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !app.has_thread() { return Fed {} }
+    let fed = app.feed(app.selected, move input, mut cmds)
+    app.rev += 1
+    fed
+}
+
+/// Reads what the driver of the thread with the id `thread` has ready and gives each
+/// event to the rules. A driver that lost its process gives `DriverEnded`.
+pub fn App.wake(mut app: App, thread: u64, mut cmds: ui.Cmds<Msg>)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let .Some(i) = thread_index(app.threads, thread) else {
+        // No thread owns this driver.
+        app.turns.close(thread)
+        return
+    }
+    let drained = app.turns.drain(thread)
+    let changed = !drained.events.is_empty() || drained.lost
+    for event in move drained.events {
+        let _ = app.feed(i, .Agent { event }, mut cmds)
+    }
+    if drained.lost { let _ = app.feed(i, .DriverEnded, mut cmds) }
+    if changed { app.rev += 1 }
+}
+
+/// One step of the timer of the canned turns.
+pub fn App.tick(mut app: App, mut cmds: ui.Cmds<Msg>)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let events = app.turns.tick()
+    if events.is_empty() { return }
+    for e in move events {
+        let CannedEvent { thread, event } = move e
+        if thread_index(app.threads, thread) is .Some(i) {
+            let _ = app.feed(i, .Agent { event }, mut cmds)
+        } else {
+            app.turns.close(thread)
+        }
+    }
+    app.rev += 1
+}
+
+/// "Send now" on the queued prompt `id` of the selected thread. A free thread starts the
+/// prompt, and a thread with a turn steers the turn with it. T3 Code: `sendQueuedMessage`
+/// in `QueuedRunsControl.tsx`.
+pub fn App.queue_send(mut app: App, id: u64, mut cmds: ui.Cmds<Msg>)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !app.has_thread() { return }
+    let free = app.threads[app.selected].turn.run is .Idle
+    let fed = app.act(if free { .StartQueued { id } } else { .PromoteQueued { id } }, mut cmds)
+    if !fed.refused { app.follow = true }
+}
+
+/// True when the queued prompt at `index` of `thread` shows "Send now". T3 Code: `canSendRun`.
+/// After Stop, a prompt cannot steer, and only a command can still move to the front.
+pub fn can_send_now(thread: suture.model.Thread, index: u64) -> bool {
+    if index >= thread.turn.queue.len() { return false }
+    match thread.turn.run {
+        .Stopping { reason: _ } => suture.turns.is_slash_command(thread.turn.queue[index].text)
+        _ => true
+    }
+}
+
+/// Moves the queued prompt `id` of the selected thread one place up or down. T3 Code:
+/// `queuedRunMoves` gives the prompt that the moved one goes in front of.
+pub fn App.queue_move(mut app: App, id: u64, up: bool, mut cmds: ui.Cmds<Msg>)
+    needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !app.has_thread() { return }
+    let queue = app.threads[app.selected].turn.queue
+    let .Some(at) = app.threads[app.selected].turn.find(id) else { return }
+    let before: Option<u64> = if up {
+        if at == 0 { return }
+        .Some(queue[at - 1].id)
+    } else {
+        if at + 1 >= queue.len() { return }
+        if at + 2 < queue.len() { .Some(queue[at + 2].id) } else { .None }
+    }
+    let _ = app.act(.MoveQueued { id, before }, mut cmds)
+}
+
+/// Puts the queued prompt `id` of the selected thread in the composer for an edit. The
+/// draft that the composer held comes back after the edit.
+pub fn App.begin_queue_edit(mut app: App, id: u64, mut cmds: ui.Cmds<Msg>) {
+    if !app.has_thread() || app.queue_edit is .Some(_) { return }
+    let t = app.selected
+    let .Some(at) = app.threads[t].turn.find(id) else { return }
+    let text = app.threads[t].turn.queue[at].text.clone()
+    let draft = std.mem.replace(mut app.composer, Composer { caret: text.len(), text })
+    app.queue_edit = .Some(QueueEdit { thread: app.threads[t].id, id, draft })
+    // The prompt can be below the first rows of a long queue.
+    app.queue_all = true
+    cmds.focus(composer_id())
+}
+
+/// Ends the edit of a queued prompt and gives the composer its draft back.
+pub fn App.end_queue_edit(mut app: App) {
+    if std.mem.take(mut app.queue_edit) is .Some(edit) { app.composer = edit.draft }
+}
+
+/// The id of the queued prompt that the composer edits, when it is one of the thread at `i`.
+pub fn App.editing(app: App, i: u64) -> Option<u64> {
+    let .Some(edit) = app.queue_edit else { return .None }
+    if i < app.threads.len() && app.threads[i].id == edit.thread { return .Some(edit.id) }
+    .None
+}
+
+/// Saves the threads that have a turn in progress, as they are. Call it before the app
+/// ends. The next start finds these turns and cancels them (rule V1).
+pub fn App.park(mut app: App) needs { std.sys.Fs } {
+    for i in 0..app.threads.len() {
+        if app.threads[i].turn.has_driver() { app.save_thread(i) }
+    }
+}

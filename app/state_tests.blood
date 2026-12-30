@@ -19,6 +19,14 @@ priv fn run_until_pause(mut app: App) needs { suture.agent.Native, std.sys.Env, 
     }
 }
 
+/// Runs the demo timer until the selected thread has no turn.
+priv fn run_until_free(mut app: App) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    for _ in 0..4000u64 {
+        if !app.busy() { return }
+        send(mut app, .Tick)
+    }
+}
+
 priv fn tool_status(t: suture.model.Thread, name: str) -> Option<suture.model.ToolStatus> {
     let found: Option<suture.model.ToolStatus> = .None
     for m in t.messages {
@@ -59,7 +67,11 @@ test "send adds the prompt, names the thread, clears the composer and starts a t
         assert t.messages.len() == 1
         assert t.messages[0].role == .User
         assert t.messages[0].parts[0] == suture.model.Part.Text { md: "Make the rows smaller\nand keep the icons" }
-        assert t.title == "Make the rows smaller"
+        // The rules name the thread with the first 50 characters of the prompt (rule S2),
+        // and the window shows the name on one line.
+        assert t.title == "Make the rows smaller\nand keep the icons"
+        assert one_line(t.title) == "Make the rows smaller and keep the icons"
+        assert t.turn.run is .Running
         assert t.status == .Running
         assert app.composer.text == ""
         assert app.composer.caret == 0
@@ -69,22 +81,14 @@ test "send adds the prompt, names the thread, clears the composer and starts a t
     }
 }
 
-test "send does nothing for a blank composer and while a turn runs" {
+test "send does nothing for a blank composer" {
     provide { std.sys.Host, suture.agent.Native } {
         let app = new_app()
         type_text(mut app, "   \n ")
         send(mut app, .Send)
         assert app.threads[0].messages.is_empty()
         assert app.composer.text == "   \n "
-
-        send(mut app, .Edit { op: .Clear })
-        type_text(mut app, "first")
-        send(mut app, .Send)
-        type_text(mut app, "second")
-        send(mut app, .Send)
-        assert app.threads[0].messages.len() == 1
-        assert app.composer.text == "second"
-        assert app.turns.count() == 1
+        assert !app.busy()
     }
 }
 
@@ -94,6 +98,7 @@ test "the second prompt keeps the title of the thread" {
         type_text(mut app, "first prompt")
         send(mut app, .Send)
         send(mut app, .Stop)
+        run_until_free(mut app)
         type_text(mut app, "second prompt")
         send(mut app, .Send)
         assert app.threads[0].title == "first prompt"
@@ -175,21 +180,42 @@ test "approve and deny do nothing when no request waits" {
     }
 }
 
-test "approve and deny answer a request that no live turn holds" {
+test "approve and deny answer the request of the waiting demo thread" {
     provide { std.sys.Host, suture.agent.Native } {
         let app = start_app(Args { demo: true }, "", "", "")
         send(mut app, .SelectNth { n: 3 })
         assert app.threads[app.selected].status == .WaitingApproval
         send(mut app, .Approve)
         assert app.threads[app.selected].approval is .None
+        // The turn goes on, as a turn of a real agent does after an answer.
+        assert app.threads[app.selected].status == .Running
+        run_until_free(mut app)
         assert app.threads[app.selected].status == .Idle
+        assert app.threads[app.selected].turn.outcome == suture.model.TurnOutcome.Completed
         assert tool_status(app.threads[app.selected], "Edit") == .Some(.Done)
 
         let other = start_app(Args { demo: true }, "", "", "")
         send(mut other, .SelectNth { n: 3 })
         send(mut other, .Deny)
+        run_until_free(mut other)
         assert other.threads[other.selected].status == .Idle
         assert tool_status(other.threads[other.selected], "Edit") == .Some(.Denied)
+    }
+}
+
+test "stop ends the running demo thread, which has a turn that gives no event" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true }, "", "", "")
+        send(mut app, .SelectNth { n: 2 })
+        assert app.busy()
+        // The timer has no work for this turn until it stops.
+        assert !app.turns.streaming()
+        send(mut app, .Stop)
+        assert app.stopping()
+        assert app.turns.streaming()
+        run_until_free(mut app)
+        assert app.threads[app.selected].turn.outcome == suture.model.TurnOutcome.Interrupted { reason: "Stopped by user" }
+        assert tool_status(app.threads[app.selected], "Read") == .Some(.Interrupted)
     }
 }
 
@@ -205,8 +231,14 @@ test "stop ends the turn and fails the tool that did not finish" {
         }
         assert tool_status(app.threads[0], "Read") == .Some(.Running)
         send(mut app, .Stop)
+        // A stop is in progress until the turn ends (rule T1).
+        assert app.stopping()
+        assert app.busy()
+        run_until_free(mut app)
         assert app.threads[0].status == .Idle
-        assert tool_status(app.threads[0], "Read") == .Some(.Failed)
+        assert app.threads[0].error == ""
+        assert app.threads[0].turn.outcome == suture.model.TurnOutcome.Interrupted { reason: "Stopped by user" }
+        assert tool_status(app.threads[0], "Read") == .Some(.Interrupted)
         assert app.turns.count() == 0
         assert !app.busy()
         // More ticks change nothing.
@@ -223,9 +255,11 @@ test "stop while the approval waits clears the request" {
         send(mut app, .Send)
         run_until_pause(mut app)
         send(mut app, .Stop)
+        // The request is cancelled when the Stop is accepted.
         assert app.threads[0].approval is .None
+        run_until_free(mut app)
         assert app.threads[0].status == .Idle
-        assert tool_status(app.threads[0], "Edit") == .Some(.Failed)
+        assert tool_status(app.threads[0], "Edit") == .Some(.Interrupted)
     }
 }
 
@@ -338,7 +372,12 @@ test "the provider picker changes the thread and the next new thread" {
         send(mut app, .PickProvider { provider: .Codex })
         assert app.threads[0].provider == .Codex
         assert app.threads[0].model == ""
+        // The session of Claude is kept for a switch back (rule P2).
         assert app.threads[0].session_id == ""
+        assert app.threads[0].turn.parked_session == "s1"
+        send(mut app, .PickProvider { provider: .Claude })
+        assert app.threads[0].session_id == "s1"
+        send(mut app, .PickProvider { provider: .Codex })
         send(mut app, .NewThread)
         assert app.threads[1].provider == .Codex
     }
@@ -351,7 +390,10 @@ test "the provider of a thread does not change while its turn runs" {
         send(mut app, .Send)
         send(mut app, .PickProvider { provider: .Codex })
         assert app.threads[0].provider == .Claude
-        assert app.provider == .Codex
+        // The rules refuse the switch, the user sees why, and the next new thread keeps
+        // the provider too (rule P3).
+        assert app.provider == .Claude
+        assert app.notice_now() == .Some("Thread 1 has an active turn. Wait for it to finish, then retry the provider selection change.")
     }
 }
 

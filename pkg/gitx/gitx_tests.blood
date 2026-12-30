@@ -158,3 +158,27 @@ test "base diff includes commits, staged, unstaged and untracked files without c
         }
     }
 }
+
+test "the head commit is the id of the checked out commit, and a new repository has none" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("project")?
+        init_repo(root)?
+        let first = head_commit(root)?
+        assert first.len() == 40
+        assert first == list_worktrees(root)?[0].head
+        // A commit moves the head, and the diff against the old one still shows the change.
+        std.sys.write_text("$root/edit", "keep\nnew\n")?
+        let _ = git(root, ["add", "--", "."])?
+        let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test.invalid", "commit", "--no-gpg-sign", "-qm", "next"])?
+        assert head_commit(root)? != first
+        assert worktree_diff(root, "HEAD")? == ""
+        assert worktree_diff(root, first)?.contains("+new")
+        let empty = tmp.join("empty")?
+        std.sys.Fs.make_dir_all(empty)?
+        let _ = git(empty, ["init", "-q", "-b", "main"])?
+        assert (try head_commit(empty)) is .Err(_)
+        assert (try head_commit(tmp.path())) is .Err(_)
+    }
+}

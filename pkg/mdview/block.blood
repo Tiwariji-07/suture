@@ -90,10 +90,12 @@ pub struct Block {
     /// True when the parse changed the end of the text to finish an open construct. Such a
     /// block is parsed again with the next text.
     priv provisional: bool
+    /// True after the caller's rule for links ran for this block.
+    priv filtered: bool
 }
 
 fn Block.new(src_start: u64) -> Block {
-    Block { nodes: [], spans: [], cells: [], aligns: [], text: "", raw: [], links: [], src_start, src_end: src_start, laid: BlockLayout.empty(), prev: [], provisional: false }
+    Block { nodes: [], spans: [], cells: [], aligns: [], text: "", raw: [], links: [], src_start, src_end: src_start, laid: BlockLayout.empty(), prev: [], provisional: false, filtered: false }
 }
 
 /// The nodes of the block.
@@ -268,12 +270,36 @@ priv fn push_span(mut b: Block, first: u64, start: u64, flags: u8, link: u32) {
     b.spans.push(Span { start: start.to_u32(), end: end.to_u32(), flags, link })
 }
 
+/// How a document reads its text. The default is GitHub Flavored Markdown as it is.
+@derive(Copy)
+pub struct Options {
+    /// A single line break in a paragraph starts a new line, as in a chat message that the
+    /// user typed. Without it, such a line break is a space. Code blocks keep their lines in
+    /// each case.
+    pub hard_breaks: bool = false
+}
+
 priv fn push_link(mut b: Block, dest: [u8], prefix: str) -> u32 {
     let start = b.raw.len()
     b.raw.push_bytes(prefix)
     push_clean(mut b.raw, dest, false)
     b.links.push((start.to_u32(), b.raw.len().to_u32()))
     (b.links.len() - 1).to_u32()
+}
+
+/// Applies the caller's rule for links to the block, one time: `permit` gets the target of
+/// each link as a click gives it, and a false result makes the link plain text. It has no
+/// color of a link and takes no click. A target that the parser calls unsafe is plain text
+/// before this function runs.
+fn Block.filter_links(mut b: Block, permit: |str| -> bool) {
+    if b.filtered { return }
+    b.filtered = true
+    for ix in 0..b.links.len() {
+        if permit(std.text.from_utf8_lossy(b.link(ix.to_u32()))) { continue }
+        for k in 0..b.spans.len() {
+            if b.spans[k].link.to_u64() == ix { b.spans[k].link = NO_LINK }
+        }
+    }
 }
 
 /// The open styles while inline events arrive.
@@ -284,6 +310,7 @@ priv struct InlineState {
     strike: u32 = 0
     link: u32 = NO_LINK
     first: u64 = 0
+    options: Options = Options {}
 }
 
 priv fn inline_event(mut b: Block, mut st: InlineState, ev: md.Inline) {
@@ -327,9 +354,13 @@ priv fn inline_event(mut b: Block, mut st: InlineState, ev: md.Inline) {
         .EndLink | .EndImage => st.link = NO_LINK
         .Break { kind } => match kind {
             .Soft => {
-                let start = b.raw.len()
-                b.raw.push(' ')
-                push_span(mut b, st.first, start, flags, st.link)
+                if st.options.hard_breaks {
+                    push_span(mut b, st.first, b.raw.len(), BREAK, NO_LINK)
+                } else {
+                    let start = b.raw.len()
+                    b.raw.push(' ')
+                    push_span(mut b, st.first, start, flags, st.link)
+                }
             }
             .Hard => push_span(mut b, st.first, b.raw.len(), BREAK, NO_LINK)
         }
@@ -338,9 +369,9 @@ priv fn inline_event(mut b: Block, mut st: InlineState, ev: md.Inline) {
 
 /// Parses inline Markdown in `bytes` and adds its spans to `b`. Returns the first span and
 /// the span count.
-priv fn inline_into(mut b: Block, mut inlines: md.Inlines, bytes: [u8], cell: bool) -> (u32, u32) {
+priv fn inline_into(mut b: Block, mut inlines: md.Inlines, bytes: [u8], cell: bool, options: Options) -> (u32, u32) {
     let first = b.spans.len()
-    let st = InlineState { first }
+    let st = InlineState { first, options }
     if cell {
         inlines.parse_cell(bytes) { ev => inline_event(mut b, mut st, ev) }
     } else {
@@ -383,14 +414,14 @@ priv fn align_of(a: md.Align) -> Align {
     }
 }
 
-priv fn table_into(mut bld: Builder, mut inlines: md.Inlines, table: [u8], heads: [md.TableColumn], body: u64) {
+priv fn table_into(mut bld: Builder, mut inlines: md.Inlines, table: [u8], heads: [md.TableColumn], body: u64, options: Options) {
     let cols = std.num.min(heads.len(), MAX_COLUMNS)
     if cols == 0 { return }
     let cells = bld.cur.cells.len()
     let aligns = bld.cur.aligns.len()
     for i in 0..cols {
         bld.cur.aligns.push(align_of(heads[i].align))
-        let cell = inline_into(mut bld.cur, mut inlines, heads[i].cell.slice(table), true)
+        let cell = inline_into(mut bld.cur, mut inlines, heads[i].cell.slice(table), true, options)
         bld.cur.cells.push(cell)
     }
     let rows: u64 = 1
@@ -401,7 +432,7 @@ priv fn table_into(mut bld: Builder, mut inlines: md.Inlines, table: [u8], heads
         md.split_table_row(line, mut bld.row)
         for i in 0..cols {
             if i < bld.row.len() {
-                let cell = inline_into(mut bld.cur, mut inlines, bld.row[i].slice(line), true)
+                let cell = inline_into(mut bld.cur, mut inlines, bld.row[i].slice(line), true, options)
                 bld.cur.cells.push(cell)
             } else {
                 bld.cur.cells.push((bld.cur.spans.len().to_u32(), 0))
@@ -423,7 +454,7 @@ priv fn language_of(info: [u8]) -> [u8] {
     info[s..std.num.min(e, s + 32)]
 }
 
-priv fn convert(mut bld: Builder, batch: md.Batch, mut inlines: md.Inlines) {
+priv fn convert(mut bld: Builder, batch: md.Batch, mut inlines: md.Inlines, options: Options) {
     let events = batch.events
     for i in 0..events.len() {
         bld.begin(batch.sources[i])
@@ -450,11 +481,11 @@ priv fn convert(mut bld: Builder, batch: md.Batch, mut inlines: md.Inlines) {
                 for _ in 0..std.num.min(count, bld.open.len()) { bld.pop(K_LIST) }
             }
             .Heading { level, text } => {
-                let r = inline_into(mut bld.cur, mut inlines, text.slice(batch.text), false)
+                let r = inline_into(mut bld.cur, mut inlines, text.slice(batch.text), false, options)
                 bld.cur.nodes.push(.Heading { level: std.num.clamp(level, 1, 6).to_u8(), first: r.0, count: r.1 })
             }
             .Para { text, .. } => {
-                let r = inline_into(mut bld.cur, mut inlines, text.slice(batch.text), false)
+                let r = inline_into(mut bld.cur, mut inlines, text.slice(batch.text), false, options)
                 bld.cur.nodes.push(.Para { first: r.0, count: r.1, tight: md.is_tight_para(events, i) })
             }
             .Raw { text } => {
@@ -473,7 +504,7 @@ priv fn convert(mut bld: Builder, batch: md.Batch, mut inlines: md.Inlines) {
             }
             .Table { text, layout } => {
                 if layout.start <= layout.end && layout.end <= batch.columns.len() {
-                    table_into(mut bld, mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body)
+                    table_into(mut bld, mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, options)
                 }
             }
         }
@@ -484,10 +515,15 @@ priv fn convert(mut bld: Builder, batch: md.Batch, mut inlines: md.Inlines) {
 /// Parses `text` as GitHub Flavored Markdown into top-level blocks. `base` is the offset of
 /// `text` in the document source. A block text of more than 4 GiB is cut.
 pub fn parse_blocks(mut stream: md.EventStream, text: str, base: u64) -> Vec<Block> {
+    parse_blocks_with(mut stream, text, base, Options {})
+}
+
+/// `parse_blocks` with the options of the caller.
+pub fn parse_blocks_with(mut stream: md.EventStream, text: str, base: u64, options: Options) -> Vec<Block> {
     let bld = Builder.new(base)
     stream.reset()
-    stream.feed(text) { batch, mut inlines => convert(mut bld, batch, mut inlines) }
-    stream.finish { batch, mut inlines => convert(mut bld, batch, mut inlines) }
+    stream.feed(text) { batch, mut inlines => convert(mut bld, batch, mut inlines, options) }
+    stream.finish { batch, mut inlines => convert(mut bld, batch, mut inlines, options) }
     Builder.into_blocks(move bld)
 }
 

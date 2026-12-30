@@ -155,16 +155,22 @@ test "stop interrupts the driver while the approval waits" {
         pump(mut app, 1)
         assert app.threads[0].status == .WaitingApproval
         act(mut app, .Stop)
+        // The request is cancelled now, and the stop is in progress until the driver
+        // reports the end of the turn (rules T1 and T2).
+        assert app.threads[0].approval is .None
+        assert app.stopping()
+        assert app.turns.count() == 1
+        pump(mut app, 1)
         let t = app.threads[0]
         assert t.status == .Idle
-        assert t.approval is .None
-        // A stop is no failure. The thread keeps a note, and the open tool does not spin.
-        assert t.error == STOPPED_NOTE
+        // A stop is no failure: the thread has no error, and the open tool does not spin.
+        assert t.error == ""
+        assert t.turn.outcome == suture.model.TurnOutcome.Interrupted { reason: "Stopped by user" }
         let .Some(edit) = tool_of(t, "Edit") else { assert false; return }
-        assert edit.status == .Failed
+        assert edit.status == .Interrupted
         assert app.turns.count() == 0
         assert app.turns.watches().is_empty()
-        // The next prompt starts a new turn and clears the note.
+        // The next prompt starts a new turn.
         app.turns.mode = .Replay { path: TEXT, interval_ms: 0 }
         prompt(mut app, "again")
         assert app.threads[0].error == ""
@@ -182,8 +188,10 @@ test "stop interrupts a turn before its first event" {
         prompt(mut app, "say hello")
         assert app.busy()
         act(mut app, .Stop)
+        pump(mut app, 1)
         assert app.threads[0].status == .Idle
-        assert app.threads[0].error == STOPPED_NOTE
+        assert app.threads[0].error == ""
+        assert app.threads[0].turn.outcome == suture.model.TurnOutcome.Interrupted { reason: "Stopped by user" }
         assert app.threads[0].messages.len() == 1
         assert app.turns.count() == 0
     }
@@ -194,8 +202,10 @@ test "a driver that does not start shows the error in the thread and the app goe
         let app = replay_app("pkg/agent/testdata/no-such-recording.jsonl")
         prompt(mut app, "say hello")
         let t = app.threads[0]
+        // The rules get `StartFailed` and end the turn as failed (rule E3).
         assert t.status == .Failed
-        assert t.error.starts_with("Claude did not start: ")
+        assert t.error.starts_with("The provider could not start this turn: Claude did not start (")
+        assert t.turn.outcome == suture.model.TurnOutcome.Failed { message: t.error.clone() }
         assert t.messages.len() == 1
         assert app.turns.count() == 0
         assert !app.busy()
@@ -215,8 +225,8 @@ test "two threads run at the same time, each with its own driver" {
         let app = replay_app(EDIT)
         prompt(mut app, "first thread")
         app.turns.mode = .Replay { path: CODEX_EDIT, interval_ms: 0 }
-        act(mut app, .PickProvider { provider: .Codex })
         act(mut app, .NewThread)
+        act(mut app, .PickProvider { provider: .Codex })
         prompt(mut app, "second thread")
         assert app.threads[0].provider == .Claude
         assert app.threads[1].provider == .Codex
@@ -293,7 +303,7 @@ test "threads and settings come back after the app starts again" {
         assert app.threads[0].status == .Idle
         let saved = suture.store.load_thread(data, 1)?
         assert saved == app.threads[0]
-        assert saved.title == "say hello"
+        assert saved.title == "say hello\nand more"
         assert saved.session_id == "id-1"
         act(mut app, .NewThread)
         act(mut app, .PickProvider { provider: .Codex })
@@ -359,23 +369,34 @@ test "a file that does not load gives one warning and the app goes on" {
     }
 }
 
-test "a thread that ran when the app closed is idle after the start, with a note" {
+test "a thread that ran when the app closed has a cancelled turn after the start" {
     provide { std.sys.Host, suture.agent.Native } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let data = tmp.join("data")?
         let t = suture.model.Thread.new(1, "cut", .Claude)
-        t.push_user("go")
-        t.apply(.ToolStarted { call: suture.model.ToolCall { id: "a", name: "Bash", title: "ls", status: .Running } })
-        t.apply(.ApprovalRequested { approval: suture.model.Approval { request_id: "r", tool_id: "a", title: "ls" } })
+        let _ = suture.turns.step(mut t, .Send { text: "go", delivery: .Auto })
+        let _ = suture.turns.step(mut t, .Agent { event: .ToolStarted { call: suture.model.ToolCall { id: "a", name: "Bash", title: "ls", status: .Running } } })
+        let _ = suture.turns.step(mut t, .Agent { event: .ApprovalRequested { approval: suture.model.Approval { request_id: "r", tool_id: "a", title: "ls" } } })
+        let _ = suture.turns.step(mut t, .Send { text: "next", delivery: .Queue })
         suture.store.save_thread(data, t)?
+        // `recover` runs for each thread that the store loads (rule V1).
         let app = start_app(Args { replay: .Some(TEXT) }, "/", "/home/me", data)
         assert app.threads[0].status == .Idle
         assert app.threads[0].approval is .None
-        assert app.threads[0].error == CLOSED_NOTE
+        assert app.threads[0].error == ""
+        assert app.threads[0].turn.outcome == suture.model.TurnOutcome.Cancelled { reason: "Cancelled because Suture restarted before the provider work completed." }
         let .Some(call) = tool_of(app.threads[0], "Bash") else { assert false; return }
-        assert call.status == .Failed
+        assert call.status == .Interrupted
         assert !app.busy()
+        assert app.turns.count() == 0
+        // The queue is held, and the file has the recovered thread.
+        assert app.threads[0].turn.queue.len() == 1
+        assert app.threads[0].turn.queue[0].held
+        assert suture.store.load_thread(data, 1)? == app.threads[0]
+        // An answer for the request of the cancelled turn is refused as expired.
+        act(mut app, .Approve)
+        assert app.threads[0].status == .Idle
     }
 }
 
@@ -543,7 +564,7 @@ test "the worktree choice needs a repository and a data folder" {
     }
 }
 
-test "a worktree that git refuses shows the error in the thread and starts no turn" {
+test "a worktree that git refuses shows why, keeps the draft and starts no turn" {
     provide { std.sys.Host, suture.agent.Native } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -556,8 +577,13 @@ test "a worktree that git refuses shows the error in the thread and starts no tu
         assert app.offers_worktree()
         act(mut app, .ToggleWorktree)
         prompt(mut app, "say hello")
-        assert app.threads[0].status == .Failed
-        assert app.threads[0].error.starts_with("Could not make the worktree: ")
+        assert app.threads[0].status == .Idle
+        assert app.threads[0].messages.is_empty()
+        let .Some(line) = app.notice_now() else { assert false; return }
+        assert line.starts_with("Could not make the worktree: ")
+        assert app.composer.text == "say hello"
+        // The choice stays on, so the next send tries again.
+        assert app.worktree_for == .Some(1)
         assert app.threads[0].cwd == repo
         assert app.turns.count() == 0
     }

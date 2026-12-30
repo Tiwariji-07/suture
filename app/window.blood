@@ -24,6 +24,10 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         if !app.term_focused() {
             v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.NewThread)
             v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.ToggleChanges)
+            // T3 Code: `thread.stop` and `thread.steerQueuedMessage` work when the terminal
+            // does not have the keyboard. The composer has the same keys when it has it.
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
+            v.key(ui.KeyIn.Enter, ui.Mods { cmd: true, shift: true }, Msg.QueueSendFirst)
         }
         v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, Msg.ToggleTheme)
         v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, Msg.PickFolder)
@@ -74,6 +78,26 @@ pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
 /// Empty room that takes the free width of a row.
 pub fn fill(mut v: ui.View<Msg>, key: str) {
     v.spacer(key, .Fill, .Fixed(1.0))
+}
+
+/// `text` on one line: each run of spaces and line breaks becomes one space. The rules make
+/// the title of a thread from the first characters of its first prompt, which can hold a
+/// line break. T3 Code shows a title in one line of HTML, which joins the lines in this way.
+pub fn one_line(text: str) -> str {
+    if !text.contains("\n") && !text.contains("\t") && !text.contains("\r") { return text.clone() }
+    let out = ""
+    let gap = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 || b == 32u8 {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push_byte(32u8) }
+        gap = false
+        out.push(text[i..i + 1])
+    }
+    out
 }
 
 /// The name that the interface shows for a provider.

@@ -26,6 +26,10 @@ priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, 
     if timers && app.turns.streaming() {
         sh.every("demo-stream", std.time.millis(TICK_MS), Msg.Tick)
     }
+    // A read of the diff works in another process. The timer looks for its result.
+    if timers && app.changes.waiting() {
+        sh.every("changes-read", std.time.millis(CHANGES_POLL_MS), Msg.ChangesPoll)
+    }
     if timers && quit_after > 0 {
         sh.every("quit-after", std.time.millis(quit_after.to_i64()), Msg.Quit)
     }
@@ -251,7 +255,9 @@ priv fn run_window(mut app: App, a: Args) -> u8
     if a.live_shot is .Some(path) {
         let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.screenshot(path) })
     }
-    // No agent process and no shell stays behind when the window closes.
+    // No agent process and no shell stays behind when the window closes. A turn in progress
+    // is saved as it is, and the next start cancels it (rule V1).
+    app.park()
     app.turns.close_all()
     app.close_terminals()
     0u8
@@ -286,7 +292,6 @@ priv fn run_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args
     if a.wait == 0 { return }
     let started = std.sys.Clock.now()
     let stopped = false
-    let cmds = ui.Cmds.new<Msg>()
     while app.turns.count() > 0 {
         let passed = (std.sys.Clock.now() - started) / 1000000
         if passed >= a.wait {
@@ -295,12 +300,9 @@ priv fn run_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args
         }
         if a.stop_after > 0 && passed >= a.stop_after && !stopped {
             stopped = true
-            on(mut app, .Stop, mut cmds)
+            dispatch(mut r, mut app, .Stop)
         }
-        // The off-screen host has no descriptor watch, so each wake is tried here.
-        for watch in app.turns.watches() {
-            on(mut app, .AgentWake { thread: watch.thread }, mut cmds)
-        }
+        pump_agents(mut r, mut app, a, mut st)
         if a.answer is .Some(allow) {
             if app.has_thread() && app.threads[app.selected].approval is .Some(_) {
                 // One frame with the request on screen, as the user sees it.
@@ -308,13 +310,46 @@ priv fn run_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args
                 if app.threads[app.selected].approval is .Some(request) {
                     std.sys.Stdio.eprintln("suture: approval request \"${request.title}\": ${if allow { "allow" } else { "deny" }}")
                 }
-                on(mut app, if allow { .Approve } else { .Deny }, mut cmds)
+                dispatch(mut r, mut app, if allow { .Approve } else { .Deny })
             }
         }
         std.sys.Clock.sleep(std.time.millis(AGENT_POLL_MS))
     }
     r.invalidate(ui.app.MAIN)
     settle(mut r, mut app, a, mut st, 6)
+}
+
+/// Gives the off-screen window one message, with its commands: a timer that `on` asks for
+/// runs in the loop, as in a real window.
+priv fn dispatch(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move msg: Msg)
+    needs { ui.WindowHost, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let _ = r.send(mut app, ui.app.MAIN, msg, { mut s, move m, mut c => { on(mut s, move m, mut c) } })
+}
+
+/// Off screen, does the work that the loop of a real window does for the agents: it tries
+/// the wake of each driver, because the off-screen host watches no descriptor, and it runs
+/// one turn of the loop, so that the timers of `on` come due.
+priv fn pump_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    for watch in app.turns.watches() {
+        dispatch(mut r, mut app, .AgentWake { thread: watch.thread })
+    }
+    if app.turns.streaming() { dispatch(mut r, mut app, .Tick) }
+    if app.changes.waiting() { dispatch(mut r, mut app, .ChangesPoll) }
+    settle(mut r, mut app, a, mut st, 1)
+}
+
+/// Off screen, waits for a read of the diff that is in progress, for at most ten seconds.
+priv fn finish_changes(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !app.changes.reading() { return }
+    let start = std.sys.Clock.now()
+    while app.changes.reading() && std.sys.Clock.now() - start < 10_000_000_000 {
+        dispatch(mut r, mut app, .ChangesPoll)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    r.invalidate(ui.app.MAIN)
+    settle(mut r, mut app, a, mut st, 4)
 }
 
 /// Time between two looks at the agents while `--wait` runs off screen.
@@ -349,11 +384,15 @@ priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8
         return 2u8
     }
     if a.stress { report_stress(mut r, mut app, a, mut st) }
+    if a.time_changes { report_changes(mut r, mut app, a, mut st) }
     run_agents(mut r, mut app, a, mut st)
     if a.terminal { run_terminal(mut r, mut app, a, mut st) }
     if !a.play.is_empty() { run_play(mut r, mut app, a, mut st) }
     defer app.turns.close_all()
     defer app.close_terminals()
+    finish_changes(mut r, mut app, a, mut st)
+    // A turn that is in progress now is saved as it is, as at the end of a real window.
+    app.park()
     if a.wait > 0 && a.open {
         // The cards of the turn did not exist when the flags were read.
         app.open = all_cards(app, app.selected)
@@ -478,12 +517,7 @@ priv fn run_play(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, 
             .Type { text } => inject(mut r, mut app, .Commit { text: text.clone() })
             .Click { target } => {
                 let thread = if app.has_thread() { app.threads[app.selected].id } else { 0u64 }
-                let id = match target {
-                    .Terminal => term_id(thread)
-                    .Composer => composer_id()
-                    .TerminalButton => ui.key("root").child("main").child("header").child("terminal")
-                    .StartShell => ui.key("root").child("main").child("terminal").child("pane").index(thread).child("none").child("start")
-                }
+                let id = play_target_id(app, thread, target)
                 match middle_of(mut r, id) {
                     .Some((x, y)) => {
                         inject(mut r, mut app, .Move { x, y })
@@ -508,16 +542,73 @@ priv fn run_play(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, 
             .Wait { ms } => {
                 let start = std.sys.Clock.now()
                 while (std.sys.Clock.now() - start) / 1000000 < ms {
-                    settle(mut r, mut app, a, mut st, 1)
+                    pump_agents(mut r, mut app, a, mut st)
                     std.sys.Clock.sleep(std.time.millis(10))
                 }
             }
+            .Until { what, ms } => {
+                let start = std.sys.Clock.now()
+                while !play_reached(app, what) {
+                    if (std.sys.Clock.now() - start) / 1000000 >= ms {
+                        std.sys.Stdio.eprintln("play: ${step} did not come in time")
+                        break
+                    }
+                    pump_agents(mut r, mut app, a, mut st)
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+            .Shot { path } => {
+                r.invalidate(ui.app.MAIN)
+                settle(mut r, mut app, a, mut st, 6)
+                let ok = false
+                let _ = r.with_window(ui.app.MAIN, |mut sh| { ok = sh.screenshot(path) })
+                if !ok { std.sys.Stdio.eprintln("play: could not write ${path}") }
+            }
         }
+        // These frames give no wake to a driver, so two steps in a row reach the rules with
+        // no agent event between them. `wait` and `until` are the steps that let agents work.
         settle(mut r, mut app, a, mut st, 4)
         std.sys.Stdio.eprintln("play: ${step} -> ${play_state(app)}")
     }
     r.invalidate(ui.app.MAIN)
     settle(mut r, mut app, a, mut st, 4)
+}
+
+/// The node that a click step of `--play` aims at.
+priv fn play_target_id(app: App, thread: u64, target: PlayTarget) -> ui.Id {
+    let main = ui.key("root").child("main")
+    let card = main.child("composer").child("card")
+    let actions = main.child("composer").child("approval").child("actions")
+    match target {
+        .Terminal => term_id(thread)
+        .Composer => composer_id()
+        .TerminalButton => main.child("header").child("terminal")
+        .StartShell => main.child("terminal").child("pane").index(thread).child("none").child("start")
+        .Send => card.child("bar").child("send")
+        .Stop => card.child("bar").child("stop")
+        .Allow => actions.child("allow")
+        .Deny => actions.child("deny")
+        .Codex => card.child("bar").child("provider").index(1)
+        .Claude => card.child("bar").child("provider").index(0)
+        .Queue { control, row } => {
+            let queue = messages_id(thread).child("lane").child("column").child("queue")
+            // The row counts from 1. A row that the queue does not have gives no place.
+            let id = if app.has_thread() && row >= 1 && row <= app.threads[app.selected].turn.queue.len() {
+                app.threads[app.selected].turn.queue[row - 1].id
+            } else {
+                0u64
+            }
+            let controls = queue.child("item").index(id).child("controls")
+            match control {
+                .SendNow => controls.child("send")
+                .Edit => controls.child("edit")
+                .Up => controls.child("up")
+                .Down => controls.child("down")
+                .Remove => controls.child("remove")
+                .Cancel => controls.child("cancel")
+            }
+        }
+    }
 }
 
 priv fn ms(ns: u64) -> str {
@@ -616,6 +707,146 @@ priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: A
     std.sys.Stdio.eprintln("stress: scroll frame          ${summary(scroll)}")
 }
 
+/// Measures the work of the Changes panel for the folder of the selected thread, and
+/// prints the time of each part. The window loop stops two times for one read: when it
+/// starts the process that reads the diff, and when it takes the result and makes the
+/// view. Git works between the two in the other process, and the loop goes on.
+priv fn report_changes(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !app.has_thread() { return }
+    let rounds: u64 = 5
+    let start: Vec<u64> = []
+    let wait: Vec<u64> = []
+    let looks: Vec<u64> = []
+    let take: Vec<u64> = []
+    let frame: Vec<u64> = []
+    let direct: Vec<u64> = []
+    let git: Vec<u64> = []
+    let parse: Vec<u64> = []
+    let view: Vec<u64> = []
+    let lines: u64 = 0
+    let cwd = app.threads[app.selected].cwd.clone()
+    let base = if app.threads[app.selected].base_commit.is_empty() { "HEAD" } else { app.threads[app.selected].base_commit.clone() }
+    let exe = app.exe.clone()
+    for _ in 0..rounds {
+        app.changes.open = true
+        // The read in another process, as the window does it.
+        app.exe = exe.clone()
+        let t0 = std.sys.Clock.now()
+        app.load_changes()
+        start.push(std.sys.Clock.now() - t0)
+        let most: u64 = 0
+        let last: u64 = 0
+        while app.changes.reading() {
+            let p0 = std.sys.Clock.now()
+            let _ = app.poll_changes()
+            last = std.sys.Clock.now() - p0
+            if app.changes.reading() {
+                most = std.num.max(most, last)
+                std.sys.Clock.sleep(std.time.millis(CHANGES_POLL_MS))
+            }
+        }
+        wait.push(std.sys.Clock.now() - t0)
+        looks.push(most)
+        take.push(last)
+        let t1 = std.sys.Clock.now()
+        r.invalidate(ui.app.MAIN)
+        settle(mut r, mut app, a, mut st, 1)
+        frame.push(std.sys.Clock.now() - t1)
+        // The same read on the loop, as a run that does not know its program does it.
+        app.exe = ""
+        let t2 = std.sys.Clock.now()
+        app.load_changes()
+        direct.push(std.sys.Clock.now() - t2)
+        // The parts of the read, each one alone.
+        let t3 = std.sys.Clock.now()
+        let patch = suture.gitx.worktree_diff(cwd, base) ?? ""
+        git.push(std.sys.Clock.now() - t3)
+        lines = patch.lines().len()
+        let t4 = std.sys.Clock.now()
+        let files = suture.gitx.parse_diff(patch)
+        parse.push(std.sys.Clock.now() - t4)
+        let t5 = std.sys.Clock.now()
+        let state = suture.diffview.State.new(files, if app.changes.split { .Split } else { .Unified }, app.changes_size(), diff_theme(app.dark, .Unified))
+        view.push(std.sys.Clock.now() - t5)
+        let _ = state
+    }
+    app.exe = exe
+    std.sys.Stdio.eprintln("changes: ${app.changes.files} files, ${lines} lines of diff text")
+    std.sys.Stdio.eprintln("changes: read in another process. The stops of the window loop:")
+    std.sys.Stdio.eprintln("changes:   start of the process      ${summary(start)}")
+    std.sys.Stdio.eprintln("changes:   a look with no result     ${summary(looks)}")
+    std.sys.Stdio.eprintln("changes:   the result and the view   ${summary(take)}")
+    std.sys.Stdio.eprintln("changes:   first frame with the diff ${summary(frame)}")
+    std.sys.Stdio.eprintln("changes:   time until the diff shows, while the loop runs: ${summary(wait)}")
+    std.sys.Stdio.eprintln("changes: read on the window loop     ${summary(direct)}")
+    std.sys.Stdio.eprintln("changes:   git, in 4 processes       ${summary(git)}")
+    std.sys.Stdio.eprintln("changes:   parse of the text         ${summary(parse)}")
+    std.sys.Stdio.eprintln("changes:   diff view state           ${summary(view)}")
+}
+
+/// The path of this program as it was started. Empty when the system does not give it.
+priv fn own_program() -> str needs { std.sys.Env } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return "" }
+    bytes.into_str_lossy()
+}
+
+/// `--diff-of DIR --base REV --out FILE`: reads the diff of the folder and writes the
+/// result to FILE, in the form of `diff_result_text`. The write makes the whole file under
+/// another name and renames it, so a reader never sees a part of it. With `--detach`, the
+/// work runs in a process of its own, and this one exits at once: the window waits for no
+/// git call. With no `--out`, the diff text goes to the output.
+priv fn run_diff(dir: str, a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if a.detach {
+        if a.out.is_empty() {
+            std.sys.Stdio.eprintln("suture: --detach needs --out")
+            return 2u8
+        }
+        let cmd = std.sys.command(own_program())
+        cmd.args = ["--diff-of", dir.clone(), "--base", a.base.clone(), "--out", a.out.clone()]
+        let quiet = std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+        }
+        match try std.sys.spawn_io(cmd, quiet) {
+            .Ok(child) => {
+                // The process goes on when this one ends, and the system takes it over.
+                if child.detach() is .Err(left) {
+                    let std.sys.IoDetachError { child: kept, error: _ } = move left
+                    kept.abort()
+                    return 1u8
+                }
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("suture: ${e}")
+                return 1u8
+            }
+        }
+    }
+    let result = read_diff(dir, a.base)
+    if a.out.is_empty() {
+        return match move result {
+            .Patch { text } => if (try std.sys.Stdio.write_out(text)) is .Err(_) { 1u8 } else { 0u8 }
+            .NoRepository => {
+                std.sys.Stdio.eprintln("${dir} is not a git repository.")
+                3u8
+            }
+            .Failed { message } => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            }
+        }
+    }
+    // The folder of the file: the path up to its last `/`.
+    let cut = a.out.len()
+    while cut > 0 && a.out.byte(cut - 1) != 47u8 { cut -= 1 }
+    let wrote = try {
+        if cut > 1 { std.sys.Fs.make_dir_all(a.out[0..cut - 1])? }
+        std.sys.write_text(a.out, diff_result_text(result))?
+    }
+    if wrote is .Err(_) { 1u8 } else { 0u8 }
+}
+
 /// The executable entry: `blood build suture.main -o build/suture`.
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, suture.agent.Native, ui.desktop.Host.Live, pty.PtySys, std.os.Libc } {
@@ -629,10 +860,14 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(USAGE)
             return 0u8
         }
+        if a.diff_of is .Some(dir) { return run_diff(dir, a) }
         let home = std.sys.Env.var("HOME") ?? ""
         let cwd = std.sys.Env.var("PWD") ?? ""
         let data = data_folder(a, std.sys.Env.var("SUTURE_HOME") ?? "", home)
         let app = start_app(a, cwd, home, data)
+        // The window runs this program again to read a diff (`--diff-of`).
+        app.exe = own_program()
+        app.run_id = std.sys.Clock.now()
         if a.screenshot is .Some(path) {
             return run_screenshot(mut app, a, path)
         }

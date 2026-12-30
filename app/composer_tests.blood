@@ -152,7 +152,14 @@ test "enter sends and shift+enter adds a line" {
     assert reply_msg(key_reply(.Enter, ui.Mods {})) == .Some(Msg.Send)
     assert reply_msg(key_reply(.Enter, ui.Mods { shift: true })) == .Some(Msg.Edit { op: .Newline })
     assert reply_msg(key_reply(.Enter, ui.Mods { opt: true })) == .Some(Msg.Edit { op: .Newline })
-    assert reply_msg(key_reply(.Enter, ui.Mods { cmd: true })) == .Some(Msg.Send)
+    // The keys of T3 Code for a turn that runs: the other delivery, "send now" for the
+    // first queued prompt, an edit of the last queued prompt, and Stop.
+    assert reply_msg(key_reply(.Enter, ui.Mods { cmd: true })) == .Some(Msg.SendAlt)
+    assert reply_msg(key_reply(.Enter, ui.Mods { cmd: true, shift: true })) == .Some(Msg.QueueSendFirst)
+    assert reply_msg(key_reply(.Enter, ui.Mods { ctrl: true })) == .Some(Msg.QueueSendFirst)
+    assert reply_msg(key_reply(.Up, ui.Mods { opt: true })) == .Some(Msg.QueueEditLast)
+    assert reply_msg(key_reply(.Up, ui.Mods {})) == .Some(Msg.Edit { op: .Up })
+    assert reply_msg(key_reply(.Escape, ui.Mods {})) == .Some(Msg.Escape)
 }
 
 test "edit keys map to edit messages" {
@@ -170,6 +177,5 @@ test "the shortcuts of the window pass through the composer" {
     assert reply_msg(key_reply(.Char { ch: 'n' }, ui.Mods { cmd: true })) is .None
     assert reply_msg(key_reply(.Char { ch: '1' }, ui.Mods { cmd: true })) is .None
     assert reply_msg(key_reply(.Tab, ui.Mods {})) is .None
-    assert reply_msg(key_reply(.Escape, ui.Mods {})) is .None
     assert reply_msg(key_reply(.Left, ui.Mods { ctrl: true })) is .None
 }

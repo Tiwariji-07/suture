@@ -19,9 +19,6 @@ pub fn data_folder(a: Args, suture_home: str, home: str) -> str {
 /// The folder that holds the worktrees of this data folder.
 pub fn App.worktrees_dir(app: App) -> str { "${app.data}/worktrees" }
 
-/// The note that a thread keeps when the app closed while its turn ran.
-pub const CLOSED_NOTE: str = "The app closed before this turn ended."
-
 /// Adds one line to the warnings of the sidebar. The same line shows one time only.
 pub fn App.warn(mut app: App, line: str) {
     if !app.warnings.contains(line) { app.warnings.push(line.clone()) }
@@ -38,14 +35,6 @@ priv fn file_id(path: str) -> u64 {
     parse_number(stem) ?? 0
 }
 
-/// A thread from a file has no agent process. A turn that ran when the app closed is over.
-priv fn settle_loaded(mut t: suture.model.Thread) {
-    if t.status != .Running && t.status != .WaitingApproval { return }
-    settle_tools(mut t, .Failed)
-    t.apply(.TurnCompleted)
-    t.error = CLOSED_NOTE
-}
-
 /// Reads the settings and the threads from the data folder. `keep_theme` is true when a
 /// flag set the theme, so the settings must not change it. Returns the id of the thread
 /// that was selected when the settings were saved.
@@ -58,8 +47,22 @@ pub fn App.load(mut app: App, keep_theme: bool) -> Option<u64> needs { std.sys.F
             app.provider = s.default_provider
             app.default_model = s.default_model.clone()
             app.projects = s.projects.clone()
+            app.follow_up_steer = s.follow_up != "queue"
             wanted = s.selected_thread
-            app.load_layout()
+            if std.f32.is_finite(s.terminal_height) && s.terminal_height > 0.0 {
+                app.terms.height = s.terminal_height
+            } else if old_layout_height(app.data) is .Some(height) {
+                // An earlier version kept the height in `layout.json`. The settings take
+                // it one time, and the file goes away.
+                app.terms.height = height
+                let saved = try suture.store.save_settings(app.data, suture.store.Settings { terminal_height: height, ..s })
+                if saved is .Ok(_) {
+                    // A file that stays is read again at the next start, and does no harm.
+                    if (try std.sys.Fs.remove(std.path.join(app.data, OLD_LAYOUT_FILE))) is .Err(e) {
+                        app.warn("Could not remove ${OLD_LAYOUT_FILE}: ${e.kind}")
+                    }
+                }
+            }
         }
         .Err(e) => {
             // The damaged file stays as it is, so that the user can repair it.
@@ -76,11 +79,12 @@ pub fn App.load(mut app: App, keep_theme: bool) -> Option<u64> needs { std.sys.F
             }
             let threads = list.threads.clone()
             threads.sort_by { a, b => a.id.cmp(b.id) }
-            for t in mut threads {
+            for t in threads {
                 most = std.num.max(most, t.id)
-                settle_loaded(mut t)
             }
             app.threads = threads
+            // A turn that ran when the app stopped has no agent process now (rule V1).
+            app.recover_all()
         }
         .Err(e) => app.warn(store_line("Could not load", e))
     }
@@ -118,53 +122,31 @@ pub fn App.save_settings(mut app: App) needs { std.sys.Fs } {
         default_provider: app.provider
         default_model: app.default_model.clone()
         projects: app.projects.clone()
+        terminal_height: app.terms.height
+        follow_up: if app.follow_up_steer { "steer" } else { "queue" }
     }
     if (try suture.store.save_settings(app.data, settings)) is .Err(e) {
         app.warn(store_line("Could not save", e))
     }
 }
 
-/// What the app keeps about the layout of the window: the height of the terminal panel.
-/// It has its own file, because `suture.store.Settings` has no field for it.
+/// The file that held the height of the terminal panel before the settings had a field
+/// for it.
 @derive(Copy, std.Json)
-priv struct Layout {
+priv struct OldLayout {
     terminal_height: f32 = TERM_H
 }
 
-priv const LAYOUT_FILE: str = "layout.json"
+priv const OLD_LAYOUT_FILE: str = "layout.json"
 
-/// Reads the layout file. A file that is absent or damaged keeps the defaults.
-pub fn App.load_layout(mut app: App) needs { std.sys.Fs } {
-    if app.data.is_empty() { return }
-    let path = std.path.join(app.data, LAYOUT_FILE)
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        // No file yet: the first run, or a user who never changed the layout.
-        std.sys.IoError { kind: .NotFound, .. } => return
-        std.sys.IoError { kind, .. } => {
-            app.warn("Could not load ${LAYOUT_FILE}: ${kind}")
-            return
-        }
-        std.Malformed { .. } => {
-            app.warn("Could not load ${LAYOUT_FILE}: the file is not text")
-            return
-        }
-    }
+/// The height of the terminal panel in a `layout.json` of an earlier version. A file that
+/// is absent or damaged gives nothing.
+priv fn old_layout_height(data: str) -> Option<f32> needs { std.sys.Fs } {
+    if data.is_empty() { return .None }
+    let text = std.sys.Fs.read_text(std.path.join(data, OLD_LAYOUT_FILE)) ?? ""
+    if text.is_empty() { return .None }
     let bytes: [u8] = text
-    let layout = std.json.decode_bytes<Layout>(bytes) catch {
-        e => {
-            app.warn("Could not load ${LAYOUT_FILE}: invalid JSON at byte ${e.at}")
-            return
-        }
-    }
-    if std.f32.is_finite(layout.terminal_height) && layout.terminal_height > 0.0 {
-        app.terms.height = layout.terminal_height
-    }
-}
-
-/// Saves the height of the terminal panel.
-pub fn App.save_layout(mut app: App) needs { std.sys.Fs } {
-    if app.data.is_empty() || !app.settings_ok { return }
-    let json = std.json.encode(Layout { terminal_height: app.terms.height })
-    let saved = try { std.sys.write_text(std.path.join(app.data, LAYOUT_FILE), json)? }
-    if saved is .Err(e) { app.warn("Could not save ${LAYOUT_FILE}: ${e.kind}") }
+    let .Ok(layout) = try std.json.decode_bytes<OldLayout>(bytes) else { return .None }
+    if std.f32.is_finite(layout.terminal_height) && layout.terminal_height > 0.0 { return .Some(layout.terminal_height) }
+    .None
 }

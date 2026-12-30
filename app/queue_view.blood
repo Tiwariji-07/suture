@@ -1,0 +1,159 @@
+/// The queue: the prompts that wait for their own turn. It sits at the end of the message
+/// list, above the composer, as `QueuedRunsControl` of T3 Code does. Each prompt is a bubble
+/// on the right with a dashed edge and no fill, because it is not sent yet. Under it are
+/// its controls: move up, move down, send now, edit and remove.
+namespace suture
+
+/// The font of a queued prompt: `text-sm`.
+priv fn font_queue() -> ui.Font {
+    ui.Font { line_height: QUEUE_LINE_H, ..ui.Font.sized(TEXT_SM, ui.FACE_REGULAR) }
+}
+
+/// Draws the queue of the thread `t`, which is the selected one. `column` is the width of
+/// the message column.
+pub fn draw_queue(app: App, t: suture.model.Thread, p: Palette, column: f32, mut v: ui.View<Msg>) {
+    let count = t.turn.queue.len()
+    if count == 0 { return }
+    let editing = app.editing(app.selected)
+    let collapsible = count > QUEUE_VISIBLE_ROWS
+    let shown = if collapsible && !app.queue_all { QUEUE_VISIBLE_ROWS - 1 } else { count }
+    v.col("queue", ui.Box { gap: QUEUE_GAP, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for i in 0..shown {
+            draw_queued(t, i, editing == .Some(t.turn.queue[i].id), p, column, mut v)
+        }
+        if collapsible {
+            v.row("more", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                let link = v.style(ui.Style { radius: RADIUS_SM, hover_bg: .Some(p.accent), pad: ui.Insets.xy(6.0, 2.0) })
+                v.row("toggle", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: link }) { mut v =>
+                    v.on_click(Msg.QueueShowAll { on: !app.queue_all })
+                    let label = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+                    v.text("label", if app.queue_all { "Show fewer" } else { "Show all ${count} queued" }, label)
+                    icon(mut v, "arrow", if app.queue_all { "chevron.up" } else { "chevron.down" }, 10.0, p.muted)
+                }
+            }
+        }
+    }
+}
+
+/// One queued prompt: the bubble, then the row of its controls.
+priv fn draw_queued(t: suture.model.Thread, i: u64, editing: bool, p: Palette, column: f32, mut v: ui.View<Msg>) {
+    let q = t.turn.queue[i]
+    let count = t.turn.queue.len()
+    v.col_at("item", q.id, ui.Box { gap: 4.0 }) { mut v =>
+        v.row("lane", ui.Box { justify: .End }) { mut v =>
+            draw_queued_bubble(q.text, editing, p, column, mut v)
+        }
+        let pad = ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 }
+        v.row("controls", ui.Box { h: .Fixed(QUEUE_BUTTON), align: .Center, justify: .End, gap: 2.0, pad }) { mut v =>
+            let quiet = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+            if q.held {
+                // A held prompt does not start by itself (rules T1, E2 and V1).
+                v.row("held", ui.Box { w: .Hug, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    icon(mut v, "icon", "pause.circle", 12.0, p.warning)
+                    let held = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
+                    v.text("label", "Held", held)
+                }
+            }
+            if editing {
+                let now = v.style(ui.Style { color: .Some(p.fg), font: font_small() })
+                v.row("editing", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                    v.text("label", "Editing in the composer", now)
+                }
+                let cancel = v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("cancel", ui.Box { w: .Hug, h: .Fixed(QUEUE_BUTTON), align: .Center, style: cancel }) { mut v =>
+                    v.on_click(Msg.QueueEditCancel)
+                    let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+                    v.text("label", "Cancel", label)
+                }
+                return
+            }
+            if count > 1 {
+                queue_icon_button("up", "chevron.up", i > 0, Msg.QueueMove { id: q.id, up: true }, p, mut v)
+                queue_icon_button("down", "chevron.down", i + 1 < count, Msg.QueueMove { id: q.id, up: false }, p, mut v)
+            }
+            if can_send_now(t, i) {
+                let send = v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("send", ui.Box { w: .Hug, h: .Fixed(QUEUE_BUTTON), align: .Center, gap: 5.0, style: send }) { mut v =>
+                    v.on_click(Msg.QueueSend { id: q.id })
+                    icon(mut v, "icon", "arrow.up", 11.0, p.muted)
+                    v.text("label", "Send now", quiet)
+                    // The key sends the first prompt of the queue.
+                    if i == 0 {
+                        let keys = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+                        v.text("keys", "⇧⌘↵", keys)
+                    }
+                }
+            }
+            queue_icon_button("edit", "pencil", true, Msg.QueueEdit { id: q.id }, p, mut v)
+            queue_icon_button("remove", "xmark", true, Msg.QueueRemove { id: q.id }, p, mut v)
+        }
+    }
+}
+
+/// A small button with one symbol. A button that is not `on` is dim and takes no click.
+priv fn queue_icon_button(key: str, symbol: str, on: bool, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    let style = if on {
+        v.style(ui.Style { radius: RADIUS - 2.0, hover_bg: .Some(p.accent) })
+    } else {
+        v.style(ui.Style { radius: RADIUS - 2.0, opacity: 0.35 })
+    }
+    v.row(key, ui.Box { w: .Fixed(QUEUE_BUTTON), h: .Fixed(QUEUE_BUTTON), align: .Center, justify: .Center, style }) { mut v =>
+        if on { v.on_click(move msg) }
+        icon(mut v, "icon", symbol, 11.0, p.muted)
+    }
+}
+
+/// The bubble of a queued prompt. `pkg/ui` has no dashed border, so a canvas draws the
+/// edge, and the bubble has the size of its wrapped text.
+priv fn draw_queued_bubble(text: str, editing: bool, p: Palette, column: f32, mut v: ui.View<Msg>) {
+    let font = font_queue()
+    let most = std.num.max(std.num.min(column, CHAT_MAX_W) * BUBBLE_MAX_FRACTION - QUEUE_PAD_X * 2.0, 40.0)
+    let spans = wrap_spans(text, most, { piece => v.measure_text(piece, font) })
+    let lines = std.num.min(spans.len(), QUEUE_MAX_LINES)
+    let cut = spans.len() > lines
+    let wide: f32 = 0.0
+    for i in 0..lines {
+        if spans[i].to > spans[i].from { wide = std.num.max(wide, v.measure_text(text[spans[i].from..spans[i].to], font)) }
+    }
+    let more = if cut { "… ${spans.len() - lines} more lines" } else { "" }
+    if cut { wide = std.num.max(wide, v.measure_text(more, font)) }
+    // The advance of a line can be a little more than its measure.
+    let w = std.f32.ceil(std.num.min(wide + 2.0, most)) + QUEUE_PAD_X * 2.0
+    let rows = if cut { lines + 1 } else { lines }
+    let h = rows.to_f32() * QUEUE_LINE_H + QUEUE_PAD_Y * 2.0
+    let edge = if editing { ui.Color.over_srgb(p.bg, p.primary, 0.6) } else { ui.Color.over_srgb(p.bg, p.muted, 0.4) }
+    let ink = v.style(ui.Style { color: .Some(if editing { p.fg } else { p.muted }), font })
+    v.stack("bubble", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.canvas("edge", ui.Size.new(w, h)) { mut c, _ => dashed_round_rect(mut c, w, h, RADIUS_2XL, edge) }
+        v.col("text", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.xy(QUEUE_PAD_X, QUEUE_PAD_Y) }) { mut v =>
+            for i in 0..lines {
+                v.row_ix(i, ui.Box { h: .Fixed(QUEUE_LINE_H), align: .Center }) { mut v =>
+                    if spans[i].to > spans[i].from { v.text("line", text[spans[i].from..spans[i].to], ink) }
+                }
+            }
+            if cut {
+                v.row("more", ui.Box { h: .Fixed(QUEUE_LINE_H), align: .Center }) { mut v => v.text("line", more, ink) }
+            }
+        }
+    }
+}
+
+/// A rectangle with round corners and a dashed edge, 1 point wide, inside `w` by `h`.
+priv fn dashed_round_rect(mut c: ui.canvas.Ctx, w: f32, h: f32, radius: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink, dash_period: 6.0, dash_duty: 0.5, caps: ui.CAP_DASH }
+    let r = std.num.min(radius, std.num.min(w, h) * 0.5)
+    // The middle of the stroke is half a point inside the box.
+    let a: f32 = 0.5
+    let right = w - 0.5
+    let bottom = h - 0.5
+    let quarter: f32 = 1.5707964
+    c.line(ui.canvas.Pt.new(a + r, a), ui.canvas.Pt.new(right - r, a), st)
+    c.line(ui.canvas.Pt.new(right, a + r), ui.canvas.Pt.new(right, bottom - r), st)
+    c.line(ui.canvas.Pt.new(right - r, bottom), ui.canvas.Pt.new(a + r, bottom), st)
+    c.line(ui.canvas.Pt.new(a, bottom - r), ui.canvas.Pt.new(a, a + r), st)
+    // Angles grow from the positive x axis toward the positive y axis, which points down.
+    c.arc(ui.canvas.Pt.new(right - r, a + r), r, quarter * 3.0, quarter * 4.0, st)
+    c.arc(ui.canvas.Pt.new(right - r, bottom - r), r, 0.0, quarter, st)
+    c.arc(ui.canvas.Pt.new(a + r, bottom - r), r, quarter, quarter * 2.0, st)
+    c.arc(ui.canvas.Pt.new(a + r, a + r), r, quarter * 2.0, quarter * 3.0, st)
+}

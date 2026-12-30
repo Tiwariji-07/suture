@@ -55,3 +55,37 @@ test "an answered approval lets the turn continue" {
     assert t.approval is .None
     assert t.status == .Running
 }
+
+test "a notice is one part of the reply of the current turn" {
+    let t = Thread.new(1, "demo", .Claude)
+    t.push_user("go")
+    // With no reply yet, the notice starts the reply.
+    t.push_notice("Stopped to send a new message")
+    assert t.messages.len() == 2
+    assert t.messages[1].role == .Assistant
+    assert t.messages[1].parts == [Part.Notice { text: "Stopped to send a new message" }]
+    // Text after a notice is a new part, and a notice after text is behind it.
+    t.apply(AgentEvent.TextDelta { text: "ok" })
+    t.push_notice("again")
+    assert t.messages[1].parts.len() == 3
+    assert t.messages[1].parts[2] == Part.Notice { text: "again" }
+    let back = std.json.decode<Thread>(std.json.encode(t))?
+    assert back == t
+}
+
+test "a thread keeps its project folder, its base commit and an interrupted tool in JSON" {
+    let t = Thread.new(2, "demo", .Codex)
+    t.project = "/work/project"
+    t.base_commit = "0123456789abcdef0123456789abcdef01234567"
+    t.push_user("go")
+    t.apply(AgentEvent.ToolStarted { call: ToolCall { id: "t1", name: "Bash", title: "ls", status: .Running } })
+    t.apply(AgentEvent.ToolUpdated { id: "t1", status: .Interrupted, output: "", diff: "" })
+    let back = std.json.decode<Thread>(std.json.encode(t))?
+    assert back == t
+    assert back.project == "/work/project"
+    if back.messages[1].parts[0] is .Tool { call } { assert call.status == .Interrupted } else { assert false }
+    // A thread from a version that had no such fields loads with empty ones.
+    let old = std.json.decode<Thread>(r#"{"id":7,"title":"old","provider":"Claude","model":"","cwd":"/w","session_id":"","status":"Idle","messages":[],"approval":null,"error":""}"#)?
+    assert old.project == ""
+    assert old.base_commit == ""
+}

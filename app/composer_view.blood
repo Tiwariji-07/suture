@@ -1,21 +1,41 @@
 /// The bottom of the chat column: the approval bar and the composer.
 namespace suture
 
-/// Draws the approval bar when the thread waits for an answer, then the composer card.
+/// Draws the notice and the approval bar when the thread has one, then the composer card.
 pub fn draw_composer(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
     let gutter = chat_gutter(app, mut v)
     let pad = ui.Insets { left: gutter, top: 0.0, right: gutter, bottom: COMPOSER_BOTTOM_GAP }
     v.col("composer", ui.Box { align: .Center, gap: 8.0, pad }) { mut v =>
+        if app.notice_now() is .Some(line) { draw_notice(line, p, mut v) }
         if t.approval is .Some(approval) { draw_approval(approval, p, mut v) }
-        let card = v.style(ui.Style {
-            bg: .Some(p.raised), radius: RADIUS_2XL, border_w: 1.0
-            border: .Some(if app.composer_focused { ui.Color.over_srgb(p.raised, p.fg, 0.16) } else { p.outline })
-        })
+        // The card of a composer that edits a queued prompt has the color of that prompt.
+        let edge = if app.editing(app.selected) is .Some(_) {
+            ui.Color.over_srgb(p.raised, p.primary, 0.6)
+        } else if app.composer_focused {
+            ui.Color.over_srgb(p.raised, p.fg, 0.16)
+        } else {
+            p.outline
+        }
+        let card = v.style(ui.Style { bg: .Some(p.raised), radius: RADIUS_2XL, border_w: 1.0, border: .Some(edge) })
         v.col("card", ui.Box { max_w: CHAT_MAX_W, style: card }) { mut v =>
             draw_input(app, p, gutter, mut v)
             draw_composer_bar(app, p, mut v)
         }
+    }
+}
+
+/// One line from the app, for example why the rules refused a command.
+priv fn draw_notice(line: str, p: Palette, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(p.warning_surface), radius: RADIUS_XL, pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row("notice", ui.Box { max_w: CHAT_MAX_W, gap: 8.0, style: card }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+            icon(mut v, "icon", "exclamationmark.circle", ICON_SM, p.warning)
+        }
+        let text = v.style(ui.Style { color: .Some(p.fg), font: ui.Font { line_height: 20.0, ..font_ui() } })
+        v.text_box("text", line, .Fill, .Hug, text)
     }
 }
 
@@ -210,14 +230,22 @@ pub fn input_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
             if mods.cmd || mods.ctrl { .Pass } else { .Send(Msg.Edit { op: .Insert { text } }) }
         }
         .Key { key, repeat } => {
-            let _ = repeat
+            // A key that stays down sends one prompt, not many.
+            if repeat && key is .Enter | .Escape { return .Take }
             key_reply(key, mods)
         }
+        // The send button shows the other delivery while Cmd is down.
+        .Mods => .Send(Msg.ComposerMods { cmd: mods.cmd })
         _ => .Pass
     }
 }
 
-/// The message for one key in the composer. Enter sends and Shift+Enter adds a line.
+/// The message for one key in the composer. The keys are those of T3 Code: Enter sends
+/// with the default delivery, Cmd+Enter sends with the other one (`composer.sendAlternate`),
+/// Cmd+Shift+Enter and Ctrl+Enter send the first queued prompt now
+/// (`thread.steerQueuedMessage`), Option+Up edits the last queued prompt
+/// (`thread.editQueuedMessage`), Escape stops the turn (`thread.stop`), and Shift+Enter adds
+/// a line.
 pub fn key_reply(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
     if mods.cmd {
         return match key {
@@ -225,19 +253,25 @@ pub fn key_reply(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
             .Backspace => .Send(Msg.Edit { op: .LineBack })
             .Left => .Send(Msg.Edit { op: .Home })
             .Right => .Send(Msg.Edit { op: .End })
-            .Enter => .Send(Msg.Send)
+            .Enter => if mods.shift { .Send(Msg.QueueSendFirst) } else { .Send(Msg.SendAlt) }
             _ => .Pass
         }
     }
-    if mods.ctrl { return .Pass }
+    if mods.ctrl {
+        return match key {
+            .Enter => .Send(Msg.QueueSendFirst)
+            _ => .Pass
+        }
+    }
     match key {
+        .Escape => .Send(Msg.Escape)
+        .Up => if mods.opt { .Send(Msg.QueueEditLast) } else { .Send(Msg.Edit { op: .Up }) }
         .Enter => if mods.shift || mods.opt { .Send(Msg.Edit { op: .Newline }) } else { .Send(Msg.Send) }
         .Space => .Send(Msg.Edit { op: .Insert { text: " " } })
         .Backspace => .Send(Msg.Edit { op: if mods.opt { .WordBack } else { .Backspace } })
         .Delete => .Send(Msg.Edit { op: .Delete })
         .Left => .Send(Msg.Edit { op: .Left })
         .Right => .Send(Msg.Edit { op: .Right })
-        .Up => .Send(Msg.Edit { op: .Up })
         .Down => .Send(Msg.Edit { op: .Down })
         .Home => .Send(Msg.Edit { op: .Home })
         .End => .Send(Msg.Edit { op: .End })
@@ -245,23 +279,108 @@ pub fn key_reply(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
     }
 }
 
-/// The row under the text: the provider picker on the left, send or stop on the right.
+/// What the round button of the composer does now.
+@derive(Copy, Eq, Show)
+pub enum SendAction {
+    /// The composer is empty and the thread is free.
+    Off
+    /// Start a turn with the prompt.
+    Start
+    /// Give the prompt to the turn that runs (rule S5).
+    Steer
+    /// Put the prompt in the queue (rule S4).
+    Queue
+    /// Save the queued prompt that the composer edits.
+    Save
+    /// Release the held queue (rule Q1). T3 Code: "Resume thread".
+    Resume
+    /// Stop the turn.
+    Stop
+}
+
+/// What the round button does for the state of the selected thread and the composer.
+/// T3 Code: `ComposerPrimaryActions`. With text, the button sends, and Stop is the Escape
+/// key or the second button that shows while a stop is in progress.
+pub fn App.send_action(app: App) -> SendAction {
+    if !app.has_thread() { return .Off }
+    let i = app.selected
+    let blank = app.composer.is_blank()
+    if app.editing(i) is .Some(_) { return if blank { .Off } else { .Save } }
+    let t = app.threads[i]
+    if t.turn.run is .Idle {
+        if !blank { return .Start }
+        return if t.turn.queue.len() > 0 { .Resume } else { .Off }
+    }
+    if blank { return .Stop }
+    // After Stop, each prompt waits (rule S8).
+    if t.turn.run is .Stopping { reason: _ } { return .Queue }
+    if app.steers(i) != app.composer_cmd { .Steer } else { .Queue }
+}
+
+/// The hint beside the button: what the keys do now.
+pub fn App.send_hint(app: App) -> str {
+    if !app.has_thread() { return "" }
+    let i = app.selected
+    if app.editing(i) is .Some(_) { return "⏎ to save  ·  esc to cancel" }
+    let t = app.threads[i]
+    match t.turn.run {
+        .Idle => if t.turn.queue.len() > 0 && app.composer.is_blank() { "The queue is held" } else { "⏎ to send  ·  ⇧⏎ for a new line" }
+        .Stopping { reason: _ } => "Stopping…  ·  esc again to force stop"
+        _ => if app.steers(i) { "⏎ to steer  ·  ⌘⏎ to queue" } else { "⏎ to queue  ·  ⌘⏎ to steer" }
+    }
+}
+
+/// The row under the text: the provider picker on the left, then the delivery choice while
+/// a turn runs, and send or stop on the right.
 priv fn draw_composer_bar(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
     let pad = ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: COMPOSER_PAD_BOTTOM }
+    let room = v.vp().w - SIDEBAR_W - app.panel_w()
     v.row("bar", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
         draw_provider_option(t.provider, .Claude, p, mut v)
         draw_provider_option(t.provider, .Codex, p, mut v)
         fill(mut v, "gap")
         // The hint needs one line. A composer beside the Changes panel can be too small for it.
-        if v.vp().w - SIDEBAR_W - app.panel_w() >= HEADER_CWD_MIN_W {
+        if room >= HEADER_CWD_MIN_W + 120.0 {
             let hint = v.style(ui.Style { color: .Some(p.label), font: font_small() })
-            v.text("hint", if app.busy() { "" } else { "⏎ to send  ·  ⇧⏎ for a new line" }, hint)
+            v.text("hint", app.send_hint(), hint)
+        }
+        let running = t.turn.run is .Running | .Restarting { prompt: _ }
+        if running && app.editing(app.selected) is .None && room >= HEADER_CWD_MIN_W {
+            v.spacer("pad2", .Fixed(6.0), .Fixed(1.0))
+            draw_follow_up(app.steers(app.selected), p, mut v)
         }
         v.spacer("pad", .Fixed(6.0), .Fixed(1.0))
         draw_send(app, p, mut v)
     }
 }
+
+/// The delivery choice: what Enter does with a prompt while a turn runs. T3 Code keeps it
+/// in its settings (`followUpBehavior`). Suture has no settings page, so it sits here.
+priv fn draw_follow_up(steers: bool, p: Palette, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { radius: RADIUS, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.all(1.0) })
+    v.row("follow", ui.Box { w: .Hug, h: .Fixed(CONTROL_H - 2.0), align: .Center, style: frame }) { mut v =>
+        for option in [true, false] {
+            let on = steers == option
+            let pill = if on {
+                v.style(ui.Style { bg: .Some(p.accent), radius: RADIUS - 2.0, pad: ui.Insets.xy(8.0, 0.0) })
+            } else {
+                v.style(ui.Style { hover_bg: .Some(p.accent), radius: RADIUS - 2.0, pad: ui.Insets.xy(8.0, 0.0) })
+            }
+            let ink = if on { p.fg } else { p.muted }
+            v.row_at("option", if option { 0u64 } else { 1u64 }, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0, style: pill }) { mut v =>
+                v.on_click(Msg.PickFollowUp { steer: option })
+                icon(mut v, "icon", if option { STEER_SYMBOL } else { QUEUE_SYMBOL }, 11.0, ink)
+                let label = v.style(ui.Style { color: .Some(ink), font: if on { font_small_medium() } else { font_small() } })
+                v.text("name", if option { "Steer" } else { "Queue" }, label)
+            }
+        }
+    }
+}
+
+/// The symbols of the two deliveries. T3 Code: `CornerUpRightIcon` and `ListPlusIcon`.
+pub const STEER_SYMBOL: str = "arrow.turn.up.right"
+pub const QUEUE_SYMBOL: str = "text.badge.plus"
 
 /// One choice of the provider picker. The provider of the thread is the marked one.
 priv fn draw_provider_option(current: suture.model.Provider, option: suture.model.Provider, p: Palette, mut v: ui.View<Msg>) {
@@ -280,27 +399,47 @@ priv fn draw_provider_option(current: suture.model.Provider, option: suture.mode
     }
 }
 
-/// The round button on the right: send, or stop while the thread runs.
+/// The round button on the right. While a stop is in progress, the stop button also shows
+/// beside a send button, as in T3 Code.
 priv fn draw_send(app: App, p: Palette, mut v: ui.View<Msg>) {
-    let busy = app.busy()
-    let ready = !app.composer.is_blank()
+    let action = app.send_action()
+    let stopping = app.stopping()
+    if stopping && action != .Stop { draw_stop(true, p, mut v) }
     let size = ui.Box { w: .Fixed(SEND_BUTTON), h: .Fixed(SEND_BUTTON), align: .Center, justify: .Center }
-    if busy {
-        let stop = v.style(ui.Style { bg: .Some(p.fg), hover_bg: .Some(ui.Color.over_srgb(p.raised, p.fg, 0.85)), corners: .Capsule })
-        v.row("stop", ui.Box { style: stop, ..size }) { mut v =>
-            v.on_click(Msg.Stop)
-            v.rect("square", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(p.raised), radius: 2.0 }) })
+    match action {
+        .Stop => draw_stop(stopping, p, mut v)
+        .Off => {
+            let off = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.raised, p.fg, 0.12)), corners: .Capsule })
+            v.row("send", ui.Box { style: off, ..size }) { mut v =>
+                icon(mut v, "icon", "arrow.up", ICON, p.muted)
+            }
         }
-    } else if ready {
-        let send = v.style(ui.Style { bg: .Some(p.primary), hover_bg: .Some(p.primary_hover), corners: .Capsule })
-        v.row("send", ui.Box { style: send, ..size }) { mut v =>
-            v.on_click(Msg.Send)
-            icon(mut v, "icon", "arrow.up", ICON, p.on_primary)
+        _ => {
+            let send = v.style(ui.Style { bg: .Some(p.primary), hover_bg: .Some(p.primary_hover), corners: .Capsule })
+            let symbol = match action {
+                .Steer => STEER_SYMBOL
+                .Queue => QUEUE_SYMBOL
+                .Save => "checkmark"
+                .Resume => "play.fill"
+                _ => "arrow.up"
+            }
+            v.row("send", ui.Box { style: send, ..size }) { mut v =>
+                // A click while Cmd is down gives the other delivery, as Cmd+Enter does. The
+                // symbol of the button shows which one.
+                v.on_click(if action == .Resume { Msg.ResumeQueue } else { Msg.SendClick })
+                icon(mut v, "icon", symbol, if action == .Resume { ICON_SM } else { ICON }, p.on_primary)
+            }
         }
-    } else {
-        let off = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.raised, p.fg, 0.12)), corners: .Capsule })
-        v.row("send", ui.Box { style: off, ..size }) { mut v =>
-            icon(mut v, "icon", "arrow.up", ICON, p.muted)
-        }
+    }
+}
+
+/// The stop button: a red circle with a white square, as in T3 Code. It is dim while a
+/// stop is in progress. A click then is the force stop.
+priv fn draw_stop(stopping: bool, p: Palette, mut v: ui.View<Msg>) {
+    let base = ui.Style { bg: .Some(p.destructive), hover_bg: .Some(p.destructive_hover), corners: .Capsule }
+    let stop = if stopping { v.style(ui.Style { opacity: 0.64, hover_opacity: .Some(1.0), ..base }) } else { v.style(base) }
+    v.row("stop", ui.Box { w: .Fixed(SEND_BUTTON), h: .Fixed(SEND_BUTTON), align: .Center, justify: .Center, style: stop }) { mut v =>
+        v.on_click(Msg.Stop)
+        v.rect("square", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 2.0 }) })
     }
 }

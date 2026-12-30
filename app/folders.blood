@@ -141,5 +141,31 @@ pub fn App.make_worktree(mut app: App, i: u64) -> Option<str> needs { std.sys.Fs
     .Some("Could not make the worktree: the branch names for this thread are in use.")
 }
 
+/// Removes the worktree of the thread at `i`, when the app made one for it. The branch
+/// stays. Git refuses to remove a worktree that has changes: the worktree then stays, and
+/// the result is one line for the user.
+pub fn App.remove_worktree(mut app: App, i: u64) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if app.data.is_empty() || app.turns.mode is .Canned { return .None }
+    let cwd = app.threads[i].cwd.clone()
+    if cwd.is_empty() || !cwd.starts_with("${app.worktrees_dir()}/") { return .None }
+    // A thread from an earlier version has no project folder. Git knows it.
+    let project = if app.threads[i].project.is_empty() { app.know(cwd); app.project_of(cwd) } else { app.threads[i].project.clone() }
+    if project.is_empty() || project == cwd { return .None }
+    // Another thread can work in the same folder.
+    for k in 0..app.threads.len() {
+        if k != i && app.threads[k].cwd == cwd { return .None }
+    }
+    match try suture.gitx.remove_worktree(project, cwd) {
+        .Ok(_) => {
+            app.folders.retain { f => f.cwd != cwd }
+            .None
+        }
+        .Err(e) => {
+            let why = if e.message.contains("modified or untracked files") { "it has changes" } else { first_line(e.message, 120) }
+            .Some("Kept the worktree ${folder_name(cwd)}: ${why}.")
+        }
+    }
+}
+
 /// Branch names that `make_worktree` tries before it gives up.
 priv const WORKTREE_TRIES: u64 = 20

@@ -131,15 +131,15 @@ priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
         v.style(ui.Style { radius: RADIUS, hover_bg: .Some(p.row_hover) })
     }
     let row_pad = ui.Insets { left: SIDEBAR_ROW_INSET, top: 0.0, right: if selected { 4.0 } else { SIDEBAR_ROW_INSET }, bottom: 0.0 }
-    let status = app.threads[i].status
+    let mark = thread_mark(app.threads[i])
     v.row_at("thread", id, ui.Box { h: .Fixed(SIDEBAR_ROW_H), align: .Center, gap: SIDEBAR_ROW_GAP, pad: row_pad, style: row }) { mut v =>
         v.on_click(Msg.Select { index: i })
         v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center }) { mut v =>
-            draw_thread_mark(p, status, mut v)
+            draw_thread_mark(p, mark, mut v)
         }
         let ink = if asking { p.error } else if selected { p.fg } else { ui.Color.over_srgb(p.sidebar, p.fg, 0.8) }
         let title = v.style(ui.Style { color: .Some(ink), font: if selected { font_ui_medium() } else { font_ui() } })
-        v.text_box("title", if asking { "Delete this thread?" } else { app.threads[i].title }, .Fill, .Fixed(20.0), title)
+        v.text_box("title", if asking { "Delete this thread?" } else { one_line(app.threads[i].title) }, .Fill, .Fixed(20.0), title)
         if !asking {
             let meta = v.style(ui.Style { color: .Some(p.label), font: font_small() })
             v.text("provider", provider_name(app.threads[i].provider), meta)
@@ -158,12 +158,14 @@ priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
     }
 }
 
-/// The status mark of a thread: an arc that turns while it runs, a shield while it waits
-/// for an approval, a warning sign after it failed, and a small dot when it is idle.
-pub fn draw_thread_mark(p: Palette, status: suture.model.ThreadStatus, mut v: ui.View<Msg>) {
-    match status {
-        .Running => spinner(mut v, "run", ICON_SM, p.running)
-        .WaitingApproval => icon(mut v, "wait", "exclamationmark.shield.fill", ICON_SM, p.warning)
+/// The status mark of a thread: an arc that turns while it runs, a stop sign while a stop
+/// is in progress, a shield while it waits for an approval, a warning sign after it failed,
+/// and a small dot when it is idle.
+pub fn draw_thread_mark(p: Palette, mark: Mark, mut v: ui.View<Msg>) {
+    match mark {
+        .Running | .Restarting => spinner(mut v, "run", ICON_SM, p.running)
+        .Stopping => icon(mut v, "stop", "stop.circle", ICON_SM, p.muted)
+        .Waiting => icon(mut v, "wait", "exclamationmark.shield.fill", ICON_SM, p.warning)
         .Failed => icon(mut v, "fail", "exclamationmark.triangle.fill", ICON_SM, p.error)
         .Idle => {
             let dot = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.sidebar, p.muted, 0.45)), corners: .Capsule })

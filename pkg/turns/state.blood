@@ -28,13 +28,15 @@ pub enum Input {
     EditQueued { id: u64, text: str },
     /// The user picked a provider and a model.
     Select { provider: suture.model.Provider, model: str },
-    /// The window lets go of the thread: the user closed or deleted it, or the app exits.
+    /// The window lets go of the thread: the user closed or deleted it. When the app exits,
+    /// the window gives no input: it saves the thread, and the next start calls `recover`.
     Close,
     /// The driver reported an event.
     Agent { event: suture.model.AgentEvent },
     /// `suture.agent.start` failed for the last `StartTurn` effect.
     StartFailed { message: str },
-    /// The driver process ended and reported no `TurnCompleted` and no `Failed`.
+    /// The driver process ended, or its stream broke, and the turn has no result:
+    /// `suture.agent.Driver.end()` is `.Lost`.
     DriverEnded,
 }
 

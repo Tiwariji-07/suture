@@ -94,7 +94,8 @@ pub fn App.card_diff(app: App, key: CardKey) -> Option<u64> {
     .None
 }
 
-/// The Changes panel: the diff of the folder of the selected thread against its last commit.
+/// The Changes panel: the diff of the folder of the selected thread against the commit
+/// that the folder had before the first prompt of the thread.
 pub struct Changes {
     pub open: bool = false
     /// True for the side by side layout, false for one column.
@@ -107,14 +108,68 @@ pub struct Changes {
     pub files: u64 = 0
     /// No view, or the one view of the panel.
     pub views: Vec<suture.diffview.State> = []
+    /// The id of the thread that the diff is for. Zero when the panel has no diff.
+    pub thread: u64 = 0
+    /// No read, or the one read of a diff that is in progress in another process.
+    jobs: Vec<DiffJob> = []
+    /// Result files of reads that the panel no longer waits for.
+    stale: Vec<StaleFile> = []
+    /// Counts the reads, for the names of their result files.
+    reads: u64 = 0
 }
+
+/// One read of a diff that runs in another process, so that git does not stop the window.
+/// The process is this program with `--diff-of`. It writes its result to the file `out`.
+priv struct DiffJob {
+    thread: u64
+    cwd: str
+    /// The file that the process writes when it has the result.
+    out: str
+    /// Counts the looks at the file. A read that takes too long ends as a failure.
+    looks: u64 = 0
+}
+
+/// The result file of a read that the panel no longer waits for. The window removes it
+/// when the other process wrote it.
+priv struct StaleFile {
+    path: str
+    looks: u64 = 0
+}
+
+/// The first line of a result file of `--diff-of`: a diff follows, the folder is no git
+/// repository, or the read failed and the rest of the line says why.
+pub const DIFF_OK: str = "ok"
+pub const DIFF_NO_REPOSITORY: str = "norepo"
+pub const DIFF_FAILED: str = "failed"
+
+/// Time between two looks at a read of a diff that is in progress.
+pub const CHANGES_POLL_MS: i64 = 8
+/// Looks before a read counts as lost: about 30 seconds, the time limit of one git call.
+priv const CHANGES_MAX_LOOKS: u64 = 4000
 
 /// Forgets the diff. The panel keeps its layout choice.
 pub fn Changes.clear(mut c: Changes) {
     c.note = ""
     c.patch = ""
     c.files = 0
+    c.thread = 0
     c.views.clear()
+}
+
+/// True while a read of the diff is in progress.
+pub fn Changes.reading(c: Changes) -> bool { c.jobs.len() > 0 }
+
+/// True while the timer of the reads has work: a read is in progress, or a result file
+/// that nobody waits for is still to come.
+pub fn Changes.waiting(c: Changes) -> bool { c.jobs.len() > 0 || c.stale.len() > 0 }
+
+/// Ends the wait for a read of the diff that is in progress. Its process goes on to its end,
+/// and its result file is removed when it shows.
+pub fn Changes.cancel(mut c: Changes) {
+    while c.jobs.len() > 0 {
+        let .Some(job) = c.jobs.try_pop() else { break }
+        if c.stale.len() < 64 { c.stale.push(StaleFile { path: job.out.clone() }) }
+    }
 }
 
 /// Applies one event of the view, for example a scroll or a click on a file.
@@ -167,12 +222,23 @@ pub fn App.column_w(app: App) -> f32 {
 
 /// Reads the diff of the folder of the selected thread and shows it. A folder that is no
 /// git repository, or a git error, gives one line of text.
+///
+/// Git needs about 150 ms for a diff, in six processes, and that time must not stop the
+/// window. So a run that knows its own program (`App.exe`) starts the read in a child
+/// process and goes on. `App.poll_changes` takes the result when it is there. A run that does
+/// not know its program, for example a test, reads the diff in this call.
 pub fn App.load_changes(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    app.changes.clear()
-    if !app.has_thread() { return }
+    app.changes.cancel()
+    if !app.has_thread() {
+        app.changes.clear()
+        return
+    }
     let i = app.selected
+    let id = app.threads[i].id
     if app.turns.mode is .Canned {
         // The canned stream has no real folder. Show the diffs of the tool calls.
+        app.changes.clear()
+        app.changes.thread = id
         for m in app.threads[i].messages {
             for part in m.parts {
                 if part is .Tool { call } {
@@ -188,31 +254,149 @@ pub fn App.load_changes(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
     let cwd = app.threads[i].cwd.clone()
     if cwd.is_empty() {
+        app.changes.clear()
+        app.changes.thread = id
         app.changes.note = "This thread has no folder."
         return
     }
-    match try suture.gitx.discover(cwd) {
-        .Ok(found) => {
-            if found is .None {
-                app.changes.note = "${show_path(cwd, app.home)} is not a git repository."
-                return
-            }
+    // The changes of a thread start at the commit that its folder had before its first
+    // prompt, so a commit that the agent makes still shows. A thread with no such commit
+    // compares with the last commit.
+    let base = if app.threads[i].base_commit.is_empty() { "HEAD" } else { app.threads[i].base_commit.clone() }
+    if !app.exe.is_empty() {
+        app.changes.reads += 1
+        let out = "${app.temp_dir()}/suture-diff-${app.run_id}-${app.changes.reads}.txt"
+        let cmd = std.sys.command(app.exe)
+        cmd.args = ["--diff-of", cwd.clone(), "--base", base.clone(), "--out", out.clone(), "--detach"]
+        cmd.timeout_ns = 5_000_000_000
+        // This call starts the process that reads the diff and returns at once.
+        let started = false
+        if (try std.sys.run_capture_batch([cmd], 1)) is .Ok(results) {
+            started = results.len() == 1 && results[0].status == std.sys.Exit.Code(0)
         }
-        .Err(e) => {
-            app.changes.note = "Git did not run: ${first_line(e.message, 160)}"
+        if started {
+            // The diff of another thread goes away now. The diff of this thread stays in
+            // view until the new one is there.
+            if app.changes.thread != id {
+                app.changes.clear()
+                app.changes.thread = id
+            }
+            app.changes.jobs.push(DiffJob { thread: id, cwd, out })
             return
         }
+        // The program did not start. Read the diff here.
     }
-    match try suture.gitx.worktree_diff(cwd, "HEAD") {
-        .Ok(patch) => {
-            app.changes.patch = patch
+    app.changes.clear()
+    app.changes.thread = id
+    match read_diff(cwd, base) {
+        .Patch { text } => {
+            app.changes.patch = text
             app.show_changes()
         }
-        .Err(e) => {
-            // A repository with no commit has no base to compare with.
-            app.changes.note = "No diff: ${first_line(e.message, 160)}"
+        .NoRepository => app.changes.note = "${show_path(cwd, app.home)} is not a git repository."
+        .Failed { message } => app.changes.note = message
+    }
+}
+
+/// What a read of the diff of a folder gave.
+@derive(Eq, Show)
+pub enum DiffRead {
+    Patch { text: str }
+    NoRepository
+    /// One line for the panel.
+    Failed { message: str }
+}
+
+/// Reads the diff of the folder `cwd` against the commit `base`. A base commit that the
+/// repository does not have, for example after a rewrite of the history, gives the diff
+/// against the last commit.
+pub fn read_diff(cwd: str, base: str) -> DiffRead needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match try suture.gitx.discover(cwd) {
+        .Ok(found) => {
+            if found is .None { return .NoRepository }
+        }
+        .Err(e) => return .Failed { message: "Git did not run: ${first_line(e.message, 160)}" }
+    }
+    let read = try suture.gitx.worktree_diff(cwd, base)
+    if read is .Err(_) && base != "HEAD" { read = try suture.gitx.worktree_diff(cwd, "HEAD") }
+    match move read {
+        .Ok(text) => .Patch { text }
+        // A repository with no commit has no base to compare with.
+        .Err(e) => .Failed { message: "No diff: ${first_line(e.message, 160)}" }
+    }
+}
+
+/// The text of a result file of `--diff-of` for `result`.
+pub fn diff_result_text(result: DiffRead) -> str {
+    match result {
+        .Patch { text } => "${DIFF_OK}\n${text}"
+        .NoRepository => "${DIFF_NO_REPOSITORY}\n"
+        .Failed { message } => "${DIFF_FAILED} ${first_line(message, 400)}\n"
+    }
+}
+
+/// Reads the text of a result file of `--diff-of`.
+pub fn parse_diff_result(text: str) -> DiffRead {
+    let end = line_end(text, 0)
+    let head = text[0..end]
+    let rest = if end < text.len() { text[end + 1..text.len()].clone() } else { "" }
+    if head == DIFF_OK { return .Patch { text: rest } }
+    if head == DIFF_NO_REPOSITORY { return .NoRepository }
+    if head.starts_with(DIFF_FAILED) { return .Failed { message: head[DIFF_FAILED.len()..head.len()].trim() } }
+    .Failed { message: "No diff: the read of the changes gave no result." }
+}
+
+/// The folder for the result files of the diff reads: in the data folder, or in the
+/// temporary folder of the user when the run has no data folder.
+pub fn App.temp_dir(app: App) -> str needs { std.sys.Env } {
+    if !app.data.is_empty() { return "${app.data}/tmp" }
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let end = dir.len()
+    while end > 1 && dir.byte(end - 1) == 47u8 { end -= 1 }
+    dir[0..end].clone()
+}
+
+/// Looks for the result of the read of the diff that is in progress. When its file is
+/// there, the panel shows the result. Returns true when the panel changed.
+pub fn App.poll_changes(mut app: App) -> bool needs { std.sys.Fs } {
+    // A result that nobody waits for is removed when its process wrote it.
+    if app.changes.stale.len() > 0 {
+        let left: Vec<StaleFile> = []
+        for file in app.changes.stale {
+            // A file that never comes is given up after the time limit of a read.
+            let gone = (try std.sys.Fs.remove(file.path)) is .Ok(_)
+            if !gone && file.looks < CHANGES_MAX_LOOKS { left.push(StaleFile { path: file.path.clone(), looks: file.looks + 1 }) }
+        }
+        app.changes.stale = left
+    }
+    if app.changes.jobs.len() == 0 { return false }
+    app.changes.jobs[0].looks += 1
+    let path = app.changes.jobs[0].out.clone()
+    // The process writes the file under another name and renames it, so a file with this
+    // name is complete.
+    let result: DiffRead = match try std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) {
+        .Ok(bytes) => parse_diff_result(bytes.into_str_lossy())
+        .Err(_) => {
+            if app.changes.jobs[0].looks < CHANGES_MAX_LOOKS { return false }
+            .Failed { message: "No diff: the read of the changes did not end." }
         }
     }
+    // A file that does not go away now is tried again at the next look.
+    if (try std.sys.Fs.remove(path)) is .Err(_) && app.changes.stale.len() < 64 { app.changes.stale.push(StaleFile { path: path.clone() }) }
+    let .Some(job) = app.changes.jobs.try_pop() else { return false }
+    // The user selected another thread or closed the panel while git worked.
+    if !app.changes.open || !app.has_thread() || app.threads[app.selected].id != job.thread { return false }
+    app.changes.clear()
+    app.changes.thread = job.thread
+    match move result {
+        .Patch { text } => {
+            app.changes.patch = text
+            app.show_changes()
+        }
+        .NoRepository => app.changes.note = "${show_path(job.cwd, app.home)} is not a git repository."
+        .Failed { message } => app.changes.note = message
+    }
+    true
 }
 
 /// Makes the view of the Changes panel from the diff text, for the layout, the theme and
@@ -255,7 +439,8 @@ pub fn draw_changes(app: App, p: Palette, mut v: ui.View<Msg>) {
         } else {
             v.col("note", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
                 let note = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
-                v.text_box("text", if c.note.is_empty() { "No changes." } else { c.note }, .Fill, .Hug, note)
+                let line = if !c.note.is_empty() { c.note.clone() } else if c.reading() { "Reading the changes…" } else { "No changes." }
+                v.text_box("text", line, .Fill, .Hug, note)
             }
         }
     }

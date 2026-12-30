@@ -68,6 +68,49 @@ test "rule S5: a steer keeps the held queue held and cancels the open approval" 
     assert t.turn.last_request == .Some(suture.model.ClosedRequest { id: "r1", status: .Cancelled })
 }
 
+// Rule S5, the part that is Suture's own: the transcript says why the turn stops.
+test "rule S5: a steer leaves one line in the reply that it stops, in front of its message" {
+    let t = thread()
+    running_turn(mut t, "active")
+    let _ = step(mut t, .Agent { event: .TextDelta { text: "part of a reply" } })
+    let _ = step(mut t, say_steer("change course"))
+    assert t.messages.len() == 3
+    assert t.messages[1].parts == [
+        suture.model.Part.Text { md: "part of a reply" },
+        suture.model.Part.Notice { text: STOPPED_FOR_NEW_MESSAGE },
+    ]
+    assert t.messages[2].role == .User
+    // A steer that joins the restart adds its message and no second line (rule S9).
+    let _ = step(mut t, say_steer("and one more thing"))
+    assert t.messages.len() == 4
+    assert t.messages[3].role == .User
+    // A steer before the first event of the turn has its line too.
+    let early = thread()
+    running_turn(mut early, "active")
+    let _ = step(mut early, say_steer("change course"))
+    assert early.messages.len() == 3
+    assert early.messages[1].parts == [suture.model.Part.Notice { text: STOPPED_FOR_NEW_MESSAGE }]
+}
+
+// Rule T2 and V1: a tool call that a turn leaves open gets the status `Interrupted`.
+test "rule T2 and V1: a tool call that did not finish is interrupted, not failed" {
+    let t = thread()
+    busy(mut t)
+    let call = suture.model.ToolCall { id: "cmd:dev", name: "Bash", title: "vp dev", status: .Running }
+    let _ = step(mut t, .Agent { event: .ToolStarted { call } })
+    let _ = recover(mut t)
+    assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Interrupted
+    // A tool call that finished keeps its status.
+    let done = thread()
+    busy(mut done)
+    let ran = suture.model.ToolCall { id: "a", name: "Bash", title: "ls", status: .Running }
+    let _ = step(mut done, .Agent { event: .ToolStarted { call: ran } })
+    let _ = step(mut done, .Agent { event: .ToolUpdated { id: "a", status: .Failed, output: "no", diff: "" } })
+    let _ = step(mut done, .Stop)
+    let _ = step(mut done, interrupted())
+    assert done.messages[1].parts[0] is .Tool { call: c } && c.status == .Failed
+}
+
 // Rule S6. T3 Code: `resolveMessageDispatch`.
 test "rule S6: a steered slash command waits for its own turn" {
     let t = thread()
@@ -178,7 +221,7 @@ test "rule T2: a stopped turn ends its unfinished tool and leaves no error" {
     let _ = step(mut t, interrupted())
     assert t.status == .Idle
     assert t.error == ""
-    assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Failed
+    assert t.messages[1].parts[0] is .Tool { call: c } && c.status == .Interrupted
 }
 
 // Rule T4. T3 Code: `forceStopThread` in ThreadManagementService.ts.

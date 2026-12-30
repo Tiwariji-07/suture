@@ -92,9 +92,11 @@ test "the demo start shows every status and every part kind" {
                                 .Done => done = true
                                 .Failed => fail_tool = true
                                 .Denied => denied = true
+                                .Interrupted => {}
                             }
                             if !call.diff.is_empty() { diff = true }
                         }
+                        .Notice { .. } => {}
                     }
                 }
             }
@@ -186,5 +188,69 @@ test "--ask-delete shows the delete question of the selected thread" {
         let app = start_app(Args { demo: true, thread: 2, ask_delete: true }, "", "", "")
         assert app.confirm_delete == .Some(app.threads[app.selected].id)
         assert app.threads.len() == 6
+    }
+}
+
+test "the flags of the queue, the diff read and the timing report" {
+    let a = parse_args(["--send", "first", "--queue", "second", "--time-changes"])
+    assert a.error is .None
+    assert a.send == "first"
+    assert a.queue == "second"
+    assert a.time_changes
+    let d = parse_args(["--diff-of", "/work/x", "--base", "abc123", "--out", "/tmp/r.txt", "--detach"])
+    assert d.error is .None
+    assert d.diff_of == .Some("/work/x")
+    assert d.base == "abc123"
+    assert d.out == "/tmp/r.txt"
+    assert d.detach
+    assert parse_args(["--diff-of", "/work/x"]).base == "HEAD"
+    assert parse_args(["--queue"]).error == .Some("--queue needs a value")
+}
+
+test "--queue puts a prompt behind the turn of --send" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, thread: 5, send: "first", queue: "second" }, "", "", "")
+        let t = app.threads[app.selected]
+        assert t.turn.run == suture.model.Run.Running
+        assert t.turn.queue.len() == 1
+        assert t.turn.queue[0].text == "second"
+        assert !t.turn.queue[0].held
+        assert app.composer.text == ""
+        // With no turn, the flag does nothing.
+        let none = start_app(Args { demo: true, thread: 5, queue: "second" }, "", "", "")
+        assert none.threads[none.selected].turn.queue.is_empty()
+    }
+}
+
+test "the play steps for the queue, the buttons and the waits" {
+    let .Ok(steps) = parse_play("click:send; click:stop; click:allow; click:deny; click:codex; click:claude; click:queue-send:1; click:queue-edit:2; click:queue-up:3; click:queue-down:1; click:queue-remove:2; click:queue-cancel:1; until:idle:500; until:busy:1; until:approval:2; until:text:3; until:drained:4; shot:out.png") else { assert false; return }
+    assert steps.len() == 18
+    assert steps[0] == PlayStep.Click { target: .Send }
+    assert steps[6] == PlayStep.Click { target: .Queue { control: .SendNow, row: 1 } }
+    assert steps[10] == PlayStep.Click { target: .Queue { control: .Remove, row: 2 } }
+    assert steps[12] == PlayStep.Until { what: .Idle, ms: 500 }
+    assert steps[16] == PlayStep.Until { what: .Drained, ms: 4 }
+    assert steps[17] == PlayStep.Shot { path: "out.png" }
+    assert parse_play("click:queue-send") == .Err("click:queue-send")
+    assert parse_play("click:queue-jump:1") == .Err("click:queue-jump:1")
+    assert parse_play("until:idle") == .Err("until:idle")
+    assert parse_play("until:asleep:5") == .Err("until:asleep:5")
+    assert parse_play("shot:") == .Err("shot:")
+}
+
+test "the play state says how the turn of the selected thread is" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true, thread: 5 }, "", "", "")
+        assert play_reached(app, .Idle)
+        assert play_reached(app, .Drained)
+        assert !play_reached(app, .Busy)
+        assert play_turn(app).starts_with("idle outcome=none queue=[]")
+        let busy = start_app(Args { demo: true, thread: 5, send: "first", queue: "second", ticks: 40 }, "", "", "")
+        assert play_reached(busy, .Busy)
+        assert play_reached(busy, .Text)
+        assert !play_reached(busy, .Drained)
+        assert !play_reached(busy, .Approval)
+        assert play_turn(busy).starts_with("running outcome=none queue=[second]")
+        assert play_state(busy).contains("turn=running")
     }
 }

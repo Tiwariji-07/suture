@@ -7,6 +7,10 @@ pub struct Settings {
     pub default_provider: suture.model.Provider = .Claude,
     pub default_model: str = "",
     pub projects: Vec<str> = [],
+    /// Height of the terminal panel in points. Zero means that the user never changed it.
+    pub terminal_height: f32 = 0.0,
+    /// What Enter does with a prompt while a turn runs: "steer" or "queue".
+    pub follow_up: str = "steer",
 }
 
 @derive(Show)
@@ -20,9 +24,11 @@ pub struct ThreadList {
     pub errors: Vec<Error> = [],
 }
 
-// Versions 0 and 1 have no turn field. The JSON decoder uses the default on Thread.
-priv const THREAD_VERSION: u64 = 2
-priv const SETTINGS_VERSION: u64 = 1
+// Versions 0 and 1 have no turn field. Version 2 has no project folder and no base commit.
+// The JSON decoder uses the defaults on Thread.
+priv const THREAD_VERSION: u64 = 3
+// Version 1 has no terminal height and no follow-up choice. The decoder uses the defaults.
+priv const SETTINGS_VERSION: u64 = 2
 
 @derive(std.Json)
 priv struct Record<T> {

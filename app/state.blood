@@ -49,10 +49,45 @@ pub enum Msg {
     Paste
     /// Copies the text of one message to the clipboard.
     CopyMessage { thread: u64, msg: u64 }
+    /// Sends the composer text with the default delivery (Enter).
     Send
+    /// Sends the composer text with the other delivery (Cmd+Enter, Cmd+click): while a turn
+    /// runs, it queues the prompt when the default is to steer, and steers when the default
+    /// is to queue.
+    SendAlt
+    /// A click on the send button: the other delivery when the Cmd key is down.
+    SendClick
     Stop
+    /// Escape: ends the edit of a queued prompt, or stops the turn when the composer is empty.
+    Escape
+    /// The timer of the interrupt number `stop` of this thread: `STOP_CONFIRM_MS` passed.
+    StopCheck { thread: u64, stop: u64 }
     Approve
     Deny
+    /// Sets the delivery that Enter gives a prompt while a turn runs.
+    PickFollowUp { steer: bool }
+    /// The Cmd key went down or up while the composer has the keyboard.
+    ComposerMods { cmd: bool }
+    /// "Send now" on a queued prompt of the selected thread.
+    QueueSend { id: u64 }
+    /// "Send now" on the first queued prompt (Cmd+Shift+Enter).
+    QueueSendFirst
+    /// Puts a queued prompt in the composer for an edit.
+    QueueEdit { id: u64 }
+    /// Edits the last queued prompt (Option+Up in the composer).
+    QueueEditLast
+    /// Ends the edit of a queued prompt and changes nothing.
+    QueueEditCancel
+    /// Moves a queued prompt one place up or down.
+    QueueMove { id: u64, up: bool }
+    /// Removes a queued prompt.
+    QueueRemove { id: u64 }
+    /// Shows all rows of a long queue, or the first rows only.
+    QueueShowAll { on: bool }
+    /// Releases the held queue of the selected thread.
+    ResumeQueue
+    /// The timer of notice number `n` ended.
+    NoticeDone { n: u64 }
     PickProvider { provider: suture.model.Provider }
     /// Asks the loop for the folder picker. The loop answers with `FolderPicked`.
     PickFolder
@@ -67,6 +102,8 @@ pub enum Msg {
     ChangesSplit { on: bool }
     /// An event of the diff view in the Changes panel.
     ChangesView { ev: DiffEv }
+    /// The timer of a read of the diff that is in progress in another process.
+    ChangesPoll
     /// An event of the diff view in the tool card `key`.
     CardView { key: CardKey, ev: DiffEv }
     /// The window has a new size, in points.
@@ -153,6 +190,11 @@ pub struct App {
     pub confirm_delete: Option<u64> = .None
     /// The Changes panel.
     pub changes: Changes = Changes {}
+    /// The path of this program, for the process that reads a diff. Empty when the run
+    /// does not know it, and then the diff is read on the loop.
+    pub exe: str = ""
+    /// A number for this run of the app, for the names of its temporary files.
+    pub run_id: u64 = 0
     /// The diff views of the open tool cards.
     pub card_diffs: Vec<CardDiff> = []
     /// Messages from a place where `on` can not run. The loop passes them to `on`.
@@ -169,6 +211,20 @@ pub struct App {
     /// Counts the messages that can move the parts of the message list. The loop reads
     /// the places of the Markdown documents again after each change.
     pub shape: u64 = 0
+    /// The delivery that Enter gives a prompt while a turn runs: steer when true, queue
+    /// when false. T3 Code: the setting `followUpBehavior`, which starts as steer.
+    pub follow_up_steer: bool = true
+    /// True while the Cmd key is down in the composer. The send button then shows the
+    /// other delivery.
+    pub composer_cmd: bool = false
+    /// The line above the composer, for example why the rules refused a command.
+    pub notice: Option<Notice> = .None
+    /// Counts the notices.
+    pub notices: u64 = 0
+    /// The queued prompt that the composer edits.
+    pub queue_edit: Option<QueueEdit> = .None
+    /// True when a long queue shows all its rows.
+    pub queue_all: bool = false
 }
 
 /// Adds an empty thread in `app.cwd` and selects it. Saves nothing.
@@ -193,11 +249,16 @@ pub fn App.has_thread(app: App) -> bool { app.selected < app.threads.len() }
 /// True when the card or thinking block with `key` is open.
 pub fn App.is_open(app: App, key: CardKey) -> bool { app.open.contains(key) }
 
-/// True when the selected thread has a turn that the user can stop.
+/// True when the selected thread has a turn: it runs, or a stop or a restart is in progress.
 pub fn App.busy(app: App) -> bool {
     if !app.has_thread() { return false }
-    let s = app.threads[app.selected].status
-    s == .Running || s == .WaitingApproval
+    app.threads[app.selected].turn.has_driver()
+}
+
+/// True when a stop of the turn of the selected thread is in progress.
+pub fn App.stopping(app: App) -> bool {
+    if !app.has_thread() { return false }
+    app.threads[app.selected].turn.run is .Stopping { reason: _ }
 }
 
 /// The project folders of the sidebar: first the folders of the threads, in the order of
@@ -230,6 +291,9 @@ priv fn App.select(mut app: App, index: u64) needs { std.sys.Fs, std.sys.Env, st
     // A terminal that goes out of view gives the keyboard back.
     app.blur_terminals()
     app.terms.keys_for = .None
+    // The composer is one for all threads, so an edit of a queued prompt ends here.
+    app.end_queue_edit()
+    app.queue_all = false
     app.selected = index
     // The next new thread starts in the project of the thread that the user looks at.
     app.cwd = app.project_of(app.threads[index].cwd)
@@ -259,37 +323,6 @@ priv fn toggle<T: std.Eq>(mut items: Vec<T>, move item: T) {
     items.push(move item)
 }
 
-/// Sends the composer text as the prompt of the selected thread and starts a turn.
-priv fn App.send(mut app: App) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
-    if !app.has_thread() || app.busy() || app.composer.is_blank() { return }
-    let i = app.selected
-    if app.threads[i].cwd.is_empty() && !(app.turns.mode is .Canned) {
-        // An agent needs a folder. The draft stays until the user picks one.
-        app.pick_request = true
-        return
-    }
-    let prompt = app.composer.text.trim()
-    if app.threads[i].messages.is_empty() { app.threads[i].title = first_line(prompt, TITLE_MAX) }
-    app.threads[i].push_user(prompt)
-    app.composer.apply(.Clear)
-    app.follow = true
-    app.rev += 1
-    if app.worktree_for == .Some(app.threads[i].id) {
-        if app.make_worktree(i) is .Some(message) {
-            // The choice stays on, so the next prompt tries again.
-            app.threads[i].apply(.Failed { message })
-            app.save_thread(i)
-            return
-        }
-        app.worktree_for = .None
-    }
-    app.turns.start(mut app.threads[i], prompt)
-    app.save_thread(i)
-}
-
-/// Bytes of the first prompt that the title of a thread keeps.
-pub const TITLE_MAX: u64 = 48
-
 /// Adds an empty thread in `cwd`, selects it and saves it.
 pub fn App.open_thread(mut app: App, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     app.cwd = cwd.clone()
@@ -300,11 +333,17 @@ pub fn App.open_thread(mut app: App, cwd: str) needs { std.sys.Fs, std.sys.Env, 
     if app.changes.open { app.load_changes() }
 }
 
-/// Deletes the thread with `id`: its turn, its file and its row. The app keeps one thread.
-priv fn App.delete_thread(mut app: App, id: u64) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Deletes the thread with `id`: its turn, its file, its worktree and its row. The app
+/// keeps one thread.
+priv fn App.delete_thread(mut app: App, id: u64, mut cmds: ui.Cmds<Msg>) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(i) = thread_index(app.threads, id) else { return }
     let was = if app.has_thread() { app.threads[app.selected].id } else { 0u64 }
-    app.turns.drop_thread(id)
+    // The rules end a turn in progress and close its driver (rule T8).
+    let _ = app.feed(i, .Close, mut cmds)
+    if app.queue_edit is .Some(edit) {
+        if edit.thread == id { app.end_queue_edit() }
+    }
+    let kept = app.remove_worktree(i)
     drop_at(mut app.threads, i)
     app.open.retain { k => k.thread != id }
     app.md.drop_thread(id)
@@ -326,12 +365,8 @@ priv fn App.delete_thread(mut app: App, id: u64) needs { suture.agent.Native, st
     app.rev += 1
     app.save_settings()
     if app.changes.open { app.load_changes() }
-}
-
-/// Runs after the turn of the thread at `i` ended: saves it and reads the changes again.
-priv fn App.turn_ended(mut app: App, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    app.save_thread(i)
-    if app.changes.open && app.selected == i { app.load_changes() }
+    // The line is for no thread, because its thread is gone.
+    if kept is .Some(line) { app.tell(0, line, mut cmds) }
 }
 
 /// Changes the state for one message. This is the only function that handles a `Msg`.
@@ -340,7 +375,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     // Only a second click on the same button confirms a delete. Events that the user did
     // not make keep the question open.
     let passive = msg is .DeleteThread { .. } | .Tick | .AgentWake { .. } | .Resized { .. } | .ComposerFocus { .. } | .ChangesView { .. } | .CardView { .. }
-        | .CopyDone { .. } | .Term { .. } | .TermWake | .TermEdge { .. } | .TermExited { .. }
+        | .CopyDone { .. } | .Term { .. } | .TermWake | .TermEdge { .. } | .TermExited { .. } | .StopCheck { .. } | .NoticeDone { .. } | .ComposerMods { .. } | .ChangesPoll
     if !passive { app.confirm_delete = .None }
     match move msg {
         .NewThread => {
@@ -359,7 +394,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .DeleteThread { id } => {
             if app.confirm_delete == .Some(id) {
                 app.confirm_delete = .None
-                app.delete_thread(id)
+                app.delete_thread(id, mut cmds)
             } else if thread_index(app.threads, id) is .Some(_) {
                 app.confirm_delete = .Some(id)
             }
@@ -374,6 +409,8 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .ComposerFocus { on } => {
             app.composer_focused = on
             if on { app.terms.had_keys = false }
+            // The composer does not see the Cmd key go up while it has no keyboard.
+            if !on { app.composer_cmd = false }
             return
         }
         .Paste => app.paste_request = true
@@ -384,30 +421,110 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 }
             }
         }
-        .Send => app.send()
+        .Send => app.send(false, mut cmds)
+        .SendAlt => app.send(true, mut cmds)
+        .SendClick => {
+            app.send(app.composer_cmd, mut cmds)
+            // The click took the keyboard from the composer.
+            cmds.focus(composer_id())
+        }
         .Stop => {
-            if app.busy() {
-                let i = app.selected
-                app.turns.stop(mut app.threads[i])
-                app.rev += 1
-                app.turn_ended(i)
+            // A second Stop while a stop is in progress is the force stop (rule T4).
+            if app.busy() { let _ = app.act(.Stop, mut cmds) }
+        }
+        .Escape => {
+            // T3 Code: `thread.stop` on Escape when the composer is empty.
+            if app.queue_edit is .Some(_) {
+                app.end_queue_edit()
+            } else if app.busy() && app.composer.is_blank() {
+                let _ = app.act(.Stop, mut cmds)
             }
         }
-        .Approve => app.answer(true)
-        .Deny => app.answer(false)
-        .PickProvider { provider } => {
-            app.provider = provider
-            if app.has_thread() && !app.busy() {
-                let i = app.selected
-                if app.threads[i].provider != provider {
-                    app.threads[i].provider = provider
-                    // The model and the session belong to the old provider.
-                    app.threads[i].model = ""
-                    app.threads[i].session_id = ""
-                    app.save_thread(i)
+        .StopCheck { thread, stop } => {
+            // The timer of an interrupt whose turn ended, or whose driver is gone, does nothing.
+            if app.turns.stop_is_current(thread, stop) {
+                if thread_index(app.threads, thread) is .Some(i) {
+                    let _ = app.feed(i, .StopUnconfirmed, mut cmds)
+                    app.rev += 1
                 }
             }
+        }
+        .Approve => app.answer(true, mut cmds)
+        .Deny => app.answer(false, mut cmds)
+        .PickFollowUp { steer } => {
+            app.follow_up_steer = steer
             app.save_settings()
+            cmds.focus(composer_id())
+            return
+        }
+        .ComposerMods { cmd } => {
+            app.composer_cmd = cmd
+            return
+        }
+        .QueueSend { id } => {
+            app.queue_send(id, mut cmds)
+            cmds.focus(composer_id())
+        }
+        .QueueSendFirst => {
+            // T3 Code: `steerNext`. The key does nothing when no prompt waits.
+            if app.has_thread() && app.threads[app.selected].turn.queue.len() > 0 {
+                let first = app.threads[app.selected].turn.queue[0].id
+                let can = can_send_now(app.threads[app.selected], 0)
+                if can && app.editing(app.selected) != .Some(first) { app.queue_send(first, mut cmds) }
+            }
+        }
+        .QueueEdit { id } => app.begin_queue_edit(id, mut cmds)
+        .QueueEditLast => {
+            // T3 Code: `editLatest`.
+            if app.has_thread() && app.threads[app.selected].turn.queue.len() > 0 {
+                let n = app.threads[app.selected].turn.queue.len()
+                let last = app.threads[app.selected].turn.queue[n - 1].id
+                app.begin_queue_edit(last, mut cmds)
+            }
+        }
+        // A click on a control of the queue takes the keyboard from the composer. T3 Code
+        // keeps the composer in focus, so the keyboard goes back.
+        .QueueEditCancel => {
+            app.end_queue_edit()
+            cmds.focus(composer_id())
+        }
+        .QueueMove { id, up } => {
+            app.queue_move(id, up, mut cmds)
+            cmds.focus(composer_id())
+        }
+        .QueueRemove { id } => {
+            let _ = app.act(.CancelQueued { id }, mut cmds)
+            cmds.focus(composer_id())
+        }
+        .QueueShowAll { on } => {
+            app.queue_all = on
+            app.rev += 1
+            cmds.focus(composer_id())
+        }
+        .ResumeQueue => {
+            let fed = app.act(.ResumeQueue, mut cmds)
+            if fed.started { app.follow = true }
+            cmds.focus(composer_id())
+        }
+        .NoticeDone { n } => {
+            if app.notice is .Some(shown) {
+                if shown.n == n { app.notice = .None }
+            }
+        }
+        .PickProvider { provider } => {
+            // The rules refuse the other provider while a turn runs (rule P3). The model
+            // of a thread belongs to its provider, so the other provider starts with its
+            // default model.
+            let refused = false
+            if app.has_thread() {
+                let same = app.threads[app.selected].provider == provider
+                let model = if same { app.threads[app.selected].model.clone() } else { "" }
+                refused = app.act(.Select { provider, model }, mut cmds).refused
+            }
+            if !refused {
+                app.provider = provider
+                app.save_settings()
+            }
         }
         .PickFolder => app.pick_request = true
         .FolderPicked { path } => {
@@ -422,7 +539,12 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .ToggleChanges => {
             app.changes.open = !app.changes.open
-            if app.changes.open { app.load_changes() } else { app.changes.clear() }
+            if app.changes.open {
+                app.load_changes()
+            } else {
+                app.changes.cancel()
+                app.changes.clear()
+            }
             app.rev += 1
         }
         .ChangesSplit { on } => {
@@ -433,6 +555,10 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
         }
         .ChangesView { ev } => app.changes.apply(ev)
+        .ChangesPoll => {
+            if !app.poll_changes() { return }
+            app.rev += 1
+        }
         .CardView { key, ev } => {
             for i in 0..app.card_diffs.len() {
                 if app.card_diffs[i].key == key { app.card_diffs[i].apply(ev) }
@@ -455,15 +581,8 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             app.follow = true
             app.rev += 1
         }
-        .Tick => {
-            if app.turns.tick(mut app.threads) { app.rev += 1 }
-        }
-        .AgentWake { thread } => {
-            let .Some(i) = thread_index(app.threads, thread) else { return }
-            let woke = app.turns.wake(mut app.threads[i])
-            if woke.changed { app.rev += 1 }
-            if woke.ended { app.turn_ended(i) }
-        }
+        .Tick => app.tick(mut cmds)
+        .AgentWake { thread } => app.wake(thread, mut cmds)
         .OpenLink { href } => {
             // Any other address stays text: a click on it does nothing.
             if opens_in_browser(href) { app.open_request = .Some(href) }
@@ -500,7 +619,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 }
                 .End => {
                     app.terms.dragging = false
-                    app.save_layout()
+                    app.save_settings()
                     // The press on the edge took the keyboard. It goes back where it was.
                     if app.terms.had_keys && app.term_shown() {
                         cmds.focus(term_id(app.threads[app.selected].id))
@@ -524,14 +643,10 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     app.shape += 1
 }
 
-priv fn App.answer(mut app: App, allow: bool) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn App.answer(mut app: App, allow: bool, mut cmds: ui.Cmds<Msg>) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !app.has_thread() { return }
-    let i = app.selected
-    if app.threads[i].approval is .None { return }
-    app.turns.answer(mut app.threads[i], allow)
-    app.rev += 1
-    // A request that no turn holds ends the turn here.
-    if app.threads[i].status == .Idle { app.turn_ended(i) }
+    let request_id = if app.threads[app.selected].approval is .Some(approval) { approval.request_id.clone() } else { return }
+    let _ = app.act(.AnswerApproval { request_id, allow }, mut cmds)
 }
 
 /// The text parts of a message, with an empty line between two parts.
