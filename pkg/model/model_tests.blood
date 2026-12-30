@@ -134,3 +134,57 @@ test "a thread of an earlier version decodes with the defaults of the new fields
     assert t.loads_sessions
     assert t.turn.parked.len() == 0
 }
+
+test "a stamp gives its time to the new messages, the reply and the thread" {
+    let t = Thread.new(1, "t", .Claude)
+    t.push_user("first")
+    t.stamp(0, 1000)
+    t.start_turn_at(1000)
+    assert t.messages[0].at == 1000 && t.messages[0].end == 0
+    assert t.updated_at == 1000 && t.turn_started_at == 1000
+    // The reply is made by its first event. Each later event moves its end.
+    t.apply(.TextDelta { text: "Hello" })
+    t.stamp(1, 4000)
+    t.apply(.TextDelta { text: ", world" })
+    t.stamp(2, 18_500)
+    assert t.messages[0].at == 1000
+    assert t.messages[1].at == 4000 && t.messages[1].end == 18_500
+    assert t.updated_at == 18_500
+    assert t.worked_ms(1) == .Some(17_500)
+    // A prompt is no reply, and an index past the end has no time.
+    assert t.worked_ms(0) is .None
+    assert t.worked_ms(9) is .None
+}
+
+test "a stamp with no clock records nothing, and a time that is not known gives no length" {
+    let t = Thread.new(1, "t", .Claude)
+    t.push_user("first")
+    t.apply(.TextDelta { text: "reply" })
+    t.stamp(0, 0)
+    t.start_turn_at(0)
+    assert t.messages[0].at == 0 && t.messages[1].end == 0
+    assert t.updated_at == 0 && t.turn_started_at == 0
+    assert t.worked_ms(1) is .None
+    // The reply has an end, and its prompt has no time.
+    t.stamp(2, 5000)
+    assert t.messages[1].end == 5000
+    assert t.worked_ms(1) is .None
+}
+
+test "the times and the diff counts of a thread survive a JSON round trip" {
+    let t = Thread.new(3, "t", .Codex)
+    t.push_user("go")
+    t.stamp(0, 1_800_000_000_000)
+    t.apply(.TextDelta { text: "done" })
+    t.stamp(1, 1_800_000_009_000)
+    assert !t.diff_known
+    t.set_diff_counts(1473, 12)
+    let back = std.json.decode<Thread>(std.json.encode(t))?
+    assert back == t
+    assert back.added == 1473 && back.removed == 12 && back.diff_known
+    assert back.worked_ms(1) == .Some(9000)
+    // A thread of an earlier version has none of these fields.
+    let old = r#"{"id":7,"title":"old","provider":"Claude","messages":[{"role":"User","parts":[]}]}"#
+    let early = std.json.decode<Thread>(old)?
+    assert early.messages[0].at == 0 && early.updated_at == 0 && !early.diff_known
+}

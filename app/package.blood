@@ -18,5 +18,6 @@ Package {
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "suture.termview", source: .Path { path: "../pkg/termview" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "suture.mdview", source: .Path { path: "../pkg/mdview" }, allow_ffi: true }
+        Dep { name: "svg", source: .Blood }
     ]
 }

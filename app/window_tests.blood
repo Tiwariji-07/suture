@@ -459,7 +459,9 @@ test "the layout switch shows the panel side by side, and a thread with no diff 
         assert app.panel_covers()
         frame(mut small, app)
         let .Some(alone) = small.rect_of(changes_panel()) else { assert false; return }
-        assert alone.x == SIDEBAR_W + 1.0
+        // A window this small has the sidebar at its minimum width, as in T3 Code.
+        assert app.side_w() == SIDEBAR_MIN_W
+        assert alone.x == app.side_w() + 1.0
         assert alone.x + alone.w == WINDOW_MIN_W
         assert small.rect_of(ui.key("root").child("main")) is .None
         // Its close button brings the chat column back.

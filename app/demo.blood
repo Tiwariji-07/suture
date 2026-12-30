@@ -29,6 +29,31 @@ priv fn thread(id: u64, title: str, provider: suture.model.Provider, model: str,
     t
 }
 
+/// The time that a demo run has as "now": 2026-12-30 12:55 UTC. The built-in threads have
+/// their times before it, so a screenshot of a demo run is the same on each day.
+pub const DEMO_NOW_MS: i64 = 1798635300000
+
+/// Gives the messages of a built-in thread their times. The last event of the thread was
+/// `ago_s` seconds before `DEMO_NOW_MS`, each turn took `worked_s` seconds, and a turn
+/// started five minutes after the turn before it ended.
+priv fn clock(mut t: suture.model.Thread, ago_s: i64, worked_s: i64) {
+    let cursor = DEMO_NOW_MS - ago_s * 1000
+    t.updated_at = cursor
+    let m = t.messages.len()
+    while m > 0 {
+        m -= 1
+        if t.messages[m].role == .Assistant {
+            t.messages[m].end = cursor
+            t.messages[m].at = cursor - worked_s * 1000 + 2000
+        } else {
+            let start = cursor - worked_s * 1000
+            t.messages[m].at = start
+            t.turn_started_at = std.num.max(t.turn_started_at, start)
+            cursor = start - 300000
+        }
+    }
+}
+
 priv const THEME_DIFF: str = "--- a/app/theme.blood\n+++ b/app/theme.blood\n@@ -64,6 +64,23 @@ pub fn Palette.dark() -> Palette {\n     }\n }\n \n+/// The light theme: a zinc-25 canvas and white raised surfaces.\n+pub fn Palette.light() -> Palette {\n+    let bg = hex(0xfcfcfc)\n+    let fg = hex(0x18181b)\n+    Palette {\n+        bg\n+        sidebar: hex(0xfafafa)\n+        card: hex(0xffffff)\n+        fg\n+        muted: hex(0x71717b)\n+        border: hex(0xe4e4e7)\n+    }\n+}\n+\n /// Returns the palette for the theme flag of the app.\n-pub fn palette() -> Palette { Palette.dark() }\n+pub fn palette(dark: bool) -> Palette {\n+    if dark { Palette.dark() } else { Palette.light() }\n+}"
 
 /// The threads that `--demo` starts with.
@@ -54,6 +79,10 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
         ])
     ]
 
+    clock(mut done, 600, 17)
+    // The diff of the edit above: 17 lines added and 1 removed.
+    done.set_diff_counts(17, 1)
+
     let running = thread(2, "Fix the flaky reducer test", .Codex, "gpt-6.3-astra", suture_dir)
     running.status = .Running
     running.turn.run = .Running
@@ -67,6 +96,9 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
             tool("demo-2-read", "Read", "pkg/model/model.blood", .Running, "", "")
         ])
     ]
+
+    // The turn runs for 12 seconds.
+    clock(mut running, 0, 12)
 
     let waiting = thread(3, "Update the release notes", .Claude, "claude-sonnet-5-6", suture_dir)
     waiting.status = .WaitingApproval
@@ -85,6 +117,8 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
         detail: "Add 3 rows to the table of command-line flags"
     })
 
+    clock(mut waiting, 31, 6)
+
     let failed = thread(4, "Port the tokenizer to views", .Codex, "gpt-6.3-astra", blood_dir)
     failed.status = .Failed
     failed.error = "The agent stopped: the process ended with status 1 before the turn was complete."
@@ -98,6 +132,9 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
         ])
     ]
 
+    clock(mut failed, 4 * 3600, 48)
+    failed.set_diff_counts(1473, 12)
+
     let idle = thread(5, "Explain the frame phases", .Claude, "claude-opus-5-6", blood_dir)
     idle.messages = [
         user("How does pkg/ui decide between a rebuild, a relayout and a paint?")
@@ -105,6 +142,8 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
             text("Each input asks for the smallest frame that can show its result.\n\nA message from the app asks for a rebuild, because the draw function must run again. A resize asks for a relayout: the declared tree is the same, and only the rectangles change. A scroll or a hover asks for a paint: the layout is the same, and only an offset or a color changes.\n\nThe scene joins the requests of one turn and keeps the largest.")
         ])
     ]
+
+    clock(mut idle, 86400, 9)
 
     let notes = thread(6, "Sort the meeting notes", .Claude, "claude-haiku-5-5", notes_dir)
     notes.messages = [
@@ -114,6 +153,8 @@ pub fn demo_threads() -> Vec<suture.model.Thread> {
             text("There are 5 notes in 4 weeks. I wrote week-49.md, week-50.md, week-51.md and week-52.md, and I kept the daily files.")
         ])
     ]
+
+    clock(mut notes, 6 * 86400, 75)
 
     [done, running, waiting, failed, idle, notes]
 }

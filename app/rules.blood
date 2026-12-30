@@ -61,6 +61,8 @@ pub fn App.feed(mut app: App, i: u64, move input: suture.turns.Input, mut cmds: 
     let out = Fed {}
     if i >= app.threads.len() { return out }
     let id = app.threads[i].id
+    // The rules read no clock. The window gives the time to what they add.
+    let had = app.threads[i].messages.len()
     let work: Vec<suture.turns.Input> = [input]
     while work.len() > 0 {
         let .Some(next) = work.try_remove(0) else { break }
@@ -101,6 +103,8 @@ pub fn App.feed(mut app: App, i: u64, move input: suture.turns.Input, mut cmds: 
     if app.queue_edit is .Some(edit) {
         if edit.thread == id && app.threads[i].turn.find(edit.id) is .None { app.queue_edit = .None }
     }
+    app.threads[i].stamp(had, app.now_ms)
+    if out.started { app.threads[i].start_turn_at(app.now_ms) }
     if out.closed && app.changes.open && app.selected == i { app.load_changes() }
     out
 }

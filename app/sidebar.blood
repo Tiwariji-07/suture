@@ -4,7 +4,7 @@ namespace suture
 /// Draws the sidebar.
 pub fn draw_sidebar(app: App, p: Palette, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(p.sidebar) })
-    v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style: side }) { mut v =>
+    v.col("side", ui.Box { w: .Fixed(app.side_w()), h: .Fill, style: side }) { mut v =>
         draw_sidebar_top(app, p, mut v)
         let list_pad = ui.Insets { left: SIDEBAR_INSET, top: 0.0, right: SIDEBAR_INSET, bottom: SIDEBAR_INSET }
         v.scroll("threads", ui.Box { h: .Fill, pad: list_pad }) { mut v =>
@@ -23,11 +23,11 @@ priv fn draw_warnings(app: App, p: Palette, mut v: ui.View<Msg>) {
     if app.warnings.is_empty() { return }
     let pad = ui.Insets { left: SIDEBAR_INSET + SIDEBAR_ROW_INSET, top: 6.0, right: SIDEBAR_INSET + 2.0, bottom: 2.0 }
     v.col("warnings", ui.Box { gap: 4.0, pad }) { mut v =>
-        let text = v.style(ui.Style { color: .Some(p.warning), font: font_small() })
+        let text = v.style(ui.Style { color: .Some(p.warning_fg), font: font_small() })
         let shown = std.num.min(app.warnings.len(), WARNINGS_MAX)
         for i in 0..shown {
             v.row_ix(i, ui.Box { h: .Fixed(LEADING_XS), align: .Center, gap: 6.0 }) { mut v =>
-                icon(mut v, "icon", "exclamationmark.triangle.fill", 11.0, p.warning)
+                icon(mut v, "icon", "exclamationmark.triangle.fill", 11.0, p.warning_fg)
                 v.text_box("line", app.warnings[i], .Fill, .Fixed(LEADING_XS), text)
             }
         }
@@ -137,7 +137,7 @@ priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
         v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(ICON), align: .Center, justify: .Center }) { mut v =>
             draw_thread_mark(p, mark, mut v)
         }
-        let ink = if asking { p.error } else if selected { p.fg } else { ui.Color.over_srgb(p.sidebar, p.fg, 0.8) }
+        let ink = if asking { p.error_fg } else if selected { p.fg } else { ui.Color.over_srgb(p.sidebar, p.fg, 0.8) }
         let title = v.style(ui.Style { color: .Some(ink), font: if selected { font_ui_medium() } else { font_ui() } })
         v.text_box("title", if asking { "Delete this thread?" } else { one_line(app.threads[i].title) }, .Fill, .Fixed(20.0), title)
         if !asking {
@@ -152,7 +152,7 @@ priv fn draw_thread_row(app: App, p: Palette, i: u64, mut v: ui.View<Msg>) {
             }
             v.row("delete", ui.Box { w: .Fixed(ROW_ACTION), h: .Fixed(ROW_ACTION), align: .Center, justify: .Center, style: del }) { mut v =>
                 v.on_click(Msg.DeleteThread { id })
-                icon(mut v, "icon", "trash", 12.0, if asking { p.error } else { p.muted })
+                icon(mut v, "icon", "trash", 12.0, if asking { p.error_fg } else { p.muted })
             }
         }
     }
@@ -165,11 +165,19 @@ pub fn draw_thread_mark(p: Palette, mark: Mark, mut v: ui.View<Msg>) {
     match mark {
         .Running | .Restarting => spinner(mut v, "run", ICON_SM, p.running)
         .Stopping => icon(mut v, "stop", "stop.circle", ICON_SM, p.muted)
-        .Waiting => icon(mut v, "wait", "exclamationmark.shield.fill", ICON_SM, p.warning)
-        .Failed => icon(mut v, "fail", "exclamationmark.triangle.fill", ICON_SM, p.error)
+        .Waiting => icon(mut v, "wait", "exclamationmark.shield.fill", ICON_SM, p.warning_fg)
+        .Failed => icon(mut v, "fail", "exclamationmark.triangle.fill", ICON_SM, p.error_fg)
         .Idle => {
             let dot = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.sidebar, p.muted, 0.45)), corners: .Capsule })
             v.rect("idle", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot })
         }
+    }
+}
+
+/// The body of a menu of the sidebar (`Menu.Filter`, `Menu.Group` and `Menu.Thread`), which
+/// `draw_overlays` shows in the menu surface. The filter menu holds "Open folder".
+pub fn draw_side_menu(app: App, p: Palette, mut v: ui.View<Msg>) {
+    if app.menu_is(.Filter) {
+        menu_item(p, mut v, "open", MenuItem { icon_name: "folder-plus", label: "Open folder", keys: "⌘O" }, Msg.PickFolder)
     }
 }

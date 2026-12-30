@@ -257,3 +257,50 @@ test "the play state says how the turn of the selected thread is" {
         assert play_state(busy).contains("turn=running")
     }
 }
+
+test "the play steps that name a node by its path" {
+    let .Ok(steps) = parse_play("click:id:side/head/toggle; hover:side/threads/group#0/thread#3; drag:id:side/strip:44:0; drag:id:side/strip:-230:8; drag:-40") else { assert false; return }
+    assert steps.len() == 5
+    assert steps[0] == PlayStep.ClickNode { node: "side/head/toggle" }
+    assert steps[1] == PlayStep.Hover { node: "side/threads/group#0/thread#3" }
+    assert steps[2] == PlayStep.DragNode { node: "side/strip", dx: 44.0, dy: 0.0 }
+    assert steps[3] == PlayStep.DragNode { node: "side/strip", dx: -230.0, dy: 8.0 }
+    // The drag of the terminal edge stays as it was.
+    assert steps[4] == PlayStep.Drag { dy: -40.0 }
+    assert parse_play("click:id:") == .Err("click:id:")
+    assert parse_play("hover:") == .Err("hover:")
+    assert parse_play("drag:id:side/strip:44") == .Err("drag:id:side/strip:44")
+    assert parse_play("drag:id::4:4") == .Err("drag:id::4:4")
+    assert parse_play("drag:id:side/strip:a:0") == .Err("drag:id:side/strip:a:0")
+    // A path gives the id that the draw files make with `child` and `index`.
+    assert play_node_id("side/head/toggle") == ui.key("root").child("side").child("head").child("toggle")
+    assert play_node_id("side/threads/group#0/thread#3") == ui.key("root").child("side").child("threads").child("group").index(0).child("thread").index(3)
+    assert play_node_id("") == ui.key("root")
+    assert play_node_id("/main//composer/") == ui.key("root").child("main").child("composer")
+}
+
+test "the play state says how the shared look parts are" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true }, "", "", "")
+        let cmds = ui.Cmds.new<Msg>()
+        let look = play_look(app)
+        assert look.contains("sidebar=256 search=\"\" hits=6 visit=1/1 working=2 sections=working+settled folded=2 menu=none tip=\"\" tab=PanelTab.Changes max=false banner=false copied=false")
+        assert play_state(app).ends_with(look)
+        on(mut app, .Search { text: "flaky" }, mut cmds)
+        on(mut app, .ToggleSidebar, mut cmds)
+        on(mut app, .ToggleTurn { key: TurnKey { thread: 1, msg: 1 } }, mut cmds)
+        on(mut app, .ToggleSection { section: .Working }, mut cmds)
+        on(mut app, .CopyMessage { thread: 1, msg: 3 }, mut cmds)
+        on(mut app, .OpenMenu { menu: .Filter, anchor: Anchor { x: 200.0, y: 60.0, w: 28.0, h: 28.0 } }, mut cmds)
+        let next = play_look(app)
+        assert next.contains("sidebar=0 search=\"flaky\" hits=1 ")
+        assert next.contains("sections=+settled folded=1 menu=Menu.Filter@200,60 ")
+        assert next.contains("copied=true")
+        // The failed thread shows its banner, and a tooltip that shows has its text here.
+        on(mut app, .Select { index: 3 }, mut cmds)
+        on(mut app, .TipHover { id: 1, text: "Go back", anchor: Anchor {} }, mut cmds)
+        on(mut app, .TipDue { n: app.tips }, mut cmds)
+        let last = play_look(app)
+        assert last.contains("visit=2/2") && last.contains("tip=\"Go back\"") && last.contains("banner=true")
+    }
+}

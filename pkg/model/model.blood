@@ -54,6 +54,12 @@ pub enum Part {
 pub struct Message {
     pub role: Role,
     pub parts: Vec<Part> = [],
+    /// When the message was made, in milliseconds since 1970-01-01 00:00 UTC. Zero when the
+    /// time is not known: a message saved before version 5, and a built-in message.
+    pub at: i64 = 0,
+    /// For a reply: when its last event came, in the same unit. The turn of the reply took
+    /// from the `at` of the prompt before it to this time. Zero when the time is not known.
+    pub end: i64 = 0,
 }
 
 /// A request from the agent for permission to run a tool.
@@ -95,6 +101,17 @@ pub struct Thread {
     pub error: str = "",
     /// Turn state is empty on a new thread and on threads saved before version 2.
     pub turn: TurnState = TurnState {},
+    /// When the last event of the thread came: a prompt, an agent event or an answer. In
+    /// milliseconds since 1970-01-01 00:00 UTC. Zero on threads saved before version 5.
+    pub updated_at: i64 = 0,
+    /// When the turn that runs now started, or the last turn when none runs. Zero when the
+    /// thread had no turn since version 5.
+    pub turn_started_at: i64 = 0,
+    /// The lines that the last diff of the folder of the thread added and removed, against
+    /// the base commit of the thread. `diff_known` is false until the app read a diff.
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+    pub diff_known: bool = false,
 }
 
 /// What an agent driver reports. Drivers translate each CLI's wire format into these.
@@ -199,6 +216,54 @@ pub fn Thread.apply(mut t: Thread, move ev: AgentEvent) {
             t.status = .Failed
         }
     }
+}
+
+/// Records the time `now` for what changed in the thread since it had `from` messages: each
+/// new message gets `now` as its time, the reply at the end gets `now` as the time of its
+/// last event, and the thread gets `now` as the time of its last event. The rules of
+/// `suture.turns` never read a clock, so the window calls this after each step of the rules.
+/// A `now` of zero or less records nothing.
+pub fn Thread.stamp(mut t: Thread, from: u64, now: i64) {
+    if now <= 0 { return }
+    for m in from..t.messages.len() {
+        if t.messages[m].at == 0 { t.messages[m].at = now }
+    }
+    let n = t.messages.len()
+    if n > 0 {
+        if t.messages[n - 1].role == .Assistant { t.messages[n - 1].end = now }
+    }
+    t.updated_at = now
+}
+
+/// Records that a turn of the thread started at `now`.
+pub fn Thread.start_turn_at(mut t: Thread, now: i64) {
+    if now > 0 { t.turn_started_at = now }
+}
+
+/// The time that the turn of the reply at index `m` took, in milliseconds: from the prompt
+/// before the reply to the last event of the reply. `.None` when `m` is no reply, or when one
+/// of the two times is not known.
+pub fn Thread.worked_ms(t: Thread, m: u64) -> Option<i64> {
+    if m >= t.messages.len() || t.messages[m].role != .Assistant { return .None }
+    let end = t.messages[m].end
+    if end <= 0 { return .None }
+    let at = m
+    while at > 0 {
+        at -= 1
+        if t.messages[at].role == .User {
+            let start = t.messages[at].at
+            if start <= 0 || end < start { return .None }
+            return .Some(end - start)
+        }
+    }
+    .None
+}
+
+/// Records the lines that the diff of the folder of the thread adds and removes.
+pub fn Thread.set_diff_counts(mut t: Thread, added: u64, removed: u64) {
+    t.added = added
+    t.removed = removed
+    t.diff_known = true
 }
 
 /// Adds one line from the app to the reply of the current turn.

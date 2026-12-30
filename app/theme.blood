@@ -1,155 +1,468 @@
-/// Every visual constant of the window: colors, sizes, radii and fonts.
-/// The values come from the T3 Code web UI (`apps/web/src/index.css` and its components),
-/// where 1 CSS px equals 1 point here. Other files read them from this file only.
+/// Every visual constant of the window: colors, sizes, radii, shadows and fonts.
+/// The values come from `docs/LOOK.md`, which gives each one with its place in the T3 Code
+/// web UI (`apps/web/src/index.css` and its components). One CSS pixel there is one point
+/// here. Other files read the values from this file only.
+///
+/// A color with alpha has two forms in `docs/LOOK.md`: the source form (for example "white
+/// 8%") and the flat form on a ground. A field of `Palette` holds the flat form on the canvas,
+/// or on the ground that its comment names. `Palette.on` gives the flat form on another ground.
 namespace suture
 
-/// The colors of one theme. Each field names its T3 Code CSS variable.
-pub struct Palette {
-    /// `--background`: the chat canvas.
+/// The colors of the sidebar, which has its own values for some roles (tokens 30 to 42).
+/// A draw function of the sidebar reads these, not the fields of `Palette` with the same role.
+@derive(Eq)
+pub struct SidePalette {
+    /// 30. `--sidebar`: the ground of the sidebar.
     pub bg: ui.Color
-    /// `--sidebar`.
-    pub sidebar: ui.Color
-    /// `--card`: tool cards and the approval bar.
-    pub card: ui.Color
-    /// `--surface-raised`: the composer.
-    pub raised: ui.Color
-    /// `--foreground`.
+    /// 31. `--sidebar-foreground`: text.
     pub fg: ui.Color
-    /// Assistant text: `--foreground` at 90%.
-    pub fg_soft: ui.Color
-    /// `--muted-foreground`.
+    /// 32. `--sidebar-muted-foreground`: muted text.
     pub muted: ui.Color
-    /// `--secondary-label`: row metadata and tool output.
+    /// 33. `--secondary-label` in the sidebar: row metadata.
     pub label: ui.Color
-    /// `--border`.
-    pub border: ui.Color
-    /// `--chat-composer-outline`.
-    pub outline: ui.Color
-    /// `--accent`: hover fill of buttons.
-    pub accent: ui.Color
-    /// `--sidebar-row-hover`.
+    /// 34. `--sidebar-icon-color`: the icon of a button.
+    pub icon: ui.Color
+    /// 35. `--icon-muted` in the sidebar: small arrows and marks.
+    pub icon_muted: ui.Color
+    /// 36. `--sidebar-row-hover`.
     pub row_hover: ui.Color
-    /// `--sidebar-row-selected`.
+    /// 37. `--sidebar-row-active`: the open thread, and a pressed row.
+    pub row_active: ui.Color
+    /// 38. `--sidebar-row-selected`: a row of a multiple selection.
     pub row_selected: ui.Color
-    /// `--message-surface`: the user bubble.
-    pub message: ui.Color
-    /// `--primary`: the send button.
+    /// 39. `--sidebar-border`.
+    pub border: ui.Color
+    /// 40. `--sidebar-control-surface`.
+    pub control: ui.Color
+    /// 41. `--accent` in the sidebar: hover of small ghost buttons.
+    pub accent: ui.Color
+    /// 42. The title of a group at rest: sidebar text at 75%.
+    pub group_title: ui.Color
+    /// The 1 point inside ring of an active or selected row. Light: sidebar border at 70%.
+    /// Dark: clear, because the dark appearance has no ring.
+    pub row_ring: ui.Color
+}
+
+/// The colors of the star field (tokens 74 to 83). They are the same in both appearances.
+@derive(Eq)
+pub struct StagePalette {
+    /// 74. `--stage-night-top`: the sky, top stop.
+    pub top: ui.Color
+    /// 75. `--stage-night-mid`: the sky, middle stop.
+    pub mid: ui.Color
+    /// 76. `--stage-night-bottom`: the sky, bottom stop.
+    pub bottom: ui.Color
+    /// 77. `--stage-night-highlight`: the cloud highlight.
+    pub highlight: ui.Color
+    /// 78. `--stage-night-secondary`: the second cloud color.
+    pub secondary: ui.Color
+    /// 79. `--stage-night-tertiary`: the third cloud color.
+    pub tertiary: ui.Color
+    /// 80. `--stage-night-line`: the stars.
+    pub line: ui.Color
+    /// 81. `--stage-night-glow-highlight`: the center of the glow.
+    pub glow: ui.Color
+    /// 82. `--stage-night-glow-secondary`: the middle of the glow.
+    pub glow_mid: ui.Color
+    /// 83. `--stage-night-sparkle`: the sparkles.
+    pub sparkle: ui.Color
+}
+
+/// The colors of one appearance. The number in each comment is the token number of
+/// `docs/LOOK.md` section 1. The fields under "Old names" go away when the last draw file
+/// reads the new names.
+@derive(Eq)
+pub struct Palette {
+    /// True for the dark appearance.
+    pub dark: bool
+    /// 1. `--background`: the canvas.
+    pub bg: ui.Color
+    /// 2. `--app-chrome-background`: the ground of the window.
+    pub chrome: ui.Color
+    /// 3. `--card`.
+    pub card: ui.Color
+    /// 4. `--popover`.
+    pub popover: ui.Color
+    /// 5. `--surface-raised`.
+    pub raised: ui.Color
+    /// 6. `--foreground`: text.
+    pub fg: ui.Color
+    /// 7. Reply text: `--foreground` at 90%.
+    pub fg_soft: ui.Color
+    /// 8. `--muted-foreground`: muted text.
+    pub muted: ui.Color
+    /// 9. `--placeholder`.
+    pub placeholder: ui.Color
+    /// 10. `--secondary-label` in the main column.
+    pub label: ui.Color
+    /// 11. `--icon-muted`.
+    pub icon_muted: ui.Color
+    /// 12. `--secondary`: the secondary fill.
+    pub secondary: ui.Color
+    /// 13. `--muted`: the muted fill.
+    pub muted_fill: ui.Color
+    /// 14. `--accent`: the hover fill of buttons.
+    pub accent: ui.Color
+    /// 15. `--accent-foreground`: text on the accent fill.
+    pub on_accent: ui.Color
+    /// 16. `--border`.
+    pub border: ui.Color
+    /// 17. `--input`: the border of an input.
+    pub input: ui.Color
+    /// 18. `--ring`: the focus ring.
+    pub ring: ui.Color
+    /// 19. `--primary`.
     pub primary: ui.Color
-    /// `--message-action-hover`.
-    pub primary_hover: ui.Color
-    /// `--primary-foreground`.
+    /// 20. `--primary-foreground`: text on primary.
     pub on_primary: ui.Color
-    /// The running mark: teal-300 at 90% (dark), teal-600 (light).
-    pub running: ui.Color
-    /// `--success-foreground`.
-    pub success: ui.Color
-    /// `--warning-foreground`.
-    pub warning: ui.Color
-    /// `--warning-surface` on the card.
-    pub warning_surface: ui.Color
-    /// `--error-foreground`.
-    pub error: ui.Color
-    /// `--error-surface` on the canvas.
-    pub error_surface: ui.Color
-    /// `--destructive` at 90%: the stop button, and its hover color.
-    pub destructive: ui.Color
-    pub destructive_hover: ui.Color
-    /// `--diff-addition-foreground` and its row tint.
-    pub diff_add: ui.Color
-    pub diff_add_bg: ui.Color
-    /// `--diff-deletion-foreground` and its row tint.
-    pub diff_del: ui.Color
-    pub diff_del_bg: ui.Color
-    /// `--info-foreground`: diff hunk headers.
-    pub info: ui.Color
-    /// `--code-background`: tool output.
+    /// 21. `--message-surface`: the user bubble.
+    pub message: ui.Color
+    /// 22. `--message-foreground`: text in the user bubble.
+    pub on_message: ui.Color
+    /// 23. `--message-action`: the send button.
+    pub send: ui.Color
+    /// 24. `--message-action-hover`.
+    pub send_hover: ui.Color
+    /// 25. `--code-background`: the ground of a code panel.
     pub code_bg: ui.Color
+    /// 26. The fill of a code block in the chat.
+    pub code_block: ui.Color
+    /// 27. The fill of inline code: text at 10%.
+    pub code_inline: ui.Color
+    /// 28. `--app-scrollbar-thumb`.
+    pub scroll_thumb: ui.Color
+    /// 29. `--app-scrollbar-thumb-hover`.
+    pub scroll_thumb_hover: ui.Color
+    /// 30 to 42. The sidebar.
+    pub side: SidePalette
+    /// 43. `--error` and `--destructive`.
+    pub error: ui.Color
+    /// 44. `--error-foreground`: error text.
+    pub error_fg: ui.Color
+    /// 45. `--error-surface`.
+    pub error_surface: ui.Color
+    /// 46. `--tool-error-icon`: the icon of a failed tool.
+    pub tool_error: ui.Color
+    /// 47. `--warning`.
+    pub warning: ui.Color
+    /// 48. `--warning-foreground`: warning text.
+    pub warning_fg: ui.Color
+    /// 49. `--warning-surface`.
+    pub warning_surface: ui.Color
+    /// 50. `--success`.
+    pub success: ui.Color
+    /// 51. `--success-foreground`: success text.
+    pub success_fg: ui.Color
+    /// 52. `--info`.
+    pub info: ui.Color
+    /// 53. `--info-foreground`: info text, links, and the "Working" status.
+    pub info_fg: ui.Color
+    /// 54. The "Input" status: indigo-300 (dark), indigo-600 (light).
+    pub needs_input: ui.Color
+    /// 55. `--diff-addition-foreground`: added lines and the "+N" count.
+    pub diff_add: ui.Color
+    /// 56. `--diff-deletion-foreground`: removed lines and the "-N" count.
+    pub diff_del: ui.Color
+    /// 57. `--diff-addition`.
+    pub diff_add_base: ui.Color
+    /// 58. `--diff-deletion`.
+    pub diff_del_base: ui.Color
+    /// 59. The stop button: `--destructive` at 90%. Its hover color is `error`.
+    pub stop: ui.Color
+    /// 60. `--terminal-cursor`.
+    pub term_cursor: ui.Color
+    /// 61. `--terminal-selection-background`.
+    pub term_selection: ui.Color
+    /// 62. A search match, and the text on it.
+    pub search_match: ui.Color
+    pub on_search_match: ui.Color
+    /// 63. The active search match, and the text on it.
+    pub search_active: ui.Color
+    pub on_search_active: ui.Color
+    /// 64. The composer surface.
+    pub composer: ui.Color
+    /// 65. The 1 point outline of the composer, on the composer.
+    pub composer_outline: ui.Color
+    /// 66. The 1 point highlight inside the top edge of the composer. Light: the composer
+    /// surface, because the light appearance has no highlight.
+    pub composer_highlight: ui.Color
+    /// 67. The surface of a menu and a popover.
+    pub menu: ui.Color
+    /// 68. The border of a menu and a popover, on the menu.
+    pub menu_border: ui.Color
+    /// 69. The tooltip surface.
+    pub tooltip: ui.Color
+    /// 70. The tooltip border.
+    pub tooltip_border: ui.Color
+    /// 71. The border of a key chip.
+    pub kbd_border: ui.Color
+    /// 72. The fill of a key chip.
+    pub kbd_fill: ui.Color
+    /// 73. The fill of a provider badge with no account color.
+    pub badge_fill: ui.Color
+    /// 74 to 83. The star field.
+    pub stage: StagePalette
+    /// 84. The Claude mark.
+    pub claude_mark: ui.Color
+    /// 85. The Codex mark.
+    pub codex_mark: ui.Color
+    /// 86. The inks of the project monogram, in the order of `MONOGRAM_HUES`.
+    pub monogram: [ui.Color; 18]
+
+    // Old names, for the draw files that the look packages 2, 3 and 4 replace.
+    /// Old name of `side.bg`.
+    pub sidebar: ui.Color
+    /// Old name of `side.row_hover`.
+    pub row_hover: ui.Color
+    /// Old name of `side.row_active`.
+    pub row_selected: ui.Color
+    /// Old name of `composer_outline`.
+    pub outline: ui.Color
+    /// Old name of `send_hover`.
+    pub primary_hover: ui.Color
+    /// The old running mark: teal. The new look uses `info_fg`.
+    pub running: ui.Color
+    /// Old name of `stop`.
+    pub destructive: ui.Color
+    /// Old name of the hover color of the stop button, which is `error`.
+    pub destructive_hover: ui.Color
 }
 
 priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
-/// The dark theme of T3 Code: a true black canvas with raised neutral surfaces.
+/// The alpha of the star field colors in a picture is in `stage.blood`. These are the inks.
+priv fn stage_palette() -> StagePalette {
+    StagePalette {
+        top: hex(0x32155b), mid: hex(0x151443), bottom: hex(0x07152f)
+        highlight: hex(0x4ea4ff), secondary: hex(0x696fea), tertiary: hex(0xa85bea)
+        line: hex(0xe4eaff), glow: hex(0x5165d8), glow_mid: hex(0x283075), sparkle: hex(0xc8d7ff)
+    }
+}
+
+/// The names of the 18 project colors, in the order of T3 Code (`PROJECT_ICON_COLORS`).
+pub const MONOGRAM_HUES: [str; 18] = [
+    "gray", "red", "orange", "amber", "yellow", "lime", "green", "emerald", "teal", "cyan", "sky",
+    "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose",
+]
+
+/// The dark appearance of T3 Code: a true black canvas with raised neutral surfaces.
 pub fn Palette.dark() -> Palette {
     let black = hex(0x000000)
     let white = hex(0xffffff)
     let fg = hex(0xf5f5f5)
     let card = hex(0x111111)
-    let error = hex(0xff6467)
-    let warning = hex(0xffb900)
-    let add = hex(0x00d492)
+    let muted = hex(0xa1a1a1)
+    let primary = hex(0x346bf1)
+    let error = hex(0xfb414a)
+    let side_fg = hex(0xf1f3f7)
+    let composer = hex(0x0e0e0e)
+    let menu = hex(0x0f0f0f)
     Palette {
+        dark: true
         bg: black
-        sidebar: black
+        chrome: black
         card
+        popover: card
         raised: card
         fg
-        fg_soft: ui.Color.over_srgb(black, fg, 0.9)
-        muted: hex(0xa1a1a1)
-        label: hex(0x8f8f8f)
-        border: ui.Color.over_srgb(black, white, 0.08)
-        outline: ui.Color.over_srgb(card, white, 0.05)
-        accent: ui.Color.over_srgb(black, white, 0.08)
-        row_hover: ui.Color.over_srgb(black, fg, 0.08)
-        row_selected: ui.Color.over_srgb(black, fg, 0.11)
-        message: hex(0x1e1e1e)
-        primary: hex(0x346bf1)
-        primary_hover: ui.Color.over_srgb(black, hex(0x346bf1), 0.9)
+        fg_soft: hex(0xdcdcdc)
+        muted
+        placeholder: muted
+        label: muted
+        icon_muted: muted
+        secondary: hex(0x080808)
+        muted_fill: hex(0x080808)
+        accent: hex(0x0a0a0a)
+        on_accent: fg
+        border: hex(0x141414)
+        input: hex(0x1c1c1c)
+        ring: primary
+        primary
         on_primary: white
-        running: ui.Color.over_srgb(black, hex(0x46ecd5), 0.9)
-        success: add
-        warning
-        warning_surface: ui.Color.over_srgb(card, hex(0xfe9a00), 0.16)
+        message: hex(0x1e1e1e)
+        on_message: fg
+        send: primary
+        send_hover: hex(0x2f60d9)
+        code_bg: hex(0x101010)
+        code_block: hex(0x090909)
+        code_inline: hex(0x181818)
+        scroll_thumb: hex(0x5c5c5c)
+        scroll_thumb_hover: hex(0x737373)
+        side: SidePalette {
+            bg: black
+            fg: side_fg
+            muted: hex(0xa3a3a3)
+            label: hex(0x8f8f8f)
+            icon: hex(0x8b8b8b)
+            icon_muted: hex(0xa3a3a3)
+            row_hover: hex(0x131314)
+            row_active: hex(0x1b1b1b)
+            row_selected: hex(0x111111)
+            border: hex(0x141414)
+            control: hex(0x0a0a0a)
+            accent: hex(0x191a1d)
+            group_title: hex(0xb5b6b9)
+            row_ring: ui.Color.clear()
+        }
         error
-        error_surface: ui.Color.over_srgb(black, hex(0xfb424b), 0.16)
-        destructive: ui.Color.over_srgb(card, hex(0xfb424b), 0.9)
-        destructive_hover: hex(0xfb424b)
-        diff_add: add
-        diff_add_bg: ui.Color.over_srgb(card, hex(0x00bc7d), 0.14)
-        diff_del: error
-        diff_del_bg: ui.Color.over_srgb(card, hex(0xfb2c36), 0.14)
-        info: hex(0x51a2ff)
-        code_bg: hex(0x0a0a0a)
+        error_fg: hex(0xff6467)
+        error_surface: hex(0x280a0c)
+        tool_error: hex(0xfca5a5)
+        warning: hex(0xfe9a00)
+        warning_fg: hex(0xffb900)
+        warning_surface: hex(0x291900)
+        success: hex(0x00bc7d)
+        success_fg: hex(0x00d492)
+        info: hex(0x2b7fff)
+        info_fg: hex(0x51a2ff)
+        needs_input: hex(0xa3b3ff)
+        diff_add: hex(0x00d492)
+        diff_del: hex(0xff6467)
+        diff_add_base: hex(0x00bc7d)
+        diff_del_base: error
+        stop: hex(0xe23a43)
+        term_cursor: hex(0xb4cbff)
+        term_selection: ui.Color.over_srgb(black, hex(0xb4cbff), 0.25)
+        search_match: hex(0x8c6c1f)
+        on_search_match: fg
+        search_active: hex(0xeea52b)
+        on_search_active: hex(0x21180a)
+        composer
+        composer_outline: hex(0x1a1a1a)
+        composer_highlight: ui.Color.over_srgb(composer, white, 0.03)
+        menu
+        menu_border: hex(0x262626)
+        tooltip: card
+        tooltip_border: hex(0x242424)
+        kbd_border: hex(0x252525)
+        kbd_fill: hex(0x111111)
+        badge_fill: hex(0x3b3b3b)
+        stage: stage_palette()
+        claude_mark: hex(0xd97757)
+        codex_mark: white
+        monogram: [
+            hex(0x99a1af), hex(0xff6467), hex(0xff8904), hex(0xffb900), hex(0xfdc700), hex(0x9ae600)
+            hex(0x05df72), hex(0x00d492), hex(0x00d5be), hex(0x00d3f2), hex(0x00bcff), hex(0x51a2ff)
+            hex(0x7c86ff), hex(0xa684ff), hex(0xc27aff), hex(0xed6aff), hex(0xfb64b6), hex(0xff637e)
+        ]
+        sidebar: black
+        row_hover: hex(0x131314)
+        row_selected: hex(0x1b1b1b)
+        outline: hex(0x1a1a1a)
+        primary_hover: hex(0x2f60d9)
+        running: ui.Color.over_srgb(black, hex(0x46ecd5), 0.9)
+        destructive: hex(0xe23a43)
+        destructive_hover: error
     }
 }
 
-/// The light theme of T3 Code: a zinc-25 canvas, a zinc-50 sidebar and white raised surfaces.
+/// The light appearance of T3 Code: a zinc-25 canvas, a zinc-50 sidebar and white raised surfaces.
 pub fn Palette.light() -> Palette {
     let bg = hex(0xfcfcfc)
     let white = hex(0xffffff)
     let fg = hex(0x18181b)
-    let sidebar = hex(0xfafafa)
+    let muted = hex(0x71717b)
+    let primary = hex(0x1b4ed8)
+    let error = hex(0xfb2c36)
+    let border = hex(0xe4e4e7)
+    let side_bg = hex(0xfafafa)
+    let composer = hex(0xfefefe)
     Palette {
+        dark: false
         bg
-        sidebar
+        chrome: bg
         card: white
-        raised: white
+        popover: white
+        raised: ui.Color.over_srgb(bg, white, 0.2)
         fg
-        fg_soft: ui.Color.over_srgb(bg, fg, 0.9)
-        muted: hex(0x71717b)
-        label: hex(0x71717b)
-        border: hex(0xe4e4e7)
-        outline: ui.Color.over_srgb(white, hex(0x000000), 0.08)
+        fg_soft: hex(0x2f2f32)
+        muted
+        placeholder: muted
+        label: muted
+        icon_muted: muted
+        secondary: hex(0xfafafa)
+        muted_fill: hex(0xfafafa)
         accent: hex(0xf4f4f5)
-        row_hover: hex(0xf4f4f5)
-        row_selected: white
-        message: hex(0xebebed)
-        primary: hex(0x1b4ed8)
-        primary_hover: ui.Color.over_srgb(bg, hex(0x1b4ed8), 0.9)
+        on_accent: fg
+        border
+        input: hex(0xd4d4d8)
+        ring: primary
+        primary
         on_primary: white
-        running: hex(0x009689)
-        success: hex(0x007a55)
-        warning: hex(0xbb4d00)
-        warning_surface: ui.Color.over_srgb(white, hex(0xfe9a00), 0.08)
-        error: hex(0xc10007)
-        error_surface: ui.Color.over_srgb(bg, hex(0xfb2c36), 0.08)
-        destructive: ui.Color.over_srgb(white, hex(0xfb2c36), 0.9)
-        destructive_hover: hex(0xfb2c36)
+        message: hex(0xebebed)
+        on_message: fg
+        send: primary
+        send_hover: hex(0x3160db)
+        code_bg: white
+        code_block: hex(0xfafafa)
+        code_inline: hex(0xe5e5e6)
+        scroll_thumb: hex(0xd9d9d9)
+        scroll_thumb_hover: hex(0xbfbfbf)
+        side: SidePalette {
+            bg: side_bg
+            fg
+            muted
+            label: muted
+            icon: hex(0x86858e)
+            icon_muted: muted
+            row_hover: hex(0xfcfcfc)
+            row_active: white
+            row_selected: white
+            border
+            control: hex(0xf4f4f5)
+            accent: hex(0xf4f4f5)
+            group_title: hex(0x505053)
+            row_ring: hex(0xececee)
+        }
+        error
+        error_fg: hex(0xc10007)
+        error_surface: hex(0xfcecec)
+        tool_error: error
+        warning: hex(0xfe9a00)
+        warning_fg: hex(0xbb4d00)
+        warning_surface: hex(0xfcf4e8)
+        success: hex(0x00bc7d)
+        success_fg: hex(0x007a55)
+        info: hex(0x2b7fff)
+        info_fg: hex(0x1447e6)
+        needs_input: hex(0x4f39f6)
         diff_add: hex(0x007a55)
-        diff_add_bg: ui.Color.over_srgb(white, hex(0x00bc7d), 0.12)
         diff_del: hex(0xc10007)
-        diff_del_bg: ui.Color.over_srgb(white, hex(0xfb2c36), 0.1)
-        info: hex(0x1447e6)
-        code_bg: hex(0xfafafa)
+        diff_add_base: hex(0x00bc7d)
+        diff_del_base: error
+        stop: hex(0xfb414a)
+        term_cursor: hex(0x26384e)
+        term_selection: ui.Color.over_srgb(bg, hex(0x253f63), 0.2)
+        search_match: hex(0xffde8b)
+        on_search_match: hex(0x21180a)
+        search_active: hex(0xeea52b)
+        on_search_active: hex(0x21180a)
+        composer
+        composer_outline: hex(0xeaeaea)
+        composer_highlight: composer
+        menu: white
+        menu_border: hex(0xe8e8e8)
+        tooltip: white
+        tooltip_border: border
+        kbd_border: ui.Color.over_srgb(bg, fg, 0.15)
+        kbd_fill: hex(0xececed)
+        badge_fill: hex(0xe5e5e6)
+        stage: stage_palette()
+        claude_mark: hex(0xd97757)
+        codex_mark: hex(0x000000)
+        monogram: [
+            hex(0x4a5565), hex(0xe7000b), hex(0xf54900), hex(0xe17100), hex(0xd08700), hex(0x5ea500)
+            hex(0x00a63e), hex(0x009966), hex(0x009689), hex(0x0092b8), hex(0x0084d1), hex(0x155dfc)
+            hex(0x4f39f6), hex(0x7f22fe), hex(0x9810fa), hex(0xc800de), hex(0xe60076), hex(0xec003f)
+        ]
+        sidebar: side_bg
+        row_hover: hex(0xfcfcfc)
+        row_selected: white
+        outline: hex(0xeaeaea)
+        primary_hover: hex(0x3160db)
+        running: hex(0x009689)
+        destructive: hex(0xfb414a)
+        destructive_hover: error
     }
 }
 
@@ -158,22 +471,279 @@ pub fn palette(dark: bool) -> Palette {
     if dark { Palette.dark() } else { Palette.light() }
 }
 
+/// A role whose source form has alpha: `Palette.on` gives its flat form on a ground.
+@derive(Copy, Eq, Show)
+pub enum Tint {
+    /// 14. The hover fill of buttons: white 4% (dark).
+    Accent
+    /// 16. The border: white 8% (dark).
+    Border
+    /// 17. The input border: white 11% (dark).
+    Input
+    /// 12 and 13. The secondary and the muted fill: white 3% (dark).
+    Secondary
+    /// 68. The border of a menu: text at 10%.
+    MenuBorder
+    /// 71. The border of a key chip: text at 15%.
+    KbdBorder
+    /// 72. The fill of a key chip: text at 7%.
+    KbdFill
+    /// 27. The fill of inline code: text at 10%.
+    CodeInline
+}
+
+/// The flat form of the role `tint` on `ground`. The fields of `Palette` hold the form on the
+/// canvas. Use this for a role that lies on a card, a bubble, a menu or the sidebar.
+pub fn Palette.on(p: Palette, ground: ui.Color, tint: Tint) -> ui.Color {
+    let white = hex(0xffffff)
+    match tint {
+        .Accent => if p.dark { ui.Color.over_srgb(ground, white, 0.04) } else { p.accent }
+        .Border => if p.dark { ui.Color.over_srgb(ground, white, 0.08) } else { p.border }
+        .Input => if p.dark { ui.Color.over_srgb(ground, white, 0.11) } else { p.input }
+        .Secondary => if p.dark { ui.Color.over_srgb(ground, white, 0.03) } else { p.secondary }
+        .MenuBorder => ui.Color.over_srgb(ground, p.fg, 0.1)
+        .KbdBorder => ui.Color.over_srgb(ground, p.fg, 0.15)
+        .KbdFill => ui.Color.over_srgb(ground, p.fg, 0.07)
+        .CodeInline => ui.Color.over_srgb(ground, p.fg, 0.1)
+    }
+}
+
+/// `ink` at `alpha` on `ground`, as one flat color. T3 Code: a color with `/NN` after it.
+pub fn at(ground: ui.Color, ink: ui.Color, alpha: f32) -> ui.Color { ui.Color.over_srgb(ground, ink, alpha) }
+
+/// 87. The tile of a project monogram on `ground`: its ink at 14%.
+pub fn monogram_tile(ground: ui.Color, ink: ui.Color) -> ui.Color { ui.Color.over_srgb(ground, ink, 0.14) }
+
+/// The index in `Palette.monogram` of the color of the project `name`. T3 Code:
+/// `projectColor` in `apps/web/src/projectIdentity.ts`.
+pub fn monogram_hue(name: str) -> u64 {
+    let seed = name.trim().lower()
+    if seed.is_empty() { seed = "project" }
+    let index: u64 = 0
+    for ch in seed.chars() {
+        index = (index * 31 + ch.to_u64()) % 18
+    }
+    index
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c >= 128u32
+}
+
+priv fn char_text(c: std.text.Char) -> str {
+    let out = ""
+    std.text.push_char(mut out, c)
+    out
+}
+
+/// The one or two letters of the monogram of the project `name`: the first letter of its
+/// first word, then the first digit after it, or the first letter of its last word, or the
+/// last letter of its only word. T3 Code: `projectMonogram` in
+/// `packages/shared/src/projectMonogram.ts`. This is its rule for Latin letters and digits. A
+/// name in another script gives its first and its last character.
+pub fn monogram_letters(name: str) -> str {
+    // The characters of the first word, and the first character of the last word.
+    let first_word: Vec<std.text.Char> = []
+    let last_initial: Option<std.text.Char> = .None
+    let words: u64 = 0
+    let in_word = false
+    for ch in name.chars() {
+        if !is_word_char(ch) {
+            in_word = false
+            continue
+        }
+        if !in_word {
+            in_word = true
+            words += 1
+            last_initial = .Some(ch)
+        }
+        if words == 1 { first_word.push(ch) }
+    }
+    if first_word.is_empty() { return "PR" }
+    let first = first_word[0]
+    let second = first_word[first_word.len() - 1]
+    if words > 1 {
+        if last_initial is .Some(ch) { second = ch }
+    }
+    for i in 1..first_word.len() {
+        if first_word[i] >= 48u32 && first_word[i] <= 57u32 {
+            second = first_word[i]
+            break
+        }
+    }
+    let out = char_text(first).upper()
+    out.push(char_text(second).upper())
+    out
+}
+
+/// One row of the token sheet: a token number, its name in this file and its color.
+pub struct Token {
+    pub n: u64
+    pub name: str
+    pub color: ui.Color
+}
+
+priv fn token(n: u64, name: str, color: ui.Color) -> Token { Token { n, name: name.clone(), color } }
+
+/// Each color token of `docs/LOOK.md` section 1 with its number, for the token sheet and for
+/// the tests. Token 86 has 18 inks: `Palette.monogram`. Token 87 is `monogram_tile`.
+pub fn Palette.tokens(p: Palette) -> Vec<Token> {
+    [
+        token(1, "bg", p.bg), token(2, "chrome", p.chrome), token(3, "card", p.card)
+        token(4, "popover", p.popover), token(5, "raised", p.raised), token(6, "fg", p.fg)
+        token(7, "fg_soft", p.fg_soft), token(8, "muted", p.muted), token(9, "placeholder", p.placeholder)
+        token(10, "label", p.label), token(11, "icon_muted", p.icon_muted), token(12, "secondary", p.secondary)
+        token(13, "muted_fill", p.muted_fill), token(14, "accent", p.accent), token(15, "on_accent", p.on_accent)
+        token(16, "border", p.border), token(17, "input", p.input), token(18, "ring", p.ring)
+        token(19, "primary", p.primary), token(20, "on_primary", p.on_primary), token(21, "message", p.message)
+        token(22, "on_message", p.on_message), token(23, "send", p.send), token(24, "send_hover", p.send_hover)
+        token(25, "code_bg", p.code_bg), token(26, "code_block", p.code_block), token(27, "code_inline", p.code_inline)
+        token(28, "scroll_thumb", p.scroll_thumb), token(29, "scroll_thumb_hover", p.scroll_thumb_hover)
+        token(30, "side.bg", p.side.bg), token(31, "side.fg", p.side.fg), token(32, "side.muted", p.side.muted)
+        token(33, "side.label", p.side.label), token(34, "side.icon", p.side.icon)
+        token(35, "side.icon_muted", p.side.icon_muted), token(36, "side.row_hover", p.side.row_hover)
+        token(37, "side.row_active", p.side.row_active), token(38, "side.row_selected", p.side.row_selected)
+        token(39, "side.border", p.side.border), token(40, "side.control", p.side.control)
+        token(41, "side.accent", p.side.accent), token(42, "side.group_title", p.side.group_title)
+        token(43, "error", p.error), token(44, "error_fg", p.error_fg), token(45, "error_surface", p.error_surface)
+        token(46, "tool_error", p.tool_error), token(47, "warning", p.warning), token(48, "warning_fg", p.warning_fg)
+        token(49, "warning_surface", p.warning_surface), token(50, "success", p.success)
+        token(51, "success_fg", p.success_fg), token(52, "info", p.info), token(53, "info_fg", p.info_fg)
+        token(54, "needs_input", p.needs_input), token(55, "diff_add", p.diff_add), token(56, "diff_del", p.diff_del)
+        token(57, "diff_add_base", p.diff_add_base), token(58, "diff_del_base", p.diff_del_base)
+        token(59, "stop", p.stop), token(60, "term_cursor", p.term_cursor)
+        token(61, "term_selection", p.term_selection), token(62, "search_match", p.search_match)
+        token(63, "search_active", p.search_active), token(64, "composer", p.composer)
+        token(65, "composer_outline", p.composer_outline), token(66, "composer_highlight", p.composer_highlight)
+        token(67, "menu", p.menu), token(68, "menu_border", p.menu_border), token(69, "tooltip", p.tooltip)
+        token(70, "tooltip_border", p.tooltip_border), token(71, "kbd_border", p.kbd_border)
+        token(72, "kbd_fill", p.kbd_fill), token(73, "badge_fill", p.badge_fill)
+        token(74, "stage.top", p.stage.top), token(75, "stage.mid", p.stage.mid)
+        token(76, "stage.bottom", p.stage.bottom), token(77, "stage.highlight", p.stage.highlight)
+        token(78, "stage.secondary", p.stage.secondary), token(79, "stage.tertiary", p.stage.tertiary)
+        token(80, "stage.line", p.stage.line), token(81, "stage.glow", p.stage.glow)
+        token(82, "stage.glow_mid", p.stage.glow_mid), token(83, "stage.sparkle", p.stage.sparkle)
+        token(84, "claude_mark", p.claude_mark), token(85, "codex_mark", p.codex_mark)
+        token(86, "monogram[11]", p.monogram[11]), token(87, "monogram_tile", monogram_tile(p.bg, p.monogram[11]))
+    ]
+}
+
 // Window.
 pub const WINDOW_W: f32 = 1180.0
 pub const WINDOW_H: f32 = 760.0
 pub const WINDOW_MIN_W: f32 = 720.0
 pub const WINDOW_MIN_H: f32 = 420.0
 
-// Radii: `--radius` is 8, `rounded-xl` is 12 and `rounded-2xl` is 16.
+// Radii (section 1.7). A capsule is `corners: .Capsule` in a style.
 pub const RADIUS_SM: f32 = 4.0
+pub const RADIUS_MD: f32 = 6.0
+/// `--radius` and `--control-radius`: buttons, toggles, menus.
 pub const RADIUS: f32 = 8.0
+pub const RADIUS_LG: f32 = 8.0
 pub const RADIUS_XL: f32 = 12.0
 pub const RADIUS_2XL: f32 = 16.0
+pub const RADIUS_3XL: f32 = 20.0
+pub const BORDER_W: f32 = 1.0
+/// The focus ring: 2 points inside the edge, in `Palette.ring`. Some rows use the ring at 70%.
+pub const RING_W: f32 = 2.0
+pub const RING_SOFT: f32 = 0.7
+/// Opacity of a disabled control.
+pub const DISABLED_OPACITY: f32 = 0.64
+/// Scroll bar thumb: 6 wide with radius 3, on a clear track.
+pub const SCROLLBAR_W: f32 = 6.0
+pub const SCROLLBAR_RADIUS: f32 = 3.0
+/// The overlay kind of scroll bar keeps this room from the ends and from the edge.
+pub const SCROLLBAR_END_GAP: f32 = 4.0
+pub const SCROLLBAR_EDGE_GAP: f32 = 1.0
+/// The shortest thumb.
+pub const SCROLLBAR_MIN_THUMB: f32 = 24.0
 
-// Sidebar: 16rem wide, 0.5rem content inset, 0.625rem row inset, 2rem rows.
+/// A shadow in the one form that `ui` draws: black, below the box, with no spread.
+/// `docs/LOOK.md` section 6 says how each T3 Code shadow becomes this form.
+@derive(Copy, Eq, Show)
+pub struct Shadow {
+    pub blur: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub alpha: f32 = 0.0
+}
+
+/// `shadow-xs`: 0 1 2 black 5%.
+pub const SHADOW_XS: Shadow = Shadow { blur: 2.0, dy: 1.0, alpha: 0.05 }
+/// `shadow-sm`: 0 1 3 black 10%, and 0 1 2 -1 black 10%.
+pub const SHADOW_SM: Shadow = Shadow { blur: 3.0, dy: 1.0, alpha: 0.1 }
+/// `shadow-md`: 0 4 6 -1 black 10%, and 0 2 4 -2 black 10%.
+pub const SHADOW_MD: Shadow = Shadow { blur: 6.0, dy: 4.0, alpha: 0.1 }
+/// `shadow-lg`: 0 10 15 -3 black 10%, and 0 4 6 -4 black 10%.
+pub const SHADOW_LG: Shadow = Shadow { blur: 15.0, dy: 10.0, alpha: 0.1 }
+/// The tooltip shadow: `shadow-md` at 5%.
+pub const SHADOW_TOOLTIP: Shadow = Shadow { blur: 6.0, dy: 4.0, alpha: 0.05 }
+/// The shadow of a button with the primary fill, the send button and the stop button:
+/// `shadow-xs` in the fill color at 24%. `ui` draws it black.
+pub const SHADOW_CONTROL: Shadow = Shadow { blur: 2.0, dy: 1.0, alpha: 0.24 }
+
+/// The composer shadow: 0 1 2 black 5% (light), none (dark).
+pub fn shadow_composer(dark: bool) -> Shadow {
+    if dark { Shadow {} } else { SHADOW_XS }
+}
+
+/// The shadow of a menu and a popover. T3 Code: 0 18 44 -18 black 80% (dark) and 0 16 40 -18
+/// black 55% (light). `ui` has no spread, so the blur is smaller by the spread, and the alpha
+/// is lower, to keep the shadow under the surface.
+pub fn shadow_menu(dark: bool) -> Shadow {
+    if dark { Shadow { blur: 26.0, dy: 18.0, alpha: 0.6 } } else { Shadow { blur: 22.0, dy: 16.0, alpha: 0.28 } }
+}
+
+/// `style` with the shadow `s`.
+pub fn with_shadow(style: ui.Style, s: Shadow) -> ui.Style {
+    ui.Style { shadow_blur: s.blur, shadow_dy: s.dy, shadow_alpha: s.alpha, ..style }
+}
+
+/// The opacity of the blur of the ground behind a menu, a popover and a tooltip
+/// (`Style.frost`). T3 Code: a blur of 16 points (dark) or 12 points (light).
+pub const OVERLAY_FROST: f32 = 1.0
+/// Height of the fade at the top of the message list.
+pub const TOP_FADE: f32 = 24.0
+/// Height of the fades at the top and the bottom of the thread list of the sidebar.
+pub const SIDEBAR_LIST_FADE: f32 = 12.0
+
+// Layout numbers (section 3).
+/// The spacing unit of T3 Code. Each gap and padding is a multiple of it.
+pub const SPACE: f32 = 4.0
+
+// Sidebar.
+/// The width of the sidebar before the user changes it.
 pub const SIDEBAR_W: f32 = 256.0
+pub const SIDEBAR_MIN_W: f32 = 208.0
+/// Room that the sidebar leaves for the rest of the window: its width is at most the window
+/// width minus this.
+pub const SIDEBAR_REST_MIN_W: f32 = 640.0
+/// A drag under this share of the minimum width closes the sidebar.
+pub const SIDEBAR_CLOSE_SHARE: f32 = 0.25
+/// The strip on the right edge that changes the width: 16 wide, with a 2 point line on hover.
+pub const SIDEBAR_STRIP_W: f32 = 16.0
+pub const SIDEBAR_STRIP_LINE: f32 = 2.0
+pub const SIDEBAR_BORDER_W: f32 = 1.0
 pub const SIDEBAR_INSET: f32 = 8.0
 pub const SIDEBAR_ROW_INSET: f32 = 10.0
+pub const SIDEBAR_CONTROL_GAP: f32 = 8.0
+/// Height of the star field at the top of the sidebar.
+pub const STAGE_H: f32 = 80.0
+/// The search field and the buttons beside it.
+pub const SEARCH_H: f32 = 32.0
+/// A thread card: 78 high with 2 clear above and below.
+pub const THREAD_CARD_H: f32 = 78.0
+pub const THREAD_CARD_GAP: f32 = 2.0
+pub const THREAD_CARD_PAD_X: f32 = 10.0
+pub const THREAD_CARD_PAD_Y: f32 = 8.0
+/// A thread in a group starts this far to the right.
+pub const THREAD_INDENT: f32 = 20.0
+/// A group header and a section header.
+pub const GROUP_HEADER_H: f32 = 32.0
+/// The monogram tile of a project.
+pub const MONOGRAM: f32 = 16.0
+/// The buttons of the bottom bar.
+pub const FOOT_BUTTON: f32 = 32.0
+/// Old sizes of the sidebar rows, for `app/sidebar.blood` before look package 2.
 pub const SIDEBAR_ROW_H: f32 = 32.0
 pub const SIDEBAR_ROW_GAP: f32 = 10.0
 pub const SIDEBAR_GROUP_GAP: f32 = 8.0
@@ -182,9 +752,79 @@ pub const ROW_ACTION: f32 = 24.0
 pub const ROW_ACTION_REST_OPACITY: f32 = 0.55
 /// Lines of warning that the sidebar shows before it counts the rest.
 pub const WARNINGS_MAX: u64 = 3
-/// Room for the window buttons of macOS, which sit over the top left corner.
+/// Room for the window buttons of macOS, which sit over the top left corner. Old value, for
+/// `app/sidebar.blood` before look package 2.
 pub const TRAFFIC_LIGHTS_W: f32 = 92.0
 pub const STATUS_DOT: f32 = 8.0
+
+// Title bar controls: the sidebar toggle, the history buttons and the panel toggles.
+pub const TITLEBAR_CONTROL: f32 = 28.0
+pub const TITLEBAR_CONTROL_GAP: f32 = 12.0
+/// Left edge of the sidebar toggle, with no window buttons and with the buttons of macOS.
+pub const TOGGLE_LEFT: f32 = 10.0
+pub const TOGGLE_LEFT_MAC: f32 = 90.0
+/// Room between the window controls on the right and the window edge.
+pub const CONTROLS_RIGHT: f32 = 12.0
+
+/// Left edge of the sidebar toggle. It stays there when the sidebar closes.
+pub fn toggle_left(window_buttons: bool) -> f32 {
+    if window_buttons { TOGGLE_LEFT_MAC } else { TOGGLE_LEFT }
+}
+
+/// Left edge of the brand text: after the toggle and its gap.
+pub fn brand_left(window_buttons: bool) -> f32 {
+    toggle_left(window_buttons) + TITLEBAR_CONTROL + TITLEBAR_CONTROL_GAP
+}
+
+// Right panel.
+pub const PANEL_W: f32 = 540.0
+pub const PANEL_MIN_W: f32 = 360.0
+/// The panel takes at most this share of the window width, and leaves `PANEL_REST_MIN_W`
+/// for the chat column.
+pub const PANEL_MAX_SHARE: f32 = 0.7
+pub const PANEL_REST_MIN_W: f32 = 640.0
+/// Below this window width the panel covers the chat column.
+pub const PANEL_SHEET_BELOW: f32 = 980.0
+/// The tab strip of the panel keeps this room on the right for the window toggles.
+pub const PANEL_TABS_RIGHT: f32 = 112.0
+pub const PANEL_TAB_H: f32 = 24.0
+pub const PANEL_TAB_MAX_W: f32 = 144.0
+pub const PANEL_HEADER_H: f32 = 36.0
+
+/// The most that the right panel can be wide, for a window of `win_w` and a row of `row_w`
+/// points beside the sidebar. T3 Code: `usePreviewPanelInlineSize.ts`.
+pub fn panel_max_w(win_w: f32, row_w: f32) -> f32 {
+    std.num.max(PANEL_MIN_W, std.num.min(win_w * PANEL_MAX_SHARE, row_w - PANEL_REST_MIN_W))
+}
+
+// Icons.
+/// Stroke width of a lucide icon in its box of 24 units. T3 Code: `--lucide-stroke-width`.
+pub const ICON_STROKE: f32 = 1.75
+/// Stroke width of the icon of a tool row, which keeps the width of the lucide files.
+pub const ICON_STROKE_TOOL: f32 = 2.0
+/// Stroke width of the glyph that a filled status mark has cut out of it.
+pub const ICON_STROKE_CUT: f32 = 2.5
+pub const ICON_XS: f32 = 12.0
+
+// Menus, popovers and tooltips (section 4.12).
+pub const MENU_MIN_W: f32 = 160.0
+pub const MENU_PAD: f32 = 4.0
+/// Room between a menu, a popover or a tooltip and its control.
+pub const MENU_GAP: f32 = 4.0
+pub const MENU_ITEM_H: f32 = 28.0
+pub const MENU_ITEM_PAD_X: f32 = 8.0
+pub const MENU_ITEM_GAP: f32 = 8.0
+pub const POPOVER_W: f32 = 256.0
+pub const POPOVER_W_WIDE: f32 = 320.0
+pub const POPOVER_W_WIDEST: f32 = 384.0
+pub const POPOVER_PAD: f32 = 16.0
+pub const TOOLTIP_MAX_W: f32 = 320.0
+pub const TOOLTIP_PAD_X: f32 = 8.0
+pub const TOOLTIP_PAD_Y: f32 = 4.0
+/// Time that the pointer rests on a control before its tooltip shows.
+pub const TOOLTIP_DELAY_MS: i64 = 600
+/// Room that an overlay keeps from the edge of the window.
+pub const OVERLAY_MARGIN: f32 = 8.0
 
 // Top bar: `--workspace-topbar-height`.
 pub const TOPBAR_H: f32 = 52.0
@@ -267,46 +907,243 @@ pub const APPROVAL_GAP: f32 = 10.0
 pub const BUTTON_H: f32 = 28.0
 pub const BUTTON_PAD_X: f32 = 12.0
 
-// Fonts: `--font-sans` is the system face and `--font-mono` is the system mono face.
-// `text-sm` is 14/20, `leading-relaxed` is 1.625, `text-xs` is 12/16 and `text-2xs` is 11/16.
+// Type (section 2). The sans face is the system face and the mono face is SF Mono. `ui` has
+// the weights 400, 500, 600 and 700. On the Mac it has no letter spacing and no equal-width
+// digits, so the two fields of `ui.Font` for them do nothing there.
 pub const TEXT_SM: f32 = 14.0
 pub const TEXT_XS: f32 = 12.0
 pub const TEXT_2XS: f32 = 11.0
+pub const TEXT_3XS: f32 = 10.0
 pub const TEXT_BASE: f32 = 16.0
 pub const TEXT_LG: f32 = 18.0
+pub const TEXT_XL: f32 = 20.0
 pub const LEADING_RELAXED: f32 = 22.75
+pub const LEADING_SM: f32 = 20.0
 pub const LEADING_XS: f32 = 16.0
 pub const LEADING_CODE: f32 = 17.875
 
-/// Body text of a message: 14 pt, relaxed lines.
-pub fn font_body() -> ui.Font {
-    ui.Font { line_height: LEADING_RELAXED, ..ui.Font.sized(TEXT_SM, ui.FACE_REGULAR) }
+priv fn font(size: f32, line: f32, face: u8) -> ui.Font {
+    ui.Font { line_height: line, ..ui.Font.sized(size, face) }
 }
 
-/// One line of interface text: 14 pt.
-pub fn font_ui() -> ui.Font { ui.Font.sized(TEXT_SM, ui.FACE_REGULAR) }
+/// Style 1, body: 14/22.75, weight 400. Reply text, the user bubble, the composer, tool rows.
+pub fn font_body() -> ui.Font { font(TEXT_SM, LEADING_RELAXED, ui.FACE_REGULAR) }
 
-/// One line of interface text with weight: 14 pt medium.
-pub fn font_ui_medium() -> ui.Font { ui.Font.sized(TEXT_SM, ui.FACE_MEDIUM) }
+/// Style 2, ui: 14/20, weight 400. Menu items, the title of a settled thread.
+pub fn font_ui() -> ui.Font { font(TEXT_SM, LEADING_SM, ui.FACE_REGULAR) }
 
-/// Metadata: 12 pt.
-pub fn font_small() -> ui.Font {
-    ui.Font { line_height: LEADING_XS, ..ui.Font.sized(TEXT_XS, ui.FACE_REGULAR) }
+/// Style 3, ui medium: 14/20, weight 500. Thread titles, group headers, the breadcrumb, buttons.
+pub fn font_ui_medium() -> ui.Font { font(TEXT_SM, LEADING_SM, ui.FACE_MEDIUM) }
+
+/// Style 4, brand: 14/20, weight 500, tracking -0.35. The text "Suture" in the sidebar header.
+pub fn font_brand() -> ui.Font {
+    ui.Font { letter_spacing: -0.35, ..font(TEXT_SM, LEADING_SM, ui.FACE_MEDIUM) }
 }
 
-/// Metadata with weight: 12 pt medium.
-pub fn font_small_medium() -> ui.Font { ui.Font.sized(TEXT_XS, ui.FACE_MEDIUM) }
+/// Style 5, small: 12/16, weight 400. Project names, times, counts, tab labels.
+pub fn font_small() -> ui.Font { font(TEXT_XS, LEADING_XS, ui.FACE_REGULAR) }
 
-/// Tool output and diff lines: 11 pt mono.
-pub fn font_code() -> ui.Font {
-    ui.Font { line_height: LEADING_CODE, ..ui.Font.sized(TEXT_2XS, ui.FACE_MONO) }
-}
+/// Style 5 with equal-width digits, for a time, a count or a duration.
+pub fn font_small_digits() -> ui.Font { ui.Font { tabular_digits: true, ..font_small() } }
 
-/// One line of mono text in a row label: 12 pt mono.
+/// Style 6, small medium: 12/16, weight 500. Section headers, status words, key chips.
+pub fn font_small_medium() -> ui.Font { font(TEXT_XS, LEADING_XS, ui.FACE_MEDIUM) }
+
+/// Style 7, tooltip: 12/16.5, weight 400.
+pub fn font_tooltip() -> ui.Font { font(TEXT_XS, 16.5, ui.FACE_REGULAR) }
+
+/// Style 8, tiny: 11/16, weight 400. The status in a panel header.
+pub fn font_tiny() -> ui.Font { font(TEXT_2XS, LEADING_XS, ui.FACE_REGULAR) }
+
+/// Style 9, micro: 10/14, weight 500. Small badges.
+pub fn font_micro() -> ui.Font { font(TEXT_3XS, 14.0, ui.FACE_MEDIUM) }
+
+/// Style 10, badge tab: 9/9, weight 700, tracking 0.225. Provider initials beside a 14 point mark.
+pub fn font_badge() -> ui.Font { ui.Font { letter_spacing: 0.225, ..font(9.0, 9.0, ui.FACE_BOLD) } }
+
+/// Style 11, badge tab large: 10/10, weight 700, tracking 0.25. Initials on a 20 point mark.
+pub fn font_badge_large() -> ui.Font { ui.Font { letter_spacing: 0.25, ..font(10.0, 10.0, ui.FACE_BOLD) } }
+
+/// Style 12, monogram: 8.25 mono in the 16 point tile, weight 700.
+pub fn font_monogram() -> ui.Font { ui.Font.sized(8.25, ui.FACE_MONO) }
+
+/// Style 13, heading 1: 20/26, weight 600.
+pub fn font_h1() -> ui.Font { font(TEXT_XL, 26.0, ui.FACE_SEMIBOLD) }
+
+/// Style 14, heading 2: 18/23.4, weight 600.
+pub fn font_h2() -> ui.Font { font(TEXT_LG, 23.4, ui.FACE_SEMIBOLD) }
+
+/// Style 15, heading 3: 16/20.8, weight 600.
+pub fn font_h3() -> ui.Font { font(TEXT_BASE, 20.8, ui.FACE_SEMIBOLD) }
+
+/// Style 16, headings 4 to 6: 14/18.2, weight 600. Heading 6 has the muted color.
+pub fn font_h4() -> ui.Font { font(TEXT_SM, 18.2, ui.FACE_SEMIBOLD) }
+
+/// Style 17, strong: the body style with weight 700.
+pub fn font_strong() -> ui.Font { font(TEXT_SM, LEADING_RELAXED, ui.FACE_BOLD) }
+
+/// Style 18, inline code: 11.9 mono on the body line.
+pub fn font_code_inline() -> ui.Font { font(11.9, LEADING_RELAXED, ui.FACE_MONO) }
+
+/// Style 19, code block: 13/17.875 mono.
+pub fn font_code_block() -> ui.Font { font(13.0, LEADING_CODE, ui.FACE_MONO) }
+
+/// Style 20, code header: 11/16 mono. The language name of a code block.
+pub fn font_code_header() -> ui.Font { font(TEXT_2XS, LEADING_XS, ui.FACE_MONO) }
+
+/// Style 21, table: the body style. `font_table_head` is the head row, with weight 600.
+pub fn font_table() -> ui.Font { font_body() }
+pub fn font_table_head() -> ui.Font { font(TEXT_SM, LEADING_RELAXED, ui.FACE_SEMIBOLD) }
+
+/// Style 22, footnote: 12 on the body line.
+pub fn font_footnote() -> ui.Font { font(TEXT_XS, LEADING_RELAXED, ui.FACE_REGULAR) }
+
+/// Style 23, menu shortcut: 12/16, weight 500, tracking 1.2. The key hint in a menu item.
+pub fn font_shortcut() -> ui.Font { ui.Font { letter_spacing: 1.2, ..font(TEXT_XS, LEADING_XS, ui.FACE_MEDIUM) } }
+
+/// Style 24, diff count: 12/16 mono. "+12 -3".
+pub fn font_diff_count() -> ui.Font { ui.Font { tabular_digits: true, ..font(TEXT_XS, LEADING_XS, ui.FACE_MONO) } }
+
+/// Old style: tool output and the diff lines of a tool card, 11 pt mono.
+pub fn font_code() -> ui.Font { font(TEXT_2XS, LEADING_CODE, ui.FACE_MONO) }
+
+/// Old style: one line of mono text in a row label, 12 pt mono.
 pub fn font_mono_small() -> ui.Font { ui.Font.sized(TEXT_XS, ui.FACE_MONO) }
 
-/// The headline of the empty state: 18 pt semibold.
+/// The headline of the empty state, which T3 Code does not have: 18 pt semibold.
 pub fn font_title() -> ui.Font { ui.Font.sized(TEXT_LG, ui.FACE_SEMIBOLD) }
+
+// Buttons and toggles (section 3.1).
+
+/// The size of a button. The four `Icon` sizes are square and hold one icon.
+@derive(Copy, Eq, Show)
+pub enum ButtonSize { Icon, IconSm, IconXs, IconMicro, Default, Sm, Xs, Micro }
+
+/// The variant of a button. `Primary` is the variant `default` of T3 Code.
+@derive(Copy, Eq, Show)
+pub enum ButtonKind { Ghost, GhostMuted, Primary, Outline, MediaNavigation }
+
+/// The sizes of one button size.
+@derive(Copy, Eq)
+pub struct ButtonMetrics {
+    pub h: f32
+    /// The width of a square icon button. Zero for a button with text, which takes its content.
+    pub w: f32
+    pub pad_x: f32
+    pub gap: f32
+    pub radius: f32
+    pub icon: f32
+    /// The font of the label.
+    pub font: ui.Font
+}
+
+/// The sizes of a button of `size`.
+pub fn button_metrics(size: ButtonSize) -> ButtonMetrics {
+    let medium = font_ui_medium()
+    match size {
+        .Icon => ButtonMetrics { h: 32.0, w: 32.0, pad_x: 0.0, gap: 0.0, radius: RADIUS, icon: 16.0, font: medium }
+        .IconSm => ButtonMetrics { h: 28.0, w: 28.0, pad_x: 0.0, gap: 0.0, radius: RADIUS, icon: 16.0, font: medium }
+        .IconXs => ButtonMetrics { h: 24.0, w: 24.0, pad_x: 0.0, gap: 0.0, radius: RADIUS, icon: 14.0, font: medium }
+        .IconMicro => ButtonMetrics { h: 20.0, w: 20.0, pad_x: 0.0, gap: 0.0, radius: RADIUS_SM, icon: 12.0, font: medium }
+        .Default => ButtonMetrics { h: 32.0, w: 0.0, pad_x: 11.0, gap: 8.0, radius: RADIUS, icon: 16.0, font: medium }
+        .Sm => ButtonMetrics { h: 28.0, w: 0.0, pad_x: 9.0, gap: 6.0, radius: RADIUS, icon: 16.0, font: medium }
+        .Xs => ButtonMetrics { h: 24.0, w: 0.0, pad_x: 7.0, gap: 6.0, radius: RADIUS, icon: 14.0, font: font_small_medium() }
+        .Micro => ButtonMetrics { h: 20.0, w: 0.0, pad_x: 5.0, gap: 4.0, radius: RADIUS_SM, icon: 12.0, font: font(TEXT_2XS, LEADING_XS, ui.FACE_MEDIUM) }
+    }
+}
+
+/// The colors of one button variant on one ground.
+@derive(Eq)
+pub struct ButtonInk {
+    /// The fill at rest. Clear for a variant with no fill.
+    pub bg: ui.Color
+    /// The fill under the pointer and while pressed.
+    pub hover_bg: ui.Color
+    /// The 1 point border. Clear for a variant with no border.
+    pub border: ui.Color
+    /// The label and the icon at rest.
+    pub text: ui.Color
+    pub icon: ui.Color
+    /// The label and the icon under the pointer.
+    pub hover_text: ui.Color
+    pub hover_icon: ui.Color
+    pub shadow: Shadow
+}
+
+/// The colors of a button of `kind` that lies on `ground`. `side` is true in the sidebar,
+/// where the accent and the muted text have the sidebar values.
+pub fn button_ink(p: Palette, kind: ButtonKind, ground: ui.Color, side: bool) -> ButtonInk {
+    let clear = ui.Color.clear()
+    let fg = if side { p.side.fg } else { p.fg }
+    let muted = if side { p.side.muted } else { p.muted }
+    let accent = if side { p.side.accent } else { p.on(ground, .Accent) }
+    let white = hex(0xffffff)
+    match kind {
+        .Ghost => ButtonInk { bg: clear, hover_bg: accent, border: clear, text: fg, icon: muted, hover_text: fg, hover_icon: muted, shadow: Shadow {} }
+        .GhostMuted => ButtonInk { bg: clear, hover_bg: accent, border: clear, text: muted, icon: muted, hover_text: fg, hover_icon: fg, shadow: Shadow {} }
+        .Primary => ButtonInk {
+            bg: p.primary, hover_bg: ui.Color.over_srgb(ground, p.primary, 0.9), border: clear
+            text: p.on_primary, icon: p.on_primary, hover_text: p.on_primary, hover_icon: p.on_primary, shadow: SHADOW_CONTROL
+        }
+        .Outline => {
+            let input = p.on(ground, .Input)
+            ButtonInk {
+                bg: if p.dark { ui.Color.over_srgb(ground, input, 0.32) } else { p.popover }
+                hover_bg: if p.dark { ui.Color.over_srgb(ground, input, 0.64) } else { ui.Color.over_srgb(p.popover, p.accent, 0.5) }
+                border: input, text: fg, icon: muted, hover_text: fg, hover_icon: muted, shadow: SHADOW_XS
+            }
+        }
+        // On the star field: white inks, and a white fill at 10% under the pointer.
+        .MediaNavigation => ButtonInk {
+            bg: clear, hover_bg: white.with_alpha(0.1), border: clear
+            text: ui.Color.over_srgb(ground, white, 0.9), icon: ui.Color.over_srgb(ground, white, 0.9)
+            hover_text: white, hover_icon: white, shadow: Shadow {}
+        }
+    }
+}
+
+/// The style of the box of a button: its fill, its border, its radius and its shadow.
+/// A disabled button has the opacity 64% and no hover fill.
+pub fn button_style(ink: ButtonInk, m: ButtonMetrics, disabled: bool) -> ui.Style {
+    let clear = ui.Color.clear()
+    let base = ui.Style {
+        radius: m.radius
+        bg: if ink.bg == clear { Option<ui.Color>.None } else { Option<ui.Color>.Some(ink.bg) }
+        border_w: if ink.border == clear { 0.0 } else { BORDER_W }
+        border: if ink.border == clear { Option<ui.Color>.None } else { Option<ui.Color>.Some(ink.border) }
+        opacity: if disabled { DISABLED_OPACITY } else { 1.0 }
+    }
+    let styled = if disabled { base } else { ui.Style { hover_bg: .Some(ink.hover_bg), pressed_bg: .Some(ink.hover_bg), ..base } }
+    with_shadow(styled, ink.shadow)
+}
+
+/// The toggle of section 3.1 (variant `ghost`, size `sm`): a box of 28 with radius 8 and an
+/// icon of 16 at opacity 80%. Hover and on: the accent fill. On: the icon in the text color.
+pub const TOGGLE: f32 = 28.0
+pub const TOGGLE_ICON_OPACITY: f32 = 0.8
+
+/// The state of a toggle: on or off, under the pointer or not, and disabled or not.
+@derive(Copy, Eq, Show)
+pub struct ToggleState {
+    pub on: bool = false
+    pub hot: bool = false
+    pub disabled: bool = false
+}
+
+/// The style of the box of a toggle on `ground`.
+pub fn toggle_style(p: Palette, ground: ui.Color, state: ToggleState) -> ui.Style {
+    let accent = p.on(ground, .Accent)
+    if state.disabled { return ui.Style { radius: RADIUS } }
+    if state.on { return ui.Style { radius: RADIUS, bg: .Some(accent), hover_bg: .Some(accent) } }
+    ui.Style { radius: RADIUS, hover_bg: .Some(accent), pressed_bg: .Some(accent) }
+}
+
+/// The ink of the icon of a toggle on `ground`: the text color at 80% while it is on or
+/// under the pointer, and the muted color when not. A disabled toggle is muted.
+pub fn toggle_icon(p: Palette, ground: ui.Color, state: ToggleState) -> ui.Color {
+    if state.disabled || !(state.on || state.hot) { return ui.Color.over_srgb(ground, p.muted, TOGGLE_ICON_OPACITY) }
+    ui.Color.over_srgb(p.on(ground, .Accent), p.fg, TOGGLE_ICON_OPACITY)
+}
 
 /// Where a diff view sits: in a tool card, or in the Changes panel in one of its layouts.
 @derive(Copy, Eq, Show)
@@ -350,15 +1187,15 @@ pub fn md_theme(dark: bool, look: MdLook) -> suture.mdview.Theme {
         .Quiet => p.muted
     }
     let strong = if look == .Quiet { p.muted } else { p.fg }
-    // A code block on the canvas has the fill of tool output. On a bubble it is a tint.
-    let block = if look == .Bubble { ui.Color.over_srgb(surface, p.fg, 0.06) } else { p.code_bg }
+    // A code block on the canvas has the fill of token 26. On a bubble it is a tint.
+    let block = if look == .Bubble { ui.Color.over_srgb(surface, p.fg, 0.06) } else { p.code_block }
     t.colors = suture.mdview.Colors {
         text: ink
         heading: strong
         muted: p.muted
-        link: p.info
+        link: p.info_fg
         code_fg: strong
-        code_bg: ui.Color.over_srgb(surface, p.fg, 0.1)
+        code_bg: p.on(surface, .CodeInline)
         block_fg: p.fg
         block_bg: block
         block_border: if dark { ui.Color.clear() } else { ui.Color.over_srgb(surface, p.border, 0.7) }
@@ -369,7 +1206,7 @@ pub fn md_theme(dark: bool, look: MdLook) -> suture.mdview.Theme {
         table_line: if dark { ui.Color.over_srgb(surface, p.fg, 0.1) } else { ui.Color.over_srgb(surface, p.border, 0.6) }
         marker: ink
         check_border: p.muted
-        check_fill: p.info
+        check_fill: p.info_fg
         check_mark: p.bg
         button_fg: p.muted
         button_hover: p.accent

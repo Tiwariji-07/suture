@@ -49,6 +49,8 @@ pub fn App.load(mut app: App, keep_theme: bool) -> Option<u64> needs { std.sys.F
             app.default_model = s.default_model.clone()
             app.projects = s.projects.clone()
             app.follow_up_steer = s.follow_up != "queue"
+            if std.f32.is_finite(s.sidebar_width) && s.sidebar_width > 0.0 { app.sidebar_w = s.sidebar_width }
+            app.sidebar_closed = s.sidebar_collapsed
             wanted = s.selected_thread
             if std.f32.is_finite(s.terminal_height) && s.terminal_height > 0.0 {
                 app.terms.height = s.terminal_height
@@ -114,7 +116,7 @@ pub fn App.forget_thread(mut app: App, id: u64) needs { std.sys.Fs } {
     }
 }
 
-/// Saves the theme, the selection, the provider and the project folders.
+/// Saves the theme, the selection, the provider, the project folders and the sidebar width.
 pub fn App.save_settings(mut app: App) needs { std.sys.Fs } {
     if app.data.is_empty() || !app.settings_ok { return }
     let settings = suture.store.Settings {
@@ -126,6 +128,9 @@ pub fn App.save_settings(mut app: App) needs { std.sys.Fs } {
         projects: app.projects.clone()
         terminal_height: app.terms.height
         follow_up: if app.follow_up_steer { "steer" } else { "queue" }
+        // The width that the user set. A width of the default is "never changed".
+        sidebar_width: if app.sidebar_w == SIDEBAR_W { 0.0 } else { app.sidebar_w }
+        sidebar_collapsed: app.sidebar_closed
     }
     if (try suture.store.save_settings(app.data, settings)) is .Err(e) {
         app.warn(store_line("Could not save", e))

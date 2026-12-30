@@ -1,0 +1,342 @@
+/// The star field at the top of the sidebar, as pixels. `ui` has no gradient with three
+/// stops at an angle, no radial gradient and no blur, so this file computes each pixel of
+/// the art in code, and the window shows the result as one image (`docs/LOOK.md` sections
+/// 4.1 and 6.1).
+///
+/// The art is the "nightly" backdrop of T3 Code (`apps/web/src/components/
+/// SidebarStageBackdrop.tsx`). Its space is 96 units high. It starts at the left edge and
+/// goes on to the right, so a wider sidebar shows more of the same art. The layers, from the
+/// back: the sky, the glow, the stars with their sparkles, and two clouds with a blur. For
+/// the sidebar, the art then fades into the sidebar ground. This file reads no clock and no
+/// file, so the same input gives the same pixels.
+namespace suture
+
+/// Height of the art in its own units.
+pub const STAGE_UNITS: f64 = 96.0
+/// The blur of the clouds in art units (`feGaussianBlur stdDeviation`).
+priv const CLOUD_BLUR: f64 = 4.0
+/// The art has clouds only to the left of this unit: the second cloud ends at 260, and its
+/// blur reaches three times the blur further.
+priv const CLOUD_END: f64 = 272.0
+
+/// Straight RGBA pixels, row by row, in the form that `ui.Window.upload_image` takes.
+pub struct Pixels {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// A color as encoded sRGB numbers from 0 to 255. The browser mixes the stops of a
+/// gradient in this form, so the art does too.
+@derive(Copy)
+priv struct Rgb {
+    r: f64
+    g: f64
+    b: f64
+}
+
+priv fn rgb(c: ui.Color) -> Rgb {
+    Rgb { r: ui.linear_to_srgb_u8(c.r).to_f64(), g: ui.linear_to_srgb_u8(c.g).to_f64(), b: ui.linear_to_srgb_u8(c.b).to_f64() }
+}
+
+priv fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+priv fn byte(v: f64) -> u8 { std.num.clamp(v + 0.5, 0.0, 255.0).to_u8() }
+
+/// One star: its place and radius in art units, and its alpha.
+@derive(Copy)
+priv struct Star {
+    x: f64
+    y: f64
+    r: f64
+    a: f64
+}
+
+priv fn star(x: f64, y: f64, r: f64, a: f64) -> Star { Star { x, y, r, a } }
+
+/// `NIGHTLY_STARS` of T3 Code: the dots of one tile of 288 by 96 units.
+priv fn stars() -> Vec<Star> {
+    [
+        star(14.0, 10.0, 0.6, 0.85), star(38.0, 22.0, 0.4, 0.55), star(58.0, 8.0, 0.5, 0.7), star(84.0, 16.0, 0.4, 0.5)
+        star(104.0, 7.0, 0.6, 0.8), star(126.0, 20.0, 0.4, 0.55), star(148.0, 11.0, 0.5, 0.7), star(170.0, 24.0, 0.4, 0.5)
+        star(192.0, 9.0, 0.6, 0.8), star(214.0, 18.0, 0.4, 0.55), star(236.0, 8.0, 0.5, 0.7), star(258.0, 20.0, 0.45, 0.6)
+        star(278.0, 11.0, 0.55, 0.75), star(26.0, 34.0, 0.4, 0.45), star(118.0, 34.0, 0.4, 0.45), star(202.0, 32.0, 0.4, 0.5)
+        star(268.0, 34.0, 0.4, 0.45)
+    ]
+}
+
+/// `NIGHTLY_SPARKLES` of T3 Code: the centers of the three plus signs of one tile. Each has
+/// arms of 1.5 units, a line of 0.6 units with round ends, and the alpha 0.7.
+priv const SPARKLES: [f64; 6] = [70.0, 28.0, 160.0, 36.0, 246.0, 26.0]
+priv const SPARKLE_ARM: f64 = 1.5
+priv const SPARKLE_HALF: f64 = 0.3
+priv const SPARKLE_ALPHA: f64 = 0.7
+priv const STAR_TILE: f64 = 288.0
+priv const GLOW_TILE: f64 = 640.0
+
+/// The first cloud, and the second one, which has the further alpha 0.8.
+priv const CLOUD_1: str = "M-12 88C-12 74 0 63 14 63C18 50 30 41 44 41C58 41 70 49 74 62C79 57 86 54 94 54C110 54 123 66 124 82C132 83 138 88 141 96H-12V88Z"
+priv const CLOUD_2: str = "M150 96C151 84 161 75 173 75C176 64 186 57 198 57C210 57 220 64 223 75C231 75 238 80 241 87C250 87 257 91 260 96H150Z"
+priv const CLOUD_2_ALPHA: f64 = 0.8
+
+/// The alpha of the cover in the sidebar ground color at each share of the height
+/// (`sidebar-stage-backdrop::after`): pairs of a share and an alpha.
+priv const COVER: [f64; 18] = [0.0, 0.0, 0.28, 0.0, 0.40, 0.10, 0.52, 0.30, 0.64, 0.58, 0.75, 0.82, 0.85, 0.96, 0.93, 1.0, 1.0, 1.0]
+/// The mask is full to this share of the height, and falls to clear at the second share.
+priv const MASK_FULL: f64 = 0.55
+priv const MASK_CLEAR: f64 = 0.92
+
+/// The alpha of the cover at the share `f` of the height.
+pub fn stage_cover(f: f64) -> f64 {
+    let i: u64 = 0
+    while i + 3 < 18 {
+        let f0 = COVER[i]
+        let f1 = COVER[i + 2]
+        if f <= f1 {
+            if f1 <= f0 { return COVER[i + 3] }
+            let t = std.num.clamp((f - f0) / (f1 - f0), 0.0, 1.0)
+            return COVER[i + 1] + (COVER[i + 3] - COVER[i + 1]) * t
+        }
+        i += 2
+    }
+    1.0
+}
+
+/// The alpha of the mask at the share `f` of the height.
+pub fn stage_mask(f: f64) -> f64 {
+    if f <= MASK_FULL { return 1.0 }
+    if f >= MASK_CLEAR { return 0.0 }
+    1.0 - (f - MASK_FULL) / (MASK_CLEAR - MASK_FULL)
+}
+
+/// `x` in a tile of `tile` units that repeats.
+priv fn wrap(x: f64, tile: f64) -> f64 {
+    let m = x - (x / tile).floor() * tile
+    if m < 0.0 { m + tile } else { m }
+}
+
+/// The share of the small square around the point (`u`, `v`) that is in the stars and the
+/// sparkles of the tile, with the alpha of each: the ink alpha of the star layer there.
+/// `step` is the size of one pixel in art units. `out` gets the star alpha and the sparkle alpha.
+priv fn star_cover(dots: Vec<Star>, u: f64, v: f64, step: f64) -> (f64, f64) {
+    let tu = wrap(u, STAR_TILE)
+    let reach = step * 0.5
+    let dot_alpha: f64 = 0.0
+    for s in dots {
+        if (tu - s.x).abs() > s.r + reach || (v - s.y).abs() > s.r + reach { continue }
+        dot_alpha = std.num.max(dot_alpha, s.a * disc_cover(tu - s.x, v - s.y, s.r, step))
+    }
+    let plus_alpha: f64 = 0.0
+    for k in 0..3u64 {
+        let cx = SPARKLES[k * 2]
+        let cy = SPARKLES[k * 2 + 1]
+        let far = SPARKLE_ARM + SPARKLE_HALF + reach
+        if (tu - cx).abs() > far || (v - cy).abs() > far { continue }
+        plus_alpha = std.num.max(plus_alpha, SPARKLE_ALPHA * plus_cover(tu - cx, v - cy, step))
+    }
+    (dot_alpha, plus_alpha)
+}
+
+/// The count of samples on each side of a pixel for the small shapes.
+priv const SAMPLES: u64 = 4
+
+/// The share of a pixel at (`dx`, `dy`) from the center of a disc of radius `r` that is in it.
+priv fn disc_cover(dx: f64, dy: f64, r: f64, step: f64) -> f64 {
+    let hit: u64 = 0
+    for j in 0..SAMPLES {
+        for i in 0..SAMPLES {
+            let x = dx + ((i.to_f64() + 0.5) / SAMPLES.to_f64() - 0.5) * step
+            let y = dy + ((j.to_f64() + 0.5) / SAMPLES.to_f64() - 0.5) * step
+            if x * x + y * y <= r * r { hit += 1 }
+        }
+    }
+    hit.to_f64() / (SAMPLES * SAMPLES).to_f64()
+}
+
+/// The share of a pixel at (`dx`, `dy`) from the center of a sparkle that is in its plus sign.
+priv fn plus_cover(dx: f64, dy: f64, step: f64) -> f64 {
+    let hit: u64 = 0
+    for j in 0..SAMPLES {
+        for i in 0..SAMPLES {
+            let x = (dx + ((i.to_f64() + 0.5) / SAMPLES.to_f64() - 0.5) * step).abs()
+            let y = (dy + ((j.to_f64() + 0.5) / SAMPLES.to_f64() - 0.5) * step).abs()
+            // The distance to the nearer of the two arms: a line with round ends.
+            let ax = std.num.max(x - SPARKLE_ARM, 0.0)
+            let ay = std.num.max(y - SPARKLE_ARM, 0.0)
+            let across = std.num.min(ax * ax + y * y, ay * ay + x * x)
+            if across <= SPARKLE_HALF * SPARKLE_HALF { hit += 1 }
+        }
+    }
+    hit.to_f64() / (SAMPLES * SAMPLES).to_f64()
+}
+
+/// The blurred shape of one cloud: its alpha at each pixel of a part of the picture.
+priv struct CloudMask {
+    w: u64 = 0
+    h: u64 = 0
+    alpha: Vec<f32> = []
+}
+
+priv fn CloudMask.at(m: CloudMask, x: u64, y: u64) -> f64 {
+    if x >= m.w || y >= m.h { return 0.0 }
+    m.alpha[y * m.w + x].to_f64()
+}
+
+/// The text of `v` with a dot for the decimal point, for an SVG attribute.
+priv fn num(v: f64) -> str { "${v}" }
+
+/// Fills the cloud with the path `d` into a mask of `w` by `h` pixels and gives it the blur.
+/// `origin` is the art unit at the left edge of the picture, and `ppu` is the count of
+/// pixels for one unit. The fill comes from the SVG package of Blood. A fill that it
+/// refuses gives an empty mask, and the picture then has no cloud.
+priv fn cloud_mask(d: str, origin: f64, ppu: f64, w: u64, h: u64) -> CloudMask {
+    let sigma = CLOUD_BLUR * ppu
+    let reach = (sigma * 3.0).ceil().to_u64()
+    // The fill has room for the blur on each side, so that the edge of the picture is right.
+    let fw = w + reach * 2
+    let fh = h + reach * 2
+    let left = origin - reach.to_f64() / ppu
+    let top = 0.0 - reach.to_f64() / ppu
+    let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${fw}\" height=\"${fh}\" viewBox=\"${num(left)} ${num(top)} ${num(fw.to_f64() / ppu)} ${num(fh.to_f64() / ppu)}\"><path d=\"${d}\" fill=\"#ffffff\"/></svg>"
+    let bytes: [u8] = doc
+    let .Ok(surface) = try svg.render(bytes, fw, fh) else { return CloudMask {} }
+    if surface.width != fw || surface.height != fh { return CloudMask {} }
+    // The weights of the blur: a Gaussian curve, cut at three times its width.
+    let weights: Vec<f32> = []
+    let total: f64 = 0.0
+    for k in 0..reach * 2 + 1 {
+        let x = k.to_f64() - reach.to_f64()
+        let wt = std.f64.exp(0.0 - x * x / (2.0 * sigma * sigma))
+        weights.push(wt.to_f32())
+        total += wt
+    }
+    for k in 0..weights.len() { weights[k] = (weights[k].to_f64() / total).to_f32() }
+    // Across first, for the rows of the fill, then down, for the rows of the picture.
+    let across: Vec<f32> = Vec.with_capacity<f32>(w * fh)
+    for y in 0..fh {
+        for x in 0..w {
+            let sum: f32 = 0.0
+            for k in 0..weights.len() {
+                let a = surface.pixels[(y * fw + x + k) * 4 + 3]
+                if a != 0u8 { sum += weights[k] * a.to_f32() }
+            }
+            across.push(sum / 255.0)
+        }
+    }
+    let alpha: Vec<f32> = Vec.with_capacity<f32>(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let sum: f32 = 0.0
+            for k in 0..weights.len() { sum += weights[k] * across[(y + k) * w + x] }
+            alpha.push(sum)
+        }
+    }
+    CloudMask { w, h, alpha }
+}
+
+/// The picture of the star field for the sidebar: `width` points wide and `STAGE_H` high at
+/// the display scale `scale`, with the fade into the sidebar ground of `p`. The alpha of a
+/// pixel is the mask, so the lower part of the picture is clear.
+pub fn stage_pixels(width: f32, scale: f32, p: Palette) -> Pixels {
+    let unit_pt = STAGE_H.to_f64() / STAGE_UNITS
+    stage_art(0.0, unit_pt * scale.to_f64(), pixel_count(width, scale), pixel_count(STAGE_H, scale), p, true)
+}
+
+/// The picture of the star field for the round send button: `size` points square. It shows
+/// the art units 96 to 192 at its full height, with no fade.
+pub fn stage_button_pixels(size: f32, scale: f32, p: Palette) -> Pixels {
+    let px = pixel_count(size, scale)
+    stage_art(STAGE_UNITS, px.to_f64() / STAGE_UNITS, px, px, p, false)
+}
+
+priv fn pixel_count(points: f32, scale: f32) -> u64 {
+    let px = (points * scale).ceil()
+    if !std.f32.is_finite(px) || px < 1.0 { return 1 }
+    std.num.min(px, 8192.0).to_u64()
+}
+
+/// Computes `w` by `h` pixels of the art. `origin` is the art unit at the left edge, and
+/// `ppu` is the count of pixels for one art unit. `fade` adds the cover and the mask.
+pub fn stage_art(origin: f64, ppu: f64, w: u64, h: u64, p: Palette, fade: bool) -> Pixels {
+    let top = rgb(p.stage.top)
+    let mid = rgb(p.stage.mid)
+    let bottom = rgb(p.stage.bottom)
+    let glow = rgb(p.stage.glow)
+    let glow_mid = rgb(p.stage.glow_mid)
+    let line = rgb(p.stage.line)
+    let sparkle = rgb(p.stage.sparkle)
+    let high = rgb(p.stage.highlight)
+    let second = rgb(p.stage.secondary)
+    let third = rgb(p.stage.tertiary)
+    let ground = rgb(p.side.bg)
+    let dots = stars()
+    let step = 1.0 / ppu
+    // The clouds are at the left of the art only.
+    let cloud_w = std.num.min(w, std.num.max((CLOUD_END - origin) * ppu, 0.0).ceil().to_u64())
+    let cloud_1 = if cloud_w > 0 { cloud_mask(CLOUD_1, origin, ppu, cloud_w, h) } else { CloudMask {} }
+    let cloud_2 = if cloud_w > 0 { cloud_mask(CLOUD_2, origin, ppu, cloud_w, h) } else { CloudMask {} }
+    // The sky gradient goes from (24, 0) to (264, 96) and mirrors past each end.
+    let sky_dx = 240.0
+    let sky_dy = 96.0
+    let sky_len = sky_dx * sky_dx + sky_dy * sky_dy
+    // The glow is an ellipse with the radii 120 and 84, turned 137 degrees.
+    let turn = 137.0 * 3.141592653589793 / 180.0
+    let cos_t = std.f64.cos(turn)
+    let sin_t = std.f64.sin(turn)
+    // The cloud gradient goes from (0, 60) to (288, 96).
+    let cloud_dx = 288.0
+    let cloud_dy = 36.0
+    let cloud_len = cloud_dx * cloud_dx + cloud_dy * cloud_dy
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let v = (y.to_f64() + 0.5) * step
+        let f = (y.to_f64() + 0.5) / h.to_f64()
+        let cover = if fade { stage_cover(f) } else { 0.0 }
+        let mask = if fade { stage_mask(f) } else { 1.0 }
+        for x in 0..w {
+            let u = origin + (x.to_f64() + 0.5) * step
+            // 1. The sky.
+            let t = wrap(((u - 24.0) * sky_dx + v * sky_dy) / sky_len, 2.0)
+            let st = if t > 1.0 { 2.0 - t } else { t }
+            let c = if st < 0.5 { mix(bottom, mid, st * 2.0) } else { mix(mid, top, (st - 0.5) * 2.0) }
+            // 2. The glow, one in each tile of 640 units.
+            let gx = wrap(u, GLOW_TILE) - 216.0
+            let gy = v - 18.0
+            let ex = (gx * cos_t + gy * sin_t) / 120.0
+            let ey = (gy * cos_t - gx * sin_t) / 84.0
+            let gt = std.f64.sqrt(ex * ex + ey * ey)
+            if gt < 1.0 {
+                let ink = if gt < 0.5 { mix(glow, glow_mid, gt * 2.0) } else { mix(glow_mid, bottom, (gt - 0.5) * 2.0) }
+                let alpha = if gt < 0.5 { 0.4 + (0.16 - 0.4) * gt * 2.0 } else { 0.16 * (1.0 - (gt - 0.5) * 2.0) }
+                c = mix(c, ink, alpha)
+            }
+            // 3. The stars and the sparkles.
+            if v < 40.0 {
+                let (dot, plus) = star_cover(dots, u, v, step)
+                if dot > 0.0 { c = mix(c, line, dot) }
+                if plus > 0.0 { c = mix(c, sparkle, plus) }
+            }
+            // 4. The clouds.
+            if x < cloud_w {
+                let a1 = cloud_1.at(x, y)
+                let a2 = cloud_2.at(x, y) * CLOUD_2_ALPHA
+                if a1 > 0.001 || a2 > 0.001 {
+                    let ct = std.num.clamp((u * cloud_dx + (v - 60.0) * cloud_dy) / cloud_len, 0.0, 1.0)
+                    let ink = if ct < 0.52 { mix(high, second, ct / 0.52) } else { mix(second, third, (ct - 0.52) / 0.48) }
+                    let ia = if ct < 0.52 { 0.5 + 0.12 * ct / 0.52 } else { 0.62 - 0.12 * (ct - 0.52) / 0.48 }
+                    c = mix(c, ink, ia * a1)
+                    c = mix(c, ink, ia * a2)
+                }
+            }
+            // 5. The fade into the sidebar.
+            if cover > 0.0 { c = mix(c, ground, cover) }
+            rgba.push(byte(c.r))
+            rgba.push(byte(c.g))
+            rgba.push(byte(c.b))
+            rgba.push(byte(mask * 255.0))
+        }
+    }
+    Pixels { w, h, rgba }
+}

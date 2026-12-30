@@ -13,6 +13,10 @@ pub struct Settings {
     pub terminal_height: f32 = 0.0,
     /// What Enter does with a prompt while a turn runs: "steer" or "queue".
     pub follow_up: str = "steer",
+    /// Width of the sidebar in points. Zero means that the user never changed it.
+    pub sidebar_width: f32 = 0.0,
+    /// True when the sidebar is closed.
+    pub sidebar_collapsed: bool = false,
 }
 
 @derive(Show)
@@ -28,12 +32,14 @@ pub struct ThreadList {
 
 // Versions 0 and 1 have no turn field. Version 2 has no project folder and no base commit.
 // Version 3 has no ACP agent, and keeps one session id for the provider that the thread does
-// not use (`turn.parked_session`). The JSON decoder uses the defaults on Thread, and
-// `read_thread` converts the kept session id.
-priv const THREAD_VERSION: u64 = 4
+// not use (`turn.parked_session`). Version 4 has no times: no time on a message, no time of
+// the last event, no start time of the turn, and no diff counts. The JSON decoder uses the
+// defaults on Thread and Message, and `read_thread` converts the kept session id.
+priv const THREAD_VERSION: u64 = 5
 // Version 1 has no terminal height and no follow-up choice. Version 2 has no default agent.
-// The decoder uses the defaults.
-priv const SETTINGS_VERSION: u64 = 3
+// Version 3 has no sidebar width and no flag for a closed sidebar. The decoder uses the
+// defaults.
+priv const SETTINGS_VERSION: u64 = 4
 
 @derive(std.Json)
 priv struct Record<T> {

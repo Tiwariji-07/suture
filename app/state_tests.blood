@@ -465,3 +465,474 @@ test "copy puts the text parts of the message in the copy request" {
         assert app.copy_request is .None
     }
 }
+
+/// The demo app: six threads in three folders, with fixed times.
+priv fn look_demo() -> App needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    start_app(Args { demo: true }, "", "", "")
+}
+
+test "the sidebar width stays between its minimum and the room that the window leaves" {
+    // T3 Code: at least 208, and at most the window width minus 640.
+    assert sidebar_width(256.0, 1180.0) == 256.0
+    assert sidebar_width(100.0, 1180.0) == SIDEBAR_MIN_W
+    assert sidebar_width(900.0, 1180.0) == 540.0
+    // A small window has no room for more than the minimum.
+    assert sidebar_width(256.0, 720.0) == SIDEBAR_MIN_W
+    assert sidebar_width(256.0, 300.0) == SIDEBAR_MIN_W
+    assert sidebar_width(0.0 / 0.0, 1180.0) == SIDEBAR_W
+    // A drag under a quarter of the minimum closes the sidebar.
+    assert sidebar_closes(51.0) && !sidebar_closes(52.0) && sidebar_closes(-40.0)
+}
+
+test "Cmd+B and the toggle close and open the sidebar, and the room beside it follows" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        assert app.side_w() == SIDEBAR_W && app.layout_w() == app.win_w
+        let column = app.column_w()
+        send(mut app, .ToggleSidebar)
+        assert app.sidebar_closed && app.side_w() == 0.0
+        // The functions of the Changes panel count with a sidebar of 256 points.
+        assert app.layout_w() == app.win_w + SIDEBAR_W
+        // The width that the user set stays for the next time.
+        assert app.sidebar_w == SIDEBAR_W
+        send(mut app, .ToggleSidebar)
+        assert !app.sidebar_closed && app.side_w() == SIDEBAR_W
+        assert app.column_w() == column
+    }
+}
+
+test "a drag of the strip changes the sidebar width, closes the sidebar and opens it again" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        // A move with no drag does nothing.
+        send(mut app, .SidebarDrag { step: .Move { dx: 50.0 } })
+        assert app.sidebar_w == SIDEBAR_W
+        send(mut app, .SidebarDrag { step: .Start })
+        assert app.sidebar_dragging && app.sidebar_drag_from == 256.0
+        send(mut app, .SidebarDrag { step: .Move { dx: 44.0 } })
+        assert app.side_w() == 300.0
+        // Each move counts from the start of the drag, and the width has its limits.
+        send(mut app, .SidebarDrag { step: .Move { dx: -80.0 } })
+        assert app.side_w() == SIDEBAR_MIN_W
+        send(mut app, .SidebarDrag { step: .Move { dx: 2000.0 } })
+        assert app.side_w() == app.win_w - SIDEBAR_REST_MIN_W
+        // Under a quarter of the minimum the sidebar closes, and the same drag opens it again.
+        send(mut app, .SidebarDrag { step: .Move { dx: -230.0 } })
+        assert app.sidebar_closed && app.side_w() == 0.0
+        send(mut app, .SidebarDrag { step: .Move { dx: -10.0 } })
+        assert !app.sidebar_closed && app.side_w() == 246.0
+        send(mut app, .SidebarDrag { step: .End })
+        assert !app.sidebar_dragging
+        // A drag of the strip of a closed sidebar starts at no width.
+        send(mut app, .ToggleSidebar)
+        send(mut app, .SidebarDrag { step: .Start })
+        assert app.sidebar_drag_from == 0.0
+        send(mut app, .SidebarDrag { step: .Move { dx: 230.0 } })
+        assert !app.sidebar_closed && app.side_w() == 230.0
+        send(mut app, .SidebarEdge { over: true })
+        assert app.sidebar_edge
+        send(mut app, .SidebarEdge { over: false })
+        assert !app.sidebar_edge
+    }
+}
+
+test "the settings keep the sidebar width and the closed flag" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let work = clean_path(tmp.path())
+        let flags = Args { replay: .Some("app/testdata/text.jsonl"), cwd: .Some(work.clone()) }
+        let app = start_app(flags, "/", "/home/me", data)
+        // A width that the user never changed is not in the file.
+        send(mut app, .ToggleTheme)
+        assert suture.store.load_settings(app.data)?.sidebar_width == 0.0
+        send(mut app, .SidebarDrag { step: .Start })
+        send(mut app, .SidebarDrag { step: .Move { dx: 64.0 } })
+        send(mut app, .SidebarDrag { step: .End })
+        send(mut app, .ToggleSidebar)
+        let saved = suture.store.load_settings(app.data)?
+        assert saved.sidebar_width == 320.0 && saved.sidebar_collapsed
+        let again = start_app(Args { replay: .Some("app/testdata/text.jsonl") }, "/", "/home/me", data)
+        assert again.sidebar_w == 320.0 && again.sidebar_closed && again.side_w() == 0.0
+    }
+}
+
+test "the search text selects the threads by their title, with no look at the case" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        assert app.search_hit(app.threads[0])
+        send(mut app, .Search { text: "LIGHT" })
+        assert app.search == "LIGHT"
+        assert app.search_hit(app.threads[0])
+        assert !app.search_hit(app.threads[1])
+        send(mut app, .Search { text: "  the  " })
+        let hits: u64 = 0
+        for t in app.threads {
+            if app.search_hit(t) { hits += 1 }
+        }
+        // Each of the six titles has "the": five as a word, and one in "theme".
+        assert hits == 6
+        send(mut app, .Search { text: "Flaky" })
+        assert app.search_hit(app.threads[1]) && !app.search_hit(app.threads[0]) && !app.search_hit(app.threads[2])
+        send(mut app, .SearchClear)
+        assert app.search.is_empty()
+        assert app.search_hit(app.threads[5])
+    }
+}
+
+test "Back and Forward go through the threads that the user opened" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        // The app starts with the thread that is open as the one visit.
+        assert app.history == [1] && app.history_at == 0
+        assert !app.can_back() && !app.can_forward()
+        send(mut app, .Select { index: 3 })
+        send(mut app, .Select { index: 5 })
+        assert app.history == [1, 4, 6] && app.history_at == 2
+        assert app.can_back() && !app.can_forward()
+        send(mut app, .Back)
+        assert app.threads[app.selected].id == 4 && app.history_at == 1
+        send(mut app, .Back)
+        assert app.threads[app.selected].id == 1
+        // No visit is before the first one.
+        send(mut app, .Back)
+        assert app.threads[app.selected].id == 1 && app.history == [1, 4, 6]
+        send(mut app, .Forward)
+        send(mut app, .Forward)
+        assert app.threads[app.selected].id == 6 && !app.can_forward()
+        send(mut app, .Forward)
+        assert app.threads[app.selected].id == 6
+        // A new visit after Back takes away what Forward could reach.
+        send(mut app, .Back)
+        send(mut app, .Select { index: 1 })
+        assert app.history == [1, 4, 2] && app.history_at == 2 && !app.can_forward()
+        // The same thread two times in a row is one visit.
+        send(mut app, .Select { index: 1 })
+        assert app.history == [1, 4, 2]
+        // A new thread is a visit.
+        send(mut app, .NewThread)
+        assert app.history == [1, 4, 2, 7]
+    }
+}
+
+test "a deleted thread goes out of the list of visited threads" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        send(mut app, .Select { index: 3 })
+        send(mut app, .Select { index: 0 })
+        send(mut app, .Select { index: 5 })
+        assert app.history == [1, 4, 1, 6]
+        // Delete thread 4, which is not open: the two visits of thread 1 become one.
+        send(mut app, .DeleteThread { id: 4 })
+        send(mut app, .DeleteThread { id: 4 })
+        assert thread_index(app.threads, 4) is .None
+        assert app.history == [1, 6] && app.history_at == 1
+        assert app.threads[app.selected].id == 6
+        send(mut app, .Back)
+        assert app.threads[app.selected].id == 1
+        // The list has at most `HISTORY_MAX` visits.
+        for _ in 0..HISTORY_MAX + 20 {
+            send(mut app, .Select { index: 1 })
+            send(mut app, .Select { index: 2 })
+        }
+        assert app.history.len() == HISTORY_MAX && app.history_at == HISTORY_MAX - 1
+    }
+}
+
+test "the work of an ended turn is folded until the user opens it, and a running turn shows its work" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        // Thread 1 has two ended turns: the replies at the indexes 1 and 3.
+        assert app.turn_folded(0, 1) && app.turn_folded(0, 3)
+        send(mut app, .ToggleTurn { key: TurnKey { thread: 1, msg: 1 } })
+        assert !app.turn_folded(0, 1) && app.turn_folded(0, 3)
+        assert app.open_turns == [TurnKey { thread: 1, msg: 1 }]
+        send(mut app, .ToggleTurn { key: TurnKey { thread: 1, msg: 1 } })
+        assert app.turn_folded(0, 1) && app.open_turns.is_empty()
+        // Thread 2 runs: the work of its turn shows.
+        assert app.threads[1].turn.has_driver()
+        assert !app.turn_folded(1, 1)
+        // When that turn ends, its work folds.
+        send(mut app, .Select { index: 1 })
+        send(mut app, .Stop)
+        run_until_free(mut app)
+        assert app.turn_folded(1, app.threads[1].messages.len() - 1)
+        assert !app.turn_folded(99, 0)
+    }
+}
+
+test "a section of the sidebar opens and closes, and Working has the threads with a turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        assert app.section_open(.Working) && app.section_open(.Settled)
+        send(mut app, .ToggleSection { section: .Working })
+        assert !app.section_open(.Working) && app.section_open(.Settled)
+        send(mut app, .ToggleSection { section: .Working })
+        assert app.section_open(.Working)
+        // The running thread and the thread that waits for an approval have a turn.
+        assert app.working() == [1, 2]
+        assert app.any_busy()
+        let idle = new_app()
+        assert idle.working().is_empty() && !idle.any_busy()
+    }
+}
+
+test "a tooltip waits for its timer, shows at once after another one, and a click takes it away" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        let at = Anchor { x: 10.0, y: 12.0, w: 28.0, h: 28.0 }
+        send(mut app, .TipHover { id: 7, text: "Go back", keys: "⌘[", anchor: at, below: true })
+        let n = app.tips
+        if app.tip is .Some(tip) {
+            assert tip.text == "Go back" && tip.keys == "⌘[" && tip.below && tip.anchor == at && !tip.shown && tip.n == n
+        } else {
+            assert false
+        }
+        assert app.tip_shown() is .None
+        // The timer of an earlier hover shows nothing.
+        send(mut app, .TipDue { n: n + 5 })
+        assert app.tip_shown() is .None
+        send(mut app, .TipDue { n })
+        let .Some(shown) = app.tip_shown() else { assert false; return }
+        assert shown.id == 7 && shown.shown
+        // The pointer goes to the next control: its tooltip shows with no wait.
+        send(mut app, .TipHover { id: 8, text: "Go forward", anchor: at })
+        let .Some(next) = app.tip_shown() else { assert false; return }
+        assert next.id == 8 && next.text == "Go forward" && next.keys.is_empty() && !next.below
+        // A leave of another control changes nothing. A leave of this one hides the tooltip.
+        send(mut app, .TipLeave { id: 7 })
+        assert app.tip_shown() is .Some(_)
+        send(mut app, .TipLeave { id: 8 })
+        assert app.tip is .None
+        // After a leave the next tooltip waits again.
+        send(mut app, .TipHover { id: 7, text: "Go back", anchor: at })
+        assert app.tip_shown() is .None
+        send(mut app, .TipDue { n: app.tips })
+        assert app.tip_shown() is .Some(_)
+        // A click takes it away. A timer and an agent event do not.
+        send(mut app, .Tick)
+        send(mut app, .ClockTick)
+        assert app.tip_shown() is .Some(_)
+        send(mut app, .ToggleTheme)
+        assert app.tip is .None
+    }
+}
+
+test "one menu is open at a time, and each click closes it" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        let at = Anchor { x: 200.0, y: 60.0, w: 28.0, h: 28.0 }
+        send(mut app, .OpenMenu { menu: .Filter, anchor: at })
+        assert app.menu_is(.Filter) && !app.menu_is(.Agent) && app.menu_anchor() == at
+        // Another menu takes its place.
+        let other = Anchor { x: 600.0, y: 700.0, w: 90.0, h: 28.0 }
+        send(mut app, .OpenMenu { menu: .Thread { id: 3 }, anchor: other })
+        assert app.menu_is(.Thread { id: 3 }) && !app.menu_is(.Thread { id: 4 }) && app.menu_anchor() == other
+        // A second press on its button closes it.
+        send(mut app, .OpenMenu { menu: .Thread { id: 3 }, anchor: other })
+        assert app.menu is .None && app.menu_anchor() == Anchor {}
+        // No tooltip shows beside an open menu.
+        send(mut app, .OpenMenu { menu: .Agent, anchor: other })
+        send(mut app, .TipHover { id: 7, text: "Go back", anchor: at })
+        assert app.tip is .None
+        // The message of a menu item closes the menu. A timer does not.
+        send(mut app, .Tick)
+        assert app.menu_is(.Agent)
+        send(mut app, .PickProvider { provider: .Codex })
+        assert app.menu is .None
+        send(mut app, .OpenMenu { menu: .Group { cwd: "/w" }, anchor: at })
+        send(mut app, .CloseMenu)
+        assert app.menu is .None
+    }
+}
+
+test "Escape closes an open menu and does not stop the turn" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        send(mut app, .Select { index: 1 })
+        assert app.busy() && !app.stopping()
+        send(mut app, .OpenMenu { menu: .Agent, anchor: Anchor {} })
+        send(mut app, .Escape)
+        assert app.menu is .None
+        assert app.busy() && !app.stopping()
+        // With no menu, Escape stops the turn, as before.
+        send(mut app, .Escape)
+        assert app.stopping()
+    }
+}
+
+test "a tab of the right panel opens the panel, and the panel can cover the chat column" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        assert app.panel_tab == .Changes && !app.changes.open && !app.panel_max
+        // With no panel, the maximize toggle does nothing.
+        send(mut app, .TogglePanelMax)
+        assert !app.panel_max
+        send(mut app, .PanelTab { tab: .Terminal })
+        assert app.panel_tab == .Terminal && app.changes.open
+        send(mut app, .PanelTab { tab: .Changes })
+        assert app.panel_tab == .Changes && app.changes.open
+        send(mut app, .TogglePanelMax)
+        assert app.panel_max
+        send(mut app, .TogglePanelMax)
+        assert !app.panel_max
+        // A panel that closes is no longer at its largest size.
+        send(mut app, .TogglePanelMax)
+        send(mut app, .ToggleChanges)
+        assert !app.changes.open && !app.panel_max
+    }
+}
+
+test "the banner of a failed turn goes away for that failure only" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        // Thread 4 failed. A thread that did not fail has no banner.
+        assert app.error_shown(3)
+        assert !app.error_shown(0) && !app.error_shown(99)
+        send(mut app, .DismissError { thread: 4 })
+        assert !app.error_shown(3)
+        send(mut app, .DismissError { thread: 4 })
+        assert app.dismissed.len() == 1
+        send(mut app, .DismissError { thread: 999 })
+        assert app.dismissed.len() == 1
+        // A later failure has more messages, so its banner shows.
+        app.threads[3].messages.push(suture.model.Message { role: .User })
+        assert app.error_shown(3)
+    }
+}
+
+test "a copy of a message shows its check mark until the timer of that copy ends" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        assert !app.msg_is_copied(1, 3)
+        send(mut app, .CopyMessage { thread: 1, msg: 3 })
+        assert app.copy_request is .Some(_)
+        assert app.msg_is_copied(1, 3) && !app.msg_is_copied(1, 1) && !app.msg_is_copied(2, 3)
+        // A second copy has a timer of its own. The timer of the first copy ends nothing.
+        send(mut app, .CopyMessage { thread: 1, msg: 1 })
+        assert app.msg_is_copied(1, 1) && !app.msg_is_copied(1, 3)
+        send(mut app, .MsgCopyDone { n: 1 })
+        assert app.msg_is_copied(1, 1)
+        send(mut app, .MsgCopyDone { n: 2 })
+        assert !app.msg_is_copied(1, 1)
+        // A message that is not there copies nothing.
+        send(mut app, .CopyMessage { thread: 1, msg: 99 })
+        assert app.msg_copied is .None
+    }
+}
+
+test "a new size of the window can bring a new display scale" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = look_demo()
+        assert app.scale == 2.0
+        send(mut app, .Resized { w: 900.0, h: 600.0 })
+        assert app.win_w == 900.0 && app.scale == 2.0
+        // The same size with another scale: the window moved to another display.
+        send(mut app, .Resized { w: 900.0, h: 600.0, scale: 1.0 })
+        assert app.scale == 1.0
+        send(mut app, .Resized { w: 1000.0, h: 700.0, scale: 0.0 })
+        assert app.scale == 1.0 && app.win_w == 1000.0
+    }
+}
+
+test "the clock of the window gives each prompt, each reply and each turn its time" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        app.now_ms = 1_800_000_000_000
+        type_text(mut app, "first")
+        send(mut app, .Send)
+        let t = app.threads[0]
+        assert t.messages[0].at == 1_800_000_000_000
+        assert t.turn_started_at == 1_800_000_000_000 && t.updated_at == 1_800_000_000_000
+        // The canned agent answers. Each event moves the end of the reply.
+        app.now_ms = 1_800_000_004_000
+        for _ in 0..200u64 {
+            if app.threads[0].messages.len() > 1 { break }
+            send(mut app, .Tick)
+        }
+        assert app.threads[0].messages.len() == 2
+        app.now_ms = 1_800_000_017_000
+        run_until_pause(mut app)
+        send(mut app, .Approve)
+        run_until_free(mut app)
+        let done = app.threads[0]
+        assert done.messages.len() == 2 && done.messages[1].role == .Assistant
+        assert done.messages[1].at == 1_800_000_004_000
+        assert done.messages[1].end == 1_800_000_017_000
+        assert done.worked_ms(1) == .Some(17_000)
+        assert done.updated_at == 1_800_000_017_000
+        // The start of the turn stays after its end, for the next turn to replace.
+        assert done.turn_started_at == 1_800_000_000_000
+        app.now_ms = 1_800_000_100_000
+        type_text(mut app, "second")
+        send(mut app, .Send)
+        assert app.threads[0].messages[2].at == 1_800_000_100_000
+        assert app.threads[0].turn_started_at == 1_800_000_100_000
+        assert app.threads[0].messages[0].at == 1_800_000_000_000
+    }
+}
+
+test "a run with no clock gives no times, and a demo run has fixed ones" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        assert app.now_ms == 0
+        type_text(mut app, "first")
+        send(mut app, .Send)
+        assert app.threads[0].messages[0].at == 0 && app.threads[0].updated_at == 0
+        assert app.threads[0].turn_started_at == 0
+        let demo = look_demo()
+        assert demo.clock_fixed && demo.now_ms == DEMO_NOW_MS
+        // The first thread ended ten minutes before the time of the demo, and its turns took 17 seconds.
+        assert demo.threads[0].updated_at == DEMO_NOW_MS - 600_000
+        assert demo.threads[0].worked_ms(1) == .Some(17_000) && demo.threads[0].worked_ms(3) == .Some(17_000)
+        assert ago_text(demo.now_ms, demo.threads[0].updated_at) == "10m"
+        assert demo.threads[0].added == 17 && demo.threads[0].removed == 1
+        // The second thread runs for 12 seconds.
+        assert demo.now_ms - demo.threads[1].turn_started_at == 12_000
+        assert ago_text(demo.now_ms, demo.threads[3].updated_at) == "4h"
+        assert ago_text(demo.now_ms, demo.threads[4].updated_at) == "1d"
+        assert ago_text(demo.now_ms, demo.threads[5].updated_at) == "6d"
+        assert !demo.threads[4].diff_known
+    }
+}
+
+test "times, lengths of time and counts have the short forms of T3 Code" {
+    assert ago_text(100_000, 99_000) == "now"
+    assert ago_text(600_000, 0) == ""
+    assert ago_text(0, 600_000) == ""
+    assert ago_text(700_000, 100_000) == "10m"
+    assert ago_text(3_600_000 * 5, 3_600_000) == "4h"
+    assert ago_text(86_400_000 * 20 + 1000, 1000) == "2w"
+    // A time after now is "now".
+    assert ago_text(100_000, 900_000) == "now"
+    assert duration_text(17_000) == "17s"
+    assert duration_text(17_999) == "17s"
+    assert duration_text(245_000) == "4m 5s"
+    assert duration_text(3_995_000) == "1h 6m 35s"
+    assert duration_text(-5) == "0s"
+    // 2026-12-30 12:55 UTC, and the same instant five and a half hours to the east.
+    assert clock_text(1_798_635_300_000, 0) == "12:55 pm"
+    assert clock_text(1_798_635_300_000, 19_800) == "6:25 pm"
+    assert clock_text(1_798_635_300_000, -28_800) == "4:55 am"
+    assert clock_text(1_798_635_300_000 - 3_600_000 * 12 - 3_000_000, 0) == "12:05 am"
+    assert clock_text(0, 0) == ""
+    assert count_text(0) == "0" && count_text(742) == "742" && count_text(999) == "999"
+    assert count_text(1000) == "1.0k" && count_text(1473) == "1.4k" && count_text(15_800) == "15k"
+}
+
+test "the diff counts of a thread are the added and the removed lines of its diff" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let patch = "--- a/x.txt\n+++ b/x.txt\n@@ -1,3 +1,4 @@\n one\n-two\n+2\n+2.5\n three\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        let files = suture.gitx.parse_diff(patch)
+        assert diff_counts(files) == (3, 2)
+        assert diff_counts([]) == (0, 0)
+        let app = new_app()
+        assert !app.threads[0].diff_known
+        app.note_diff(app.threads[0].id, 3, 2)
+        assert app.threads[0].added == 3 && app.threads[0].removed == 2 && app.threads[0].diff_known
+        // A diff for a thread that is gone is dropped.
+        app.note_diff(999, 9, 9)
+        assert app.threads[0].added == 3
+    }
+}

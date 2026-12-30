@@ -24,6 +24,29 @@ pub enum PlayStep {
     Until { what: PlayState, ms: u64 }
     /// `shot:PATH`: writes a PNG of the window as it is now.
     Shot { path: str }
+    /// `click:id:NODE`: a click in the middle of the node with the path NODE. The path has the
+    /// keys of the node from the root row, with a `/` between two keys, and `#N` after a key
+    /// for the index N: `side/threads/group#0/head`.
+    ClickNode { node: str }
+    /// `hover:NODE`: moves the pointer to the middle of the node, for a hover look or a tooltip.
+    Hover { node: str }
+    /// `drag:id:NODE:DX:DY`: a drag from the middle of the node by DX and DY points.
+    DragNode { node: str, dx: f32, dy: f32 }
+}
+
+/// The id of the node with the path `node`: its keys from the root row, with a `/` between
+/// two keys, and `#N` after a key for the index N.
+pub fn play_node_id(node: str) -> ui.Id {
+    let id = ui.key("root")
+    for piece in node.split("/") {
+        if piece.is_empty() { continue }
+        let cut = piece.find("#") ?? piece.len()
+        id = id.child(piece[0..cut])
+        if cut < piece.len() {
+            if parse_number(piece[cut + 1..piece.len()]) is .Some(n) { id = id.index(n) }
+        }
+    }
+    id
 }
 
 /// A state of the selected thread that `until` waits for.
@@ -185,9 +208,23 @@ pub fn parse_play(text: str) -> Result<Vec<PlayStep>, str> {
             out.push(.Key { key, mods })
         } else if verb == "type" {
             out.push(.Type { text: arg.clone() })
+        } else if verb == "click" && arg.starts_with("id:") {
+            if arg.len() == 3 { return .Err(step) }
+            out.push(.ClickNode { node: arg[3..arg.len()].clone() })
         } else if verb == "click" {
             let .Some(target) = parse_target(arg) else { return .Err(step) }
             out.push(.Click { target })
+        } else if verb == "hover" {
+            if arg.is_empty() { return .Err(step) }
+            out.push(.Hover { node: arg.clone() })
+        } else if verb == "drag" && arg.starts_with("id:") {
+            // The last two pieces are DX and DY. The node path has no `:`.
+            let whole = arg.clone()
+            let pieces = whole.split(":")
+            if pieces.len() != 4 || pieces[1].is_empty() { return .Err(step) }
+            let .Some(dx) = parse_signed(pieces[2]) else { return .Err(step) }
+            let .Some(dy) = parse_signed(pieces[3]) else { return .Err(step) }
+            out.push(.DragNode { node: pieces[1].clone(), dx, dy })
         } else if verb == "until" {
             let cut = arg.find(":") ?? arg.len()
             if cut == arg.len() { return .Err(step) }
@@ -265,9 +302,39 @@ pub fn play_turn(app: App) -> str {
     "${run} outcome=${outcome} queue=[${queue}] messages=${t.messages.len()} session=${t.session_id}"
 }
 
+/// The state of the shared look parts in one piece of text: the sidebar width, the search
+/// text with the count of threads that it selects, the place in the list of visited threads,
+/// the threads with a turn, the folded turns of the selected thread, the open menu with the
+/// place of its button, the tooltip, the tab of the right panel, and the marks of the
+/// selected thread: its error banner and its copied message.
+pub fn play_look(app: App) -> str {
+    let hits: u64 = 0
+    for t in app.threads {
+        if app.search_hit(t) { hits += 1 }
+    }
+    let folded: u64 = 0
+    let copied = false
+    if app.has_thread() {
+        let id = app.threads[app.selected].id
+        for m in 0..app.threads[app.selected].messages.len() {
+            if app.threads[app.selected].messages[m].role == .Assistant && app.turn_folded(app.selected, m) { folded += 1 }
+            if app.msg_is_copied(id, m) { copied = true }
+        }
+    }
+    let menu = if app.menu is .Some(open) {
+        let at = app.menu_anchor()
+        "${open.menu}@${at.x.to_u64()},${at.y.to_u64()}"
+    } else {
+        "none"
+    }
+    let tip = if app.tip_shown() is .Some(shown) { shown.text.clone() } else { "" }
+    let sections = "${if app.section_open(.Working) { "working" } else { "" }}${if app.section_open(.Settled) { "+settled" } else { "" }}"
+    "sidebar=${app.side_w().to_u64()} search=\"${app.search}\" hits=${hits} visit=${app.history_at + 1}/${app.history.len()} working=${app.working().len()} sections=${sections} folded=${folded} menu=${menu} tip=\"${tip}\" tab=${app.panel_tab} max=${app.panel_max} banner=${app.has_thread() && app.error_shown(app.selected)} copied=${copied}"
+}
+
 /// One line about the state that the steps change.
 pub fn play_state(app: App) -> str {
     let focus = if app.term_focused() { "terminal" } else if app.composer_focused { "composer" } else { "none" }
     let notice = app.notice_now() ?? ""
-    "turn=${play_turn(app)} notice=\"${notice}\" panel=${app.term_shown()} height=${app.term_h().to_u64()} keyboard=${focus} threads=${app.threads.len()} changes=${app.changes.open} draft=\"${app.composer.text}\" terminal=\"${last_lines(app)}\""
+    "turn=${play_turn(app)} notice=\"${notice}\" panel=${app.term_shown()} height=${app.term_h().to_u64()} keyboard=${focus} threads=${app.threads.len()} changes=${app.changes.open} draft=\"${app.composer.text}\" terminal=\"${last_lines(app)}\" ${play_look(app)}"
 }

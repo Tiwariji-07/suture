@@ -49,8 +49,8 @@ priv fn draw_queued(t: suture.model.Thread, i: u64, editing: bool, p: Palette, c
             if q.held {
                 // A held prompt does not start by itself (rules T1, E2 and V1).
                 v.row("held", ui.Box { w: .Hug, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    icon(mut v, "icon", "pause.circle", 12.0, p.warning)
-                    let held = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
+                    icon(mut v, "icon", "pause.circle", 12.0, p.warning_fg)
+                    let held = v.style(ui.Style { color: .Some(p.warning_fg), font: font_small_medium() })
                     v.text("label", "Held", held)
                 }
             }

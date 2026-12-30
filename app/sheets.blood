@@ -1,0 +1,303 @@
+/// Proof sheets for `--sheet NAME`: one window that shows each icon, each color token, the
+/// star field or each text style, for a screenshot. They are the proof that a look value is in the app as
+/// `docs/LOOK.md` gives it.
+namespace suture
+
+/// The sheet that the window shows in place of the app.
+@derive(Copy, Eq, Show)
+pub enum Sheet { None, Icons, Tokens, Stage, Type }
+
+/// Reads the name of a sheet.
+pub fn parse_sheet(name: str) -> Option<Sheet> {
+    if name == "icons" { return .Some(.Icons) }
+    if name == "tokens" { return .Some(.Tokens) }
+    if name == "stage" { return .Some(.Stage) }
+    if name == "type" { return .Some(.Type) }
+    .None
+}
+
+/// Draws the sheet of `app`.
+pub fn draw_sheet(app: App, p: Palette, mut v: ui.View<Msg>) {
+    match app.sheet {
+        .Icons => draw_icon_sheet(app, p, mut v)
+        .Tokens => draw_token_sheet(p, mut v)
+        .Stage => draw_stage_sheet(app, p, mut v)
+        .Type => draw_type_sheet(app, p, mut v)
+        .None => {}
+    }
+}
+
+priv const ICON_COLUMNS: u64 = 3
+
+/// Each lucide icon at 12, 14 and 16 points beside its name, with the interface stroke.
+/// The last column also has the tool row stroke, the filled status marks, the provider
+/// marks and a monogram tile.
+priv fn draw_icon_sheet(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let per = (ICON_COUNT + ICON_COLUMNS - 1) / ICON_COLUMNS
+    let name = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+    let head = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+    v.row("sheet", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+        for col in 0..ICON_COLUMNS {
+            v.col_at("col", col, ui.Box { w: .Fixed(250.0), gap: 0.0 }) { mut v =>
+                for row in 0..per {
+                    let n = col * per + row
+                    if n >= ICON_COUNT { break }
+                    v.row_at("icon", n, ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                        v.text_box("name", ICON_NAMES[n], .Fixed(160.0), .Fixed(16.0), name)
+                        icon(mut v, "12", ICON_NAMES[n], 12.0, p.fg)
+                        icon(mut v, "14", ICON_NAMES[n], 14.0, p.fg)
+                        icon(mut v, "16", ICON_NAMES[n], 16.0, p.fg)
+                    }
+                }
+            }
+        }
+        v.col("more", ui.Box { gap: 0.0 }) { mut v =>
+            v.text_box("tool-head", "Tool rows: stroke 2", .Fill, .Fixed(24.0), head)
+            let tools: [str; 5] = ["terminal", "wrench", "eye", "brain", "check"]
+            for n in 0..5u64 {
+                v.row_at("tool", n, ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("name", tools[n], .Fixed(160.0), .Fixed(16.0), name)
+                    icon_stroked(mut v, "16", tools[n], 16.0, p.icon_muted, ICON_STROKE_TOOL)
+                }
+            }
+            v.text_box("mark-head", "Filled status marks", .Fill, .Fixed(32.0), head)
+            let marks: [FilledMark; 7] = [.CircleCheck, .CircleAlert, .CircleHelp, .ShieldAlert, .User, .UserAlert, .AlarmClock]
+            let inks: [ui.Color; 7] = [p.success_fg, p.error_fg, p.needs_input, p.warning_fg, p.info_fg, p.warning_fg, p.muted]
+            for n in 0..7u64 {
+                v.row_at("mark", n, ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("name", "${marks[n]}", .Fixed(160.0), .Fixed(16.0), name)
+                    filled_mark(mut v, "12", marks[n], 12.0, inks[n], p.bg)
+                    filled_mark(mut v, "14", marks[n], 14.0, inks[n], p.bg)
+                    filled_mark(mut v, "16", marks[n], 16.0, inks[n], p.bg)
+                }
+            }
+            v.text_box("provider-head", "Provider marks", .Fill, .Fixed(32.0), head)
+            let providers: [suture.model.Provider; 3] = [.Claude, .Codex, .Acp]
+            for n in 0..3u64 {
+                v.row_at("provider", n, ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("name", provider_name(providers[n]), .Fixed(160.0), .Fixed(16.0), name)
+                    provider_mark(app, mut v, "14", providers[n], 14.0, 1.0, p.muted)
+                    provider_mark(app, mut v, "16", providers[n], 16.0, 1.0, p.muted)
+                    provider_mark(app, mut v, "20", providers[n], 20.0, 1.0, p.muted)
+                    provider_mark(app, mut v, "dim", providers[n], 14.0, 0.6, p.muted)
+                }
+            }
+            v.text_box("mono-head", "Monogram tiles", .Fill, .Fixed(32.0), head)
+            v.row("mono", ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+                monogram(p, mut v, "a", "suture", p.bg)
+                monogram(p, mut v, "b", "blood lang", p.bg)
+                monogram(p, mut v, "c", "notes", p.bg)
+                monogram(p, mut v, "d", "web3 app", p.bg)
+            }
+            v.text_box("button-head", "Buttons and toggles", .Fill, .Fixed(32.0), head)
+            v.row("buttons", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+                icon_button(app, p, mut v, "ghost", "square-pen", ButtonSpec { ground: p.bg, size: .Icon, tip: "New thread", keys: "⌘N" }, Msg.ClockTick)
+                menu_button(app, p, mut v, "menu", "list-filter", ButtonSpec { ground: p.bg, size: .Icon, tip: "Filter", tip_below: true }, .Filter)
+                inert_button(app, p, mut v, "inert", "settings", ButtonSpec { ground: p.bg, size: .Icon })
+                icon_button(app, p, mut v, "muted", "copy", ButtonSpec { ground: p.bg, kind: .GhostMuted, size: .IconXs }, Msg.ClockTick)
+                toggle_button(app, p, mut v, "on", "panel-right", true, ButtonSpec { ground: p.bg }, Msg.ClockTick)
+                toggle_button(app, p, mut v, "off", "panel-bottom", false, ButtonSpec { ground: p.bg }, Msg.ClockTick)
+            }
+            v.row("texts", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+                text_button(app, p, mut v, "primary", "", "Allow", ButtonSpec { ground: p.bg, kind: .Primary, size: .Sm }, Msg.ClockTick)
+                text_button(app, p, mut v, "outline", "", "Deny", ButtonSpec { ground: p.bg, kind: .Outline, size: .Sm }, Msg.ClockTick)
+                text_button(app, p, mut v, "xs", "pencil", "Edit", ButtonSpec { ground: p.bg, size: .Xs, icon: ICON_XS }, Msg.ClockTick)
+                key_chip(p, mut v, "chip", "⇥ Tab", p.bg, false)
+            }
+        }
+    }
+}
+
+priv const TOKEN_COLUMNS: u64 = 4
+
+/// The text of a color as it is in `docs/LOOK.md`: `#rrggbb`.
+pub fn hex_text(c: ui.Color) -> str { svg_color(c) }
+
+/// Each color token with its number, its name in `theme.blood` and its value. The swatch of
+/// a token lies on the canvas. The last block has the 18 monogram inks, each on its tile.
+priv fn draw_token_sheet(p: Palette, mut v: ui.View<Msg>) {
+    let tokens = p.tokens()
+    let per = (tokens.len() + TOKEN_COLUMNS - 1) / TOKEN_COLUMNS
+    let num = v.style(ui.Style { color: .Some(p.muted), font: font_diff_count() })
+    let name = v.style(ui.Style { color: .Some(p.fg), font: font_small() })
+    let value = v.style(ui.Style { color: .Some(p.muted), font: font_code_header() })
+    v.col("sheet", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+        v.row("tokens", ui.Box { gap: 16.0 }) { mut v =>
+            for col in 0..TOKEN_COLUMNS {
+                v.col_at("col", col, ui.Box { gap: 0.0 }) { mut v =>
+                    for row in 0..per {
+                        let n = col * per + row
+                        if n >= tokens.len() { break }
+                        v.row_at("token", n, ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+                            v.text_box("n", "${tokens[n].n}", .Fixed(18.0), .Fixed(16.0), num)
+                            let swatch = v.style(ui.Style {
+                                bg: .Some(tokens[n].color), radius: RADIUS_SM, border_w: BORDER_W, border: .Some(p.on(p.bg, .Input))
+                            })
+                            v.rect("swatch", ui.Box { w: .Fixed(30.0), h: .Fixed(18.0), style: swatch })
+                            v.text_box("name", tokens[n].name, .Fixed(132.0), .Fixed(16.0), name)
+                            v.text_box("value", hex_text(tokens[n].color), .Fixed(56.0), .Fixed(16.0), value)
+                        }
+                    }
+                }
+            }
+        }
+        v.row("inks", ui.Box { h: .Fixed(40.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text_box("label", "86, 87  monogram inks on their tiles", .Fixed(230.0), .Fixed(16.0), name)
+            for i in 0..18u64 {
+                let tile = v.style(ui.Style { bg: .Some(monogram_tile(p.bg, p.monogram[i])), radius: RADIUS_SM })
+                v.row_at("ink", i, ui.Box { w: .Fixed(40.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: tile }) { mut v =>
+                    let dot = v.style(ui.Style { bg: .Some(p.monogram[i]), corners: .Capsule })
+                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot })
+                }
+            }
+        }
+        v.row("side", ui.Box { h: .Fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("label", "Sidebar rows on the sidebar ground", .Fixed(230.0), .Fixed(16.0), name)
+            let fills: [ui.Color; 4] = [p.side.bg, p.side.row_hover, p.side.row_active, p.side.row_selected]
+            let words: [str; 4] = ["rest", "hover", "active", "selected"]
+            for i in 0..4u64 {
+                let row = v.style(ui.Style { bg: .Some(fills[i]), radius: RADIUS_MD, border_w: BORDER_W, border: .Some(p.side.border), pad: ui.Insets.xy(10.0, 0.0) })
+                v.row_at("row", i, ui.Box { w: .Fixed(120.0), h: .Fixed(28.0), align: .Center, style: row }) { mut v =>
+                    let text = v.style(ui.Style { color: .Some(p.side.fg), font: font_small() })
+                    v.text("word", words[i], text)
+                }
+            }
+        }
+    }
+}
+
+/// The controls of the sidebar header as they lie on the star field: the toggle, the brand
+/// text and the two history buttons, in the white inks of the variant `media-navigation`.
+priv fn draw_header_sample(app: App, p: Palette, window_buttons: bool, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: toggle_left(window_buttons), top: 0.0, right: CONTROLS_RIGHT, bottom: 0.0 }
+    v.row("header", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, pad }) { mut v =>
+        let white = ui.Color.from_rgb(0xffffff, 1.0)
+        let media = ButtonSpec { ground: p.stage.mid, kind: .MediaNavigation, size: .IconSm }
+        icon_button(app, p, mut v, "toggle", "panel-left-close", media, Msg.ClockTick)
+        // The brand text starts at `brand_left`: after the toggle and its gap.
+        v.spacer("gap", .Fixed(brand_left(window_buttons) - toggle_left(window_buttons) - TITLEBAR_CONTROL), .Fixed(1.0))
+        let brand = v.style(ui.Style { color: .Some(white), font: font_brand() })
+        v.text("brand", "Suture", brand)
+        v.spacer("gap-2", .Fixed(4.0), .Fixed(1.0))
+        icon_button(app, p, mut v, "back", "arrow-left", ButtonSpec { icon: ICON_SM, tip: "Go back", keys: "⌘[", tip_below: true, ..media }, Msg.Back)
+        icon_button(app, p, mut v, "forward", "arrow-right", ButtonSpec { icon: ICON_SM, disabled: true, ..media }, Msg.Forward)
+    }
+}
+
+/// The star field at the widths 208, 256 and 400, in the dark and the light appearance, each
+/// on its sidebar ground, and the star field of the send button.
+priv fn draw_stage_sheet(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+    v.col("sheet", ui.Box { h: .Fill, gap: 24.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        for dark in [true, false] {
+            let side = palette(dark).side
+            let d: u64 = if dark { 1 } else { 0 }
+            v.col_at("look", d, ui.Box { gap: 8.0 }) { mut v =>
+                v.text("label", if dark { "Dark: widths 208, 256 and 400, and the send button" } else { "Light: widths 208, 256 and 400, and the send button" }, label)
+                v.row("fields", ui.Box { gap: 24.0, align: .Start }) { mut v =>
+                    for n in 0..3u64 {
+                        let w = STAGE_SHEET_WIDTHS[n]
+                        // The sidebar ground goes on under the field, as in the window.
+                        let ground = v.style(ui.Style { bg: .Some(side.bg), clip_children: true })
+                        v.stack_at("field", n, ui.Box { w: .Fixed(w), h: .Fixed(STAGE_H + 60.0), style: ground }) { mut v =>
+                            if app.art.find(stage_sheet_slot(n, dark)) is .Some(pic) {
+                                v.image("art", ui.Size.new(pic.w, pic.h), pic.image)
+                            }
+                            // The header of the sidebar on the field: the narrow one has no
+                            // window buttons, and the others keep the room of macOS for them.
+                            draw_header_sample(app, palette(dark), n > 0, mut v)
+                        }
+                    }
+                    let round = v.style(ui.Style { clip_children: true, corners: .Capsule })
+                    v.row("send", ui.Box { w: .Fixed(SEND_BUTTON), h: .Fixed(SEND_BUTTON), style: round }) { mut v =>
+                        if app.art.find(stage_sheet_slot(3, dark)) is .Some(pic) {
+                            v.image("art", ui.Size.new(pic.w, pic.h), pic.image)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One row of the type sheet: a style number, the name of its function and its font.
+priv struct TypeRow {
+    n: u64
+    name: str
+    font: ui.Font
+}
+
+priv fn type_row(n: u64, name: str, font: ui.Font) -> TypeRow { TypeRow { n, name: name.clone(), font } }
+
+/// Each text style of `docs/LOOK.md` section 2.2 with its number.
+priv fn type_rows() -> Vec<TypeRow> {
+    [
+        type_row(1, "font_body", font_body()), type_row(2, "font_ui", font_ui()), type_row(3, "font_ui_medium", font_ui_medium())
+        type_row(4, "font_brand", font_brand()), type_row(5, "font_small", font_small()), type_row(5, "font_small_digits", font_small_digits())
+        type_row(6, "font_small_medium", font_small_medium()), type_row(7, "font_tooltip", font_tooltip())
+        type_row(8, "font_tiny", font_tiny()), type_row(9, "font_micro", font_micro()), type_row(10, "font_badge", font_badge())
+        type_row(11, "font_badge_large", font_badge_large()), type_row(12, "font_monogram", font_monogram())
+        type_row(13, "font_h1", font_h1()), type_row(14, "font_h2", font_h2()), type_row(15, "font_h3", font_h3())
+        type_row(16, "font_h4", font_h4()), type_row(17, "font_strong", font_strong()), type_row(18, "font_code_inline", font_code_inline())
+        type_row(19, "font_code_block", font_code_block()), type_row(20, "font_code_header", font_code_header())
+        type_row(21, "font_table", font_table()), type_row(21, "font_table_head", font_table_head())
+        type_row(22, "font_footnote", font_footnote()), type_row(23, "font_shortcut", font_shortcut())
+        type_row(24, "font_diff_count", font_diff_count())
+    ]
+}
+
+/// Each text style with its number, its size and its line height, then the short forms of
+/// times and counts, and the parts that have no place on another sheet: the shadows and the
+/// scroll bar thumb.
+priv fn draw_type_sheet(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let rows = type_rows()
+    let num = v.style(ui.Style { color: .Some(p.muted), font: font_diff_count() })
+    let name = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+    let head = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+    v.row("sheet", ui.Box { h: .Fill, gap: 32.0, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+        v.col("styles", ui.Box { w: .Fixed(640.0), gap: 0.0 }) { mut v =>
+            for i in 0..rows.len() {
+                v.row_at("style", i, ui.Box { h: .Fixed(27.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("n", "${rows[i].n}", .Fixed(18.0), .Fixed(16.0), num)
+                    v.text_box("name", rows[i].name, .Fixed(132.0), .Fixed(16.0), name)
+                    v.text_box("size", "${rows[i].font.size_pt} / ${rows[i].font.line_height}", .Fixed(84.0), .Fixed(16.0), name)
+                    let sample = v.style(ui.Style { color: .Some(p.fg), font: rows[i].font })
+                    v.text("sample", "Worked for 17s +12 -3 Suture 0123456789", sample)
+                }
+            }
+        }
+        v.col("more", ui.Box { gap: 6.0 }) { mut v =>
+            v.text_box("format-head", "Times and counts", .Fill, .Fixed(24.0), head)
+            let now = app.now_ms
+            let text = v.style(ui.Style { color: .Some(p.fg), font: font_small_digits() })
+            v.text("ago", "ago_text: ${ago_text(now, now - 20000)}  ${ago_text(now, now - 600000)}  ${ago_text(now, now - 4 * 3600000)}  ${ago_text(now, now - 86400000)}  ${ago_text(now, now - 15 * 86400000)}", text)
+            v.text("length", "duration_text: ${duration_text(17000)}  ${duration_text(245000)}  ${duration_text(3995000)}", text)
+            v.text("clock", "clock_text: ${clock_text(now, 0)}  ${clock_text(now - 5 * 3600000 - 240000, 0)}", text)
+            v.text("count", "count_text: +${count_text(742)}  +${count_text(1473)}  -${count_text(15800)}", text)
+            v.text("panel", "panel_max_w for this window: ${panel_max_w(app.win_w, app.win_w - app.side_w()).to_u64()}", text)
+
+            v.text_box("shadow-head", "Shadows", .Fill, .Fixed(32.0), head)
+            v.row("shadows", ui.Box { h: .Fixed(64.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                let shadows: [Shadow; 6] = [SHADOW_XS, SHADOW_SM, SHADOW_MD, SHADOW_LG, shadow_composer(p.dark), shadow_menu(p.dark)]
+                let words: [str; 6] = ["xs", "sm", "md", "lg", "composer", "menu"]
+                for i in 0..6u64 {
+                    let card = v.style(with_shadow(ui.Style { bg: .Some(p.card), radius: RADIUS, border_w: BORDER_W, border: .Some(p.border) }, shadows[i]))
+                    v.row_at("shadow", i, ui.Box { w: .Fixed(64.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: card }) { mut v =>
+                        v.text("word", words[i], name)
+                    }
+                }
+            }
+
+            v.text_box("scroll-head", "Scroll bar thumb: a quarter of the content, at the start, the middle and the end", .Fill, .Fixed(32.0), head)
+            v.row("scrolls", ui.Box { h: .Fixed(120.0), gap: 16.0 }) { mut v =>
+                let offsets: [f32; 3] = [0.0, 180.0, 360.0]
+                for i in 0..3u64 {
+                    let list = v.style(ui.Style { bg: .Some(p.code_block), radius: RADIUS, border_w: BORDER_W, border: .Some(p.border) })
+                    v.stack_at("scroll", i, ui.Box { w: .Fixed(120.0), h: .Fixed(120.0), style: list }) { mut v =>
+                        scroll_thumb(p, mut v, "thumb", 120.0, 480.0, offsets[i], if i == 2 { SCROLLBAR_END_GAP } else { 0.0 })
+                    }
+                }
+            }
+        }
+    }
+}

@@ -197,16 +197,16 @@ pub fn changes_w(win_w: f32, split: bool) -> f32 {
 }
 
 /// True when the open Changes panel takes the place of the chat column.
-pub fn App.panel_covers(app: App) -> bool { app.changes.open && changes_cover(app.win_w) }
+pub fn App.panel_covers(app: App) -> bool { app.changes.open && changes_cover(app.layout_w()) }
 
 /// The room that the Changes panel takes from the chat column: its width and its rule.
 pub fn App.panel_w(app: App) -> f32 {
-    if app.changes.open { changes_w(app.win_w, app.changes.split) + 1.0 } else { 0.0 }
+    if app.changes.open { changes_w(app.layout_w(), app.changes.split) + 1.0 } else { 0.0 }
 }
 
 /// Size of the diff view in the Changes panel.
 pub fn App.changes_size(app: App) -> ui.Size {
-    ui.Size.new(changes_w(app.win_w, app.changes.split), std.num.max(app.win_h - TOPBAR_H - 1.0, 40.0))
+    ui.Size.new(changes_w(app.layout_w(), app.changes.split), std.num.max(app.win_h - TOPBAR_H - 1.0, 40.0))
 }
 
 /// The gutter on each side of the chat column, which is smaller when the room is small.
@@ -216,7 +216,7 @@ pub fn gutter_for(room: f32) -> f32 {
 
 /// Width of the chat column for the size of the window that the app knows.
 pub fn App.column_w(app: App) -> f32 {
-    let room = app.win_w - SIDEBAR_W - app.panel_w()
+    let room = app.win_w - app.side_w() - app.panel_w()
     std.num.clamp(room - 1.0 - gutter_for(room) * 2.0, 80.0, CHAT_MAX_W)
 }
 
@@ -406,6 +406,9 @@ pub fn App.show_changes(mut app: App) {
     if !app.changes.open || !app.changes.note.is_empty() { return }
     let files = suture.gitx.parse_diff(app.changes.patch)
     app.changes.files = files.len()
+    // The sidebar shows the size of this diff on the row of the thread.
+    let (added, removed) = diff_counts(files)
+    app.note_diff(app.changes.thread, added, removed)
     let layout: suture.diffview.Layout = if app.changes.split { .Split } else { .Unified }
     let place: DiffPlace = if app.changes.split { .Split } else { .Unified }
     app.changes.views.push(suture.diffview.State.new(files, layout, app.changes_size(), diff_theme(app.dark, place)))
@@ -415,7 +418,7 @@ pub fn App.show_changes(mut app: App) {
 pub fn draw_changes(app: App, p: Palette, mut v: ui.View<Msg>) {
     let c = app.changes
     let bg = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
-    v.col("changes", ui.Box { w: .Fixed(changes_w(app.win_w, c.split)), h: .Fill, style: bg }) { mut v =>
+    v.col("changes", ui.Box { w: .Fixed(changes_w(app.layout_w(), c.split)), h: .Fill, style: bg }) { mut v =>
         let pad = ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 }
         v.row("head", ui.Box { h: .Fixed(TOPBAR_H), align: .Center, gap: 8.0, pad }) { mut v =>
             let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
@@ -460,4 +463,12 @@ priv fn draw_layout_option(split: bool, option: bool, p: Palette, mut v: ui.View
         let label = v.style(ui.Style { color: .Some(ink), font: if on { font_small_medium() } else { font_small() } })
         v.text("name", if option { "Split" } else { "Unified" }, label)
     }
+}
+
+/// The body of the menu of the right panel (`Menu.Panel`), which `draw_overlays` shows in
+/// the menu surface. It has no item yet.
+pub fn draw_panel_menu(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let _ = app
+    let _ = p
+    v.spacer("none", .Fixed(0.0), .Fixed(0.0))
 }

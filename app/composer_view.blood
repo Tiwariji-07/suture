@@ -33,7 +33,7 @@ priv fn draw_notice(line: str, p: Palette, mut v: ui.View<Msg>) {
     })
     v.row("notice", ui.Box { max_w: CHAT_MAX_W, gap: 8.0, style: card }) { mut v =>
         v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
-            icon(mut v, "icon", "exclamationmark.circle", ICON_SM, p.warning)
+            icon(mut v, "icon", "exclamationmark.circle", ICON_SM, p.warning_fg)
         }
         let text = v.style(ui.Style { color: .Some(p.fg), font: ui.Font { line_height: 20.0, ..font_ui() } })
         v.text_box("text", line, .Fill, .Hug, text)
@@ -48,10 +48,10 @@ priv fn draw_approval(approval: suture.model.Approval, p: Palette, mut v: ui.Vie
     })
     v.col("approval", ui.Box { max_w: CHAT_MAX_W, gap: APPROVAL_GAP, style: card }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            icon(mut v, "icon", "exclamationmark.shield.fill", ICON, p.warning)
+            icon(mut v, "icon", "exclamationmark.shield.fill", ICON, p.warning_fg)
             let title = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
             v.text_box("title", approval.title, .Fill, .Hug, title)
-            let hint = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
+            let hint = v.style(ui.Style { color: .Some(p.warning_fg), font: font_small_medium() })
             v.text("hint", "Approval needed", hint)
         }
         if !approval.detail.is_empty() {
@@ -185,7 +185,7 @@ priv fn draw_input(app: App, p: Palette, gutter: f32, mut v: ui.View<Msg>) {
             return
         }
         // A draft with text reads the width of the window, so a resize wraps it again.
-        let lane = std.num.min(v.width() - SIDEBAR_W - app.panel_w() - 1.0 - gutter * 2.0, CHAT_MAX_W)
+        let lane = std.num.min(v.width() - app.side_w() - app.panel_w() - 1.0 - gutter * 2.0, CHAT_MAX_W)
         let max_w = std.num.max(lane - COMPOSER_PAD_X * 2.0 - 2.0 - CARET_W, 40.0)
         let spans = wrap_spans(c.text, max_w, { piece => v.measure_text(piece, font) })
         let at = caret_line(spans, c.text, c.caret)
@@ -336,7 +336,7 @@ pub fn App.send_hint(app: App) -> str {
 priv fn draw_composer_bar(app: App, p: Palette, mut v: ui.View<Msg>) {
     let t = app.threads[app.selected]
     let pad = ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: COMPOSER_PAD_BOTTOM }
-    let room = v.vp().w - SIDEBAR_W - app.panel_w()
+    let room = v.vp().w - app.side_w() - app.panel_w()
     v.row("bar", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
         draw_provider_picker(app, p, mut v)
         fill(mut v, "gap")
@@ -508,5 +508,21 @@ priv fn draw_stop(stopping: bool, p: Palette, mut v: ui.View<Msg>) {
     v.row("stop", ui.Box { w: .Fixed(SEND_BUTTON), h: .Fixed(SEND_BUTTON), align: .Center, justify: .Center, style: stop }) { mut v =>
         v.on_click(Msg.Stop)
         v.rect("square", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 2.0 }) })
+    }
+}
+
+/// The body of the agent menu (`Menu.Agent`), which `draw_overlays` shows in the menu
+/// surface: one item for each agent, with a check mark at the agent of the thread.
+pub fn draw_agent_menu(app: App, p: Palette, mut v: ui.View<Msg>) {
+    if !app.has_thread() { return }
+    let t = app.threads[app.selected]
+    let choices = app.provider_choices(t)
+    menu_label(p, mut v, "head", "Agent of this thread")
+    for i in 0..choices.len() {
+        let c = choices[i]
+        let current = t.provider == c.provider && t.agent == c.agent
+        v.col_at("choice", i, ui.Box {}) { mut v =>
+            menu_item(p, mut v, "item", MenuItem { label: c.name.clone(), current }, Msg.PickProvider { provider: c.provider, agent: c.agent.clone() })
+        }
     }
 }

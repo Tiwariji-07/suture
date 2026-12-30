@@ -8,7 +8,7 @@ pub fn draw_header(app: App, p: Palette, mut v: ui.View<Msg>) {
     let mark = thread_mark(t)
     // The status label takes room while a turn runs, and the title comes first.
     let label_w = if mark == .Idle { 0.0 } else { HEADER_STATUS_W }
-    let full = v.vp().w - SIDEBAR_W - app.panel_w()
+    let full = v.vp().w - app.side_w() - app.panel_w()
     let room = full - label_w
     let tight = full < HEADER_TIGHT_W
     let pad = ui.Insets.xy(TOPBAR_PAD_X, 0.0)
@@ -93,8 +93,8 @@ priv fn draw_status_label(p: Palette, mark: Mark, words: bool, mut v: ui.View<Ms
     if mark == .Idle { return }
     let (word, ink) = match mark {
         .Running => ("Working", p.running)
-        .Waiting => ("Waiting for approval", p.warning)
-        .Failed => ("Failed", p.error)
+        .Waiting => ("Waiting for approval", p.warning_fg)
+        .Failed => ("Failed", p.error_fg)
         .Stopping => ("Stopping", p.muted)
         .Restarting => ("Restarting", p.running)
         .Idle => ("", p.muted)
@@ -111,7 +111,7 @@ priv fn draw_status_label(p: Palette, mark: Mark, words: bool, mut v: ui.View<Ms
 /// The gutter on each side of the chat column, which is smaller in a narrow window and
 /// beside the Changes panel.
 pub fn chat_gutter(app: App, mut v: ui.View<Msg>) -> f32 {
-    gutter_for(v.vp().w - SIDEBAR_W - app.panel_w())
+    gutter_for(v.vp().w - app.side_w() - app.panel_w())
 }
 
 /// The message list of the selected thread. It scrolls, and the loop keeps it at the bottom.
@@ -376,10 +376,10 @@ priv fn draw_tool(app: App, key: CardKey, call: suture.model.ToolCall, p: Palett
             let name = v.style(ui.Style { color: .Some(p.fg), font: font_ui_medium() })
             v.text("name", call.name, name)
             let failed = call.status == .Failed || call.status == .Denied
-            let title = v.style(ui.Style { color: .Some(if failed { p.error } else { p.muted }), font: font_mono_small() })
+            let title = v.style(ui.Style { color: .Some(if failed { p.error_fg } else { p.muted }), font: font_mono_small() })
             v.text_box("title", call.title, .Fill, .Fixed(18.0), title)
             if call.status == .Denied {
-                let tag = v.style(ui.Style { color: .Some(p.warning), font: font_small_medium() })
+                let tag = v.style(ui.Style { color: .Some(p.warning_fg), font: font_small_medium() })
                 v.text("tag", "Denied", tag)
             }
             if call.status == .Interrupted {
@@ -396,9 +396,9 @@ priv fn draw_tool_mark(p: Palette, status: suture.model.ToolStatus, mut v: ui.Vi
     match status {
         .Pending => icon(mut v, "pending", "clock", ICON_SM, p.muted)
         .Running => spinner(mut v, "running", ICON_SM, p.running)
-        .Done => icon(mut v, "done", "checkmark", ICON_SM, p.success)
-        .Failed => icon(mut v, "failed", "xmark", ICON_SM, p.error)
-        .Denied => icon(mut v, "denied", "nosign", ICON_SM, p.warning)
+        .Done => icon(mut v, "done", "checkmark", ICON_SM, p.success_fg)
+        .Failed => icon(mut v, "failed", "xmark", ICON_SM, p.error_fg)
+        .Denied => icon(mut v, "denied", "nosign", ICON_SM, p.warning_fg)
         .Interrupted => icon(mut v, "interrupted", "stop.circle", ICON_SM, p.muted)
     }
 }
@@ -518,9 +518,9 @@ priv fn draw_failure(message: str, p: Palette, mut v: ui.View<Msg>) {
     })
     v.row("error", ui.Box { gap: TOOL_ROW_GAP, style: banner }) { mut v =>
         v.row("mark", ui.Box { w: .Fixed(ICON), h: .Fixed(LEADING_RELAXED - 3.0), align: .Center, justify: .Center }) { mut v =>
-            icon(mut v, "icon", "exclamationmark.triangle.fill", ICON_SM, p.error)
+            icon(mut v, "icon", "exclamationmark.triangle.fill", ICON_SM, p.error_fg)
         }
-        let text = v.style(ui.Style { color: .Some(p.error), font: font_body() })
+        let text = v.style(ui.Style { color: .Some(p.error_fg), font: font_body() })
         v.text_box("text", message, .Fill, .Hug, text)
     }
 }
@@ -539,4 +539,12 @@ priv fn draw_jump(p: Palette, mut v: ui.View<Msg>) {
             v.text("label", "Newest messages", label)
         }
     }
+}
+
+/// The body of a menu of the chat column (`Menu.Named`), which `draw_overlays` shows in the
+/// menu surface. It has no item yet.
+pub fn draw_named_menu(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let _ = app
+    let _ = p
+    v.spacer("none", .Fixed(0.0), .Fixed(0.0))
 }

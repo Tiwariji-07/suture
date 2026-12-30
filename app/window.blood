@@ -17,6 +17,13 @@ pub fn messages_id(thread_id: u64) -> ui.Id {
 pub fn draw(app: App, mut v: ui.View<Msg>) {
     let p = palette(app.dark)
     let root = v.style(ui.Style { bg: .Some(p.bg) })
+    if app.sheet != .None {
+        v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            draw_overlays(app, p, mut v)
+            draw_sheet(app, p, mut v)
+        }
+        return
+    }
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
         // T3 Code gives Cmd+N and Cmd+D to its terminal while the terminal has the keyboard
         // (`terminal.new` and `terminal.split`). This terminal has neither command, so the
@@ -28,6 +35,9 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             // does not have the keyboard. The composer has the same keys when it has it.
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
             v.key(ui.KeyIn.Enter, ui.Mods { cmd: true, shift: true }, Msg.QueueSendFirst)
+            // T3 Code: `navigation.back` and `navigation.forward`, not from the terminal.
+            v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods { cmd: true }, Msg.Back)
+            v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods { cmd: true }, Msg.Forward)
         }
         v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, Msg.ToggleTheme)
         v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, Msg.PickFolder)
@@ -35,11 +45,17 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         for n in 1..=9u64 {
             v.key(ui.KeyIn.Char { ch: 48u32 + n.to_u32() }, ui.Mods { cmd: true }, Msg.SelectNth { n })
         }
-        draw_sidebar(app, p, mut v)
-        v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+        // The tooltip and the open menu: a layer of no width with content over the window.
+        draw_overlays(app, p, mut v)
+        // T3 Code: `sidebar.toggle` is Cmd+B.
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, Msg.ToggleSidebar)
+        if !app.sidebar_closed {
+            draw_sidebar(app, p, mut v)
+            v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+        }
         // A small window has no room for the chat column beside the panel. The panel then
         // shows alone, and its close button brings the chat column back.
-        let covered = app.panel_covers() && app.has_thread()
+        let covered = (app.panel_covers() || app.panel_max) && app.has_thread()
         if !covered {
             v.col("main", ui.Box { h: .Fill }) { mut v =>
                 if app.has_thread() {
@@ -59,9 +75,379 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// An SF Symbol in a square box of `size` points, drawn in `color`.
-pub fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
-    v.system_symbol(key, symbol, size, size * 0.82, 1u8, ui.IconTint.Color { color })
+/// The lucide icon `name` in a square box of `size` points, drawn in `color` with the stroke
+/// width of the interface. This is the one way to draw an icon. `name` is a lucide file name,
+/// for example "square-pen". `ICON_NAMES` has the names that the window knows, and
+/// `icon_alias` has the old names that it still takes. Give an opaque `color`: the strokes of
+/// an icon lie over each other where they meet.
+pub fn icon(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    icon_stroked(mut v, key, name, size, color, ICON_STROKE)
+}
+
+/// `icon` with a stroke width of its own, in the 24 unit box. A tool row uses `ICON_STROKE_TOOL`.
+pub fn icon_stroked(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color, stroke: f32) {
+    let (from, count) = icon_span(icon_alias(name))
+    v.canvas_static(key, ui.Size.new(size, size)) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: stroke * size / 24.0, ink: color, caps: ui.CAP_ROUND }
+        paint_icon_ops(mut c, from, count, size / 24.0, st)
+    }
+}
+
+/// Strokes the commands `from..from + count` of `ICON_OPS` on a canvas. `unit` is the size of
+/// one unit of the 24 unit box in points.
+pub fn paint_icon_ops(mut c: ui.canvas.Ctx, from: u64, count: u64, unit: f32, st: ui.canvas.StrokeStyle) {
+    let at = ui.canvas.Pt.new(0.0, 0.0)
+    let start = at
+    let i = from
+    let end = from + count
+    while i < end {
+        let kind = ICON_OPS[i]
+        if kind == 0.0 {
+            at = ui.canvas.Pt.new(ICON_OPS[i + 1] * unit, ICON_OPS[i + 2] * unit)
+            start = at
+            i += 3
+        } else if kind == 1.0 {
+            let to = ui.canvas.Pt.new(ICON_OPS[i + 1] * unit, ICON_OPS[i + 2] * unit)
+            c.line(at, to, st)
+            at = to
+            i += 3
+        } else if kind == 2.0 {
+            let c1 = ui.canvas.Pt.new(ICON_OPS[i + 1] * unit, ICON_OPS[i + 2] * unit)
+            let c2 = ui.canvas.Pt.new(ICON_OPS[i + 3] * unit, ICON_OPS[i + 4] * unit)
+            let to = ui.canvas.Pt.new(ICON_OPS[i + 5] * unit, ICON_OPS[i + 6] * unit)
+            c.cubic_bezier(at, c1, c2, to, st)
+            at = to
+            i += 7
+        } else {
+            if at.x != start.x || at.y != start.y { c.line(at, start, st) }
+            at = start
+            i += 1
+        }
+    }
+}
+
+/// The star field of the sidebar: a box as wide as the sidebar and `STAGE_H` high, with the
+/// picture of `stage.blood` in it. The picture starts at the left edge and can be wider than
+/// the box, which cuts it. Draw it first in a stack, under the header row. The loop makes
+/// the picture after the first frame, so the first frame has an empty box.
+pub fn draw_stage(app: App, mut v: ui.View<Msg>, key: str) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { w: .Fixed(app.side_w()), h: .Fixed(STAGE_H), style: clip }) { mut v =>
+        if app.art.find(SLOT_STAGE) is .Some(pic) { v.image("art", ui.Size.new(pic.w, pic.h), pic.image) }
+    }
+}
+
+/// The star field in the round send button: a circle of `SEND_BUTTON` points with the
+/// picture in it. Draw it first in the stack of the button, under the arrow.
+pub fn draw_stage_button(app: App, mut v: ui.View<Msg>, key: str) {
+    let clip = v.style(ui.Style { clip_children: true, corners: .Capsule })
+    v.row(key, ui.Box { w: .Fixed(SEND_BUTTON), h: .Fixed(SEND_BUTTON), style: clip }) { mut v =>
+        if app.art.find(SLOT_SEND) is .Some(pic) { v.image("art", ui.Size.new(pic.w, pic.h), pic.image) }
+    }
+}
+
+/// The mark of a provider in a square box of `size` points, at `opacity`. Claude and Codex
+/// have a picture, made for the sizes of `MARK_SIZES`. Another size shows the nearest
+/// picture at that size. An ACP agent has no mark of its own: it shows the lucide icon
+/// "bot" in `fallback`. Before the loop made the pictures, the box is empty.
+pub fn provider_mark(app: App, mut v: ui.View<Msg>, key: str, provider: suture.model.Provider, size: f32, opacity: f32, fallback: ui.Color) {
+    if provider == .Acp {
+        icon(mut v, key, "bot", size, fallback)
+        return
+    }
+    let best = MARK_SIZES[0]
+    for m in MARK_SIZES {
+        if (m - size).abs() < (best - size).abs() { best = m }
+    }
+    let image = if app.art.find(mark_slot(provider, best)) is .Some(pic) { pic.image } else { ui.ImageId.none() }
+    if opacity < 1.0 {
+        v.image_styled(key, ui.Size.new(size, size), image, v.style(ui.Style { opacity }))
+    } else {
+        v.image(key, ui.Size.new(size, size), image)
+    }
+}
+
+/// A filled status mark of T3 Code: a filled shape with a glyph cut out of it.
+@derive(Copy, Eq, Show)
+pub enum FilledMark {
+    /// A disc with a check: "Done".
+    CircleCheck
+    /// A disc with an alert mark: "Failed" and "Limited".
+    CircleAlert
+    /// A disc with a question mark: "Input".
+    CircleHelp
+    /// A shield with an alert mark: "Approval".
+    ShieldAlert
+    /// A person: a turn waits for the user.
+    User
+    /// A person with an alert mark beside it.
+    UserAlert
+    /// An alarm clock.
+    AlarmClock
+}
+
+/// Draws a filled status mark in a square box of `size` points. The shape is in `color`.
+/// `ui` has no mask, so the glyph is drawn on the shape in `ground`, the color of the
+/// surface under the mark, with the stroke width 2.5 (`docs/LOOK.md` section 5.3, step 6).
+pub fn filled_mark(mut v: ui.View<Msg>, key: str, mark: FilledMark, size: f32, color: ui.Color, ground: ui.Color) {
+    v.canvas_static(key, ui.Size.new(size, size)) { mut c =>
+        let unit = size / 24.0
+        let ink = ui.canvas.StrokeStyle { width: 2.0 * unit, ink: color, caps: ui.CAP_ROUND }
+        let cut = ui.canvas.StrokeStyle { width: ICON_STROKE_CUT * unit, ink: ground, caps: ui.CAP_ROUND }
+        match mark {
+            .CircleCheck => {
+                paint_disc(mut c, 12.0, 12.0, 11.0, unit, color)
+                paint_part(mut c, "check", unit, cut)
+            }
+            .CircleAlert => {
+                paint_disc(mut c, 12.0, 12.0, 11.0, unit, color)
+                paint_part(mut c, "alert", unit, cut)
+            }
+            .CircleHelp => {
+                paint_disc(mut c, 12.0, 12.0, 11.0, unit, color)
+                paint_part(mut c, "help", unit, cut)
+            }
+            .ShieldAlert => {
+                paint_fill(mut c, "shield", 12.0, 12.0, unit, color)
+                paint_part(mut c, "shield", unit, ink)
+                paint_part(mut c, "shield-alert", unit, cut)
+            }
+            .User => {
+                paint_disc(mut c, 12.0, 8.0, 5.0, unit, color)
+                paint_fill(mut c, "user-body", 12.0, 20.0, unit, color)
+                paint_part(mut c, "user-body", unit, ink)
+            }
+            .UserAlert => {
+                paint_disc(mut c, 10.0, 8.0, 5.0, unit, color)
+                paint_fill(mut c, "user-alert-body", 9.0, 19.0, unit, color)
+                paint_part(mut c, "user-alert-body", unit, ink)
+                paint_part(mut c, "user-alert", unit, ink)
+            }
+            .AlarmClock => {
+                paint_disc(mut c, 12.0, 13.0, 9.0, unit, color)
+                paint_part(mut c, "clock-hands", unit, cut)
+                paint_part(mut c, "clock-bells", unit, ink)
+            }
+        }
+    }
+}
+
+/// A filled circle: one short stroke with round ends, as wide as the circle.
+priv fn paint_disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, unit: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: r * 2.0 * unit, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx * unit, cy * unit), ui.canvas.Pt.new(cx * unit, cy * unit + 0.01), st)
+}
+
+/// Strokes the part `name` of a filled status mark.
+priv fn paint_part(mut c: ui.canvas.Ctx, name: str, unit: f32, st: ui.canvas.StrokeStyle) {
+    let (from, count) = mark_span(name)
+    paint_icon_ops(mut c, from, count, unit, st)
+}
+
+/// The steps that a curve of a filled shape is cut into.
+priv const FILL_STEPS: u64 = 6
+
+/// Fills the closed shape of the part `name` with triangles from the point (`cx`, `cy`)
+/// inside it. The shape must be visible from that point on each side. The triangles have
+/// sharp edges, so the caller strokes the outline over them for a smooth edge.
+priv fn paint_fill(mut c: ui.canvas.Ctx, name: str, cx: f32, cy: f32, unit: f32, ink: ui.Color) {
+    let (from, count) = mark_span(name)
+    let center = ui.canvas.Pt.new(cx * unit, cy * unit)
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let at = center
+    let start = center
+    let i = from
+    let end = from + count
+    while i < end {
+        let kind = ICON_OPS[i]
+        if kind == 0.0 {
+            at = ui.canvas.Pt.new(ICON_OPS[i + 1] * unit, ICON_OPS[i + 2] * unit)
+            start = at
+            i += 3
+        } else if kind == 1.0 {
+            let to = ui.canvas.Pt.new(ICON_OPS[i + 1] * unit, ICON_OPS[i + 2] * unit)
+            c.tri_solid(center, at, to, ink, sharp)
+            at = to
+            i += 3
+        } else if kind == 2.0 {
+            let x1 = ICON_OPS[i + 1] * unit
+            let y1 = ICON_OPS[i + 2] * unit
+            let x2 = ICON_OPS[i + 3] * unit
+            let y2 = ICON_OPS[i + 4] * unit
+            let x3 = ICON_OPS[i + 5] * unit
+            let y3 = ICON_OPS[i + 6] * unit
+            let from_pt = at
+            for k in 1..=FILL_STEPS {
+                let t = k.to_f32() / FILL_STEPS.to_f32()
+                let m = 1.0 - t
+                let to = ui.canvas.Pt.new(
+                    m * m * m * from_pt.x + 3.0 * m * m * t * x1 + 3.0 * m * t * t * x2 + t * t * t * x3,
+                    m * m * m * from_pt.y + 3.0 * m * m * t * y1 + 3.0 * m * t * t * y2 + t * t * t * y3,
+                )
+                c.tri_solid(center, at, to, ink, sharp)
+                at = to
+            }
+            i += 7
+        } else {
+            if at.x != start.x || at.y != start.y { c.tri_solid(center, at, start, ink, sharp) }
+            at = start
+            i += 1
+        }
+    }
+}
+
+/// The monogram tile of the project `name` on `ground`: 16 by 16 with radius 4, the project
+/// ink at 14% as its fill, and one or two letters in the ink. T3 Code: `ProjectMonogram.tsx`.
+pub fn monogram(p: Palette, mut v: ui.View<Msg>, key: str, name: str, ground: ui.Color) {
+    let ink = p.monogram[monogram_hue(name)]
+    let tile = v.style(ui.Style { bg: .Some(monogram_tile(ground, ink)), radius: RADIUS_SM, clip_children: true })
+    v.row(key, ui.Box { w: .Fixed(MONOGRAM), h: .Fixed(MONOGRAM), align: .Center, justify: .Center, style: tile }) { mut v =>
+        let letters = v.style(ui.Style { color: .Some(ink), font: ui.Font { face: ui.FACE_MONO, ..font_monogram() } })
+        v.text("letters", monogram_letters(name), letters)
+    }
+}
+
+/// What a button is: its variant and size, the surface under it, and its tooltip.
+pub struct ButtonSpec {
+    pub kind: ButtonKind = .Ghost
+    pub size: ButtonSize = .IconSm
+    /// The color of the surface under the button. The fills of the button are flat on it.
+    pub ground: ui.Color
+    /// True for a button in the sidebar, where the hover fill and the inks are the sidebar ones.
+    pub side: bool = false
+    pub disabled: bool = false
+    /// The tooltip text. Empty for no tooltip.
+    pub tip: str = ""
+    /// The key hint of the tooltip, for example "⌘N".
+    pub keys: str = ""
+    /// True when the tooltip goes under the button.
+    pub tip_below: bool = false
+    /// The icon size in points. Zero takes the size of the button size.
+    pub icon: f32 = 0.0
+    /// The ink of the icon at rest and under the pointer, when the variant must not set it.
+    pub tint: Option<ui.Color> = .None
+    pub hot_tint: Option<ui.Color> = .None
+}
+
+/// The number of the control with `key` in the box that `v` is in, for its tooltip
+/// (`tip_after`). It comes from the id of the control, so two controls never have the same one.
+pub fn tip_key(mut v: ui.View<Msg>, key: str) -> u64 {
+    v.scope_id().child(key).bits
+}
+
+/// Draws the box of a button with its fill, click and tooltip, and gives `body` the ink of
+/// the label and the ink of the icon for the state of now. With `menu`, a press on the box
+/// opens that menu.
+priv fn button_box(
+    app: App, p: Palette, mut v: ui.View<Msg>, key: str, spec: ButtonSpec, msg: Option<Msg>, menu: Option<Menu>,
+    body: |mut ui.View<Msg>, ButtonMetrics, ui.Color, ui.Color| -> (),
+) {
+    let m = button_metrics(spec.size)
+    let ink = button_ink(p, spec.kind, spec.ground, spec.side)
+    let hot = !spec.disabled && v.hover_within(v.scope_id().child(key))
+    let text = if hot { ink.hover_text } else { ink.text }
+    let glyph = if hot { spec.hot_tint ?? ink.hover_icon } else { spec.tint ?? ink.icon }
+    let style = v.style(button_style(ink, m, spec.disabled))
+    let w: ui.Sizing = if m.w > 0.0 { .Fixed(m.w) } else { .Hug }
+    let id = tip_key(mut v, key)
+    v.row(key, ui.Box { w, h: .Fixed(m.h), align: .Center, justify: .Center, gap: m.gap, pad: ui.Insets.xy(m.pad_x, 0.0), style }) { mut v =>
+        if !spec.disabled {
+            if msg is .Some(send) { v.on_click(send.clone()) }
+        }
+        body(mut v, m, text, glyph)
+    }
+    if menu is .Some(open) {
+        if !spec.disabled {
+            menu_after(app, mut v, id, spec.tip, spec.keys, spec.tip_below, open)
+            return
+        }
+    }
+    tip_after(app, mut v, id, spec.tip, spec.keys, spec.tip_below)
+}
+
+/// A square button with one lucide icon (`docs/LOOK.md` section 3.1). A click sends `msg`.
+pub fn icon_button(app: App, p: Palette, mut v: ui.View<Msg>, key: str, name: str, spec: ButtonSpec, move msg: Msg) {
+    let size = spec.icon
+    button_box(app, p, mut v, key, spec, .Some(msg), .None) { mut v, m, _text, glyph =>
+        icon(mut v, "icon", name, if size > 0.0 { size } else { m.icon }, glyph)
+    }
+}
+
+/// A button with a label, and with a lucide icon before it when `name` is not empty.
+pub fn text_button(app: App, p: Palette, mut v: ui.View<Msg>, key: str, name: str, label: str, spec: ButtonSpec, move msg: Msg) {
+    let size = spec.icon
+    button_box(app, p, mut v, key, spec, .Some(msg), .None) { mut v, m, text, glyph =>
+        if !name.is_empty() { icon(mut v, "icon", name, if size > 0.0 { size } else { m.icon }, glyph) }
+        let style = v.style(ui.Style { color: .Some(text), font: m.font })
+        v.text("label", label, style)
+    }
+}
+
+/// An icon button that opens `menu` beside it, and closes it when it is open.
+pub fn menu_button(app: App, p: Palette, mut v: ui.View<Msg>, key: str, name: str, spec: ButtonSpec, menu: Menu) {
+    let size = spec.icon
+    button_box(app, p, mut v, key, spec, .None, .Some(menu.clone())) { mut v, m, _text, glyph =>
+        icon(mut v, "icon", name, if size > 0.0 { size } else { m.icon }, glyph)
+    }
+}
+
+/// A control of T3 Code that has no function in Suture: an icon button in the normal look
+/// that sends nothing and has the tooltip "Not in Suture". Only the bottom bar of the
+/// sidebar and the footer of the composer have such controls.
+pub fn inert_button(app: App, p: Palette, mut v: ui.View<Msg>, key: str, name: str, spec: ButtonSpec) {
+    let size = spec.icon
+    let quiet = ButtonSpec { tip: NOT_IN_SUTURE, keys: "", ..spec }
+    button_box(app, p, mut v, key, quiet, .None, .None) { mut v, m, _text, glyph =>
+        icon(mut v, "icon", name, if size > 0.0 { size } else { m.icon }, glyph)
+    }
+}
+
+/// The toggle of section 3.1: a box of 28 with one lucide icon of 16. `on` is its state.
+/// `spec.tip` is its tooltip, which goes under it when `spec.tip_below` is true.
+pub fn toggle_button(app: App, p: Palette, mut v: ui.View<Msg>, key: str, name: str, on: bool, spec: ButtonSpec, move msg: Msg) {
+    let state = ToggleState { on, hot: !spec.disabled && v.hover_within(v.scope_id().child(key)), disabled: spec.disabled }
+    let style = v.style(toggle_style(p, spec.ground, state))
+    let id = tip_key(mut v, key)
+    v.row(key, ui.Box { w: .Fixed(TOGGLE), h: .Fixed(TOGGLE), align: .Center, justify: .Center, style }) { mut v =>
+        if spec.disabled { let _ = move msg } else { v.on_click(move msg) }
+        icon(mut v, "icon", name, ICON, toggle_icon(p, spec.ground, state))
+    }
+    tip_after(app, mut v, id, spec.tip, spec.keys, spec.tip_below)
+}
+
+/// The lucide name for a name that a draw file used before the lucide icons: an SF Symbol
+/// name. Each other name comes back as it is. The alias goes away when the last draw file
+/// has the lucide names.
+pub fn icon_alias(name: str) -> str {
+    if !name.contains(".") && icon_span(name).1 > 0 { return name.clone() }
+    if name == "xmark" { return "x" }
+    if name == "checkmark" { return "check" }
+    if name == "chevron.down" { return "chevron-down" }
+    if name == "chevron.right" { return "chevron-right" }
+    if name == "chevron.up" { return "chevron-up" }
+    if name == "arrow.up" { return "arrow-up" }
+    if name == "arrow.down" { return "arrow-down" }
+    if name == "arrow.triangle.branch" { return "git-branch" }
+    if name == "plus.forwardslash.minus" { return "file-diff" }
+    if name == "doc.on.doc" { return "copy" }
+    if name == "stop.circle" { return "circle-stop" }
+    if name == "pause.circle" { return "circle-pause" }
+    if name == "nosign" { return "ban" }
+    if name == "exclamationmark.triangle.fill" { return "triangle-alert" }
+    if name == "exclamationmark.circle" { return "circle-alert" }
+    if name == "exclamationmark.shield.fill" { return "shield-alert" }
+    if name == "arrow.turn.up.right" { return "corner-up-right" }
+    if name == "text.badge.plus" { return "list-plus" }
+    if name == "play.fill" { return "play" }
+    if name == "sun.max" { return "sun" }
+    if name == "square.and.pencil" { return "square-pen" }
+    if name == "folder.badge.plus" { return "folder-plus" }
+    if name == "folder.fill" { return "folder-open" }
+    if name == "trash" { return "trash-2" }
+    if name == "sparkle" { return "sparkles" }
+    if name == "chevron.left.forwardslash.chevron.right" { return "code-xml" }
+    if name == "cube" { return "box" }
+    name.clone()
 }
 
 /// A small arc that turns, for a tool or a thread that runs.

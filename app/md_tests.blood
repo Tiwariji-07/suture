@@ -363,11 +363,11 @@ test "the Markdown theme takes its colors from the palette of the app" {
         let reply = md_theme(dark, .Reply)
         assert reply.colors.text == p.fg_soft
         assert reply.colors.heading == p.fg
-        assert reply.colors.link == p.info
-        assert reply.colors.block_bg == p.code_bg
+        assert reply.colors.link == p.info_fg
+        assert reply.colors.block_bg == p.code_block
         let bubble = md_theme(dark, .Bubble)
         assert bubble.colors.text == p.fg
-        assert bubble.colors.block_bg != p.code_bg
+        assert bubble.colors.block_bg != p.code_block
         assert md_theme(dark, .Quiet).colors.text == p.muted
         // All three use the same sizes, so a change of theme lays out nothing again.
         assert reply.sizes == bubble.sizes

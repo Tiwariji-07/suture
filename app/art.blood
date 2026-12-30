@@ -1,0 +1,196 @@
+/// Pictures that the app makes as pixels and gives to the window as images: the star field of
+/// the sidebar and the provider marks. `ui` draws an image as it is, with no tint, so each
+/// picture is made for one size, one display scale and one color. `draw` only reads the
+/// pictures. The loop makes them after a turn, when it has the window (`App.sync_art`).
+/// The lucide icons are no pictures: `icon` in `window.blood` draws them as strokes.
+namespace suture
+
+/// One picture that the window holds.
+@derive(Copy)
+pub struct Picture {
+    /// The place of the picture in the window: `SLOT_STAGE`, `SLOT_SEND`, or the slot of a
+    /// provider mark from `mark_slot`.
+    pub slot: u64
+    /// What the picture shows, as a hash of its inputs. Another value is another picture.
+    pub key: u64
+    pub image: ui.ImageId
+    /// The size of the picture in points.
+    pub w: f32
+    pub h: f32
+}
+
+/// The pictures of the window.
+pub struct Art {
+    pub pictures: Vec<Picture> = []
+}
+
+/// The star field of the sidebar.
+pub const SLOT_STAGE: u64 = 1
+/// The star field in the round send button.
+pub const SLOT_SEND: u64 = 2
+/// The sizes in points that a provider mark has a picture for: beside a thread row, in the
+/// composer and the panel header, and large.
+pub const MARK_SIZES: [f32; 3] = [14.0, 16.0, 20.0]
+/// The star field picture is this much wider than the sidebar at most. A sidebar that
+/// grows needs a new picture only each `STAGE_STEP` points.
+pub const STAGE_STEP: f32 = 128.0
+
+/// The slot of the mark of `provider` at `size` points.
+pub fn mark_slot(provider: suture.model.Provider, size: f32) -> u64 {
+    let kind: u64 = match provider {
+        .Claude => 1
+        .Codex => 2
+        .Acp => 3
+    }
+    100 + kind * 1000 + (size * 4.0).to_u64()
+}
+
+priv fn Art.index(art: Art, slot: u64) -> Option<u64> {
+    for i in 0..art.pictures.len() {
+        if art.pictures[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+/// The picture in `slot`. `.None` when the window does not hold it yet.
+pub fn Art.find(art: Art, slot: u64) -> Option<Picture> {
+    let .Some(i) = art.index(slot) else { return .None }
+    .Some(art.pictures[i])
+}
+
+/// Puts `pixels` in `slot` when the slot does not hold the picture `key`. A slot keeps its
+/// image, so a new picture takes the place of the old one. Returns true when the window got
+/// new pixels.
+priv fn Art.put(mut art: Art, mut sh: ui.Window, slot: u64, key: u64, w: f32, h: f32, pixels: Pixels) -> bool needs { ui.WindowHost } {
+    if pixels.w == 0 || pixels.h == 0 { return false }
+    let old = if art.index(slot) is .Some(i) { art.pictures[i].image } else { ui.ImageId.none() }
+    let image = sh.replace_image(old, pixels.rgba.view_of(), pixels.w, pixels.h)
+    if image.is_none() { return false }
+    let next = Picture { slot, key, image, w, h }
+    if art.index(slot) is .Some(i) { art.pictures[i] = next } else { art.pictures.push(next) }
+    true
+}
+
+priv fn Art.has(art: Art, slot: u64, key: u64) -> bool {
+    if art.find(slot) is .Some(p) { return p.key == key }
+    false
+}
+
+priv fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15u8).to_u64()
+    let out = digits[hi..hi + 1].clone()
+    out.push(digits[lo..lo + 1])
+    out
+}
+
+/// `c` as an SVG color, for example `#1b4ed8`. The alpha is not part of it.
+pub fn svg_color(c: ui.Color) -> str {
+    "#${hex2(ui.linear_to_srgb_u8(c.r))}${hex2(ui.linear_to_srgb_u8(c.g))}${hex2(ui.linear_to_srgb_u8(c.b))}"
+}
+
+/// The SVG document of the lucide icon `name` with the ink `color` and a stroke width in
+/// the 24 unit box. Empty for a name that the window does not know. The window draws an icon
+/// from its commands. The tests draw this document to check the commands.
+priv fn icon_svg(name: str, color: ui.Color, stroke: f32) -> str {
+    let body = icon_svg_body(name)
+    if body.is_empty() { return "" }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"${svg_color(color)}\" stroke-opacity=\"${color.a}\" stroke-width=\"${stroke}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${body}</svg>"
+}
+
+/// The SVG document of the mark of `provider` in `color`. Empty for an agent with no mark.
+pub fn mark_svg(provider: suture.model.Provider, color: ui.Color) -> str {
+    match provider {
+        .Claude => "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"${CLAUDE_MARK_BOX}\"><path fill=\"${svg_color(color)}\" d=\"${CLAUDE_MARK_PATH}\"/></svg>"
+        .Codex => "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"${CODEX_MARK_BOX}\"><path fill=\"${svg_color(color)}\" fill-rule=\"evenodd\" d=\"${CODEX_MARK_PATH}\"/></svg>"
+        .Acp => ""
+    }
+}
+
+/// The pixels of the SVG document `doc` in a square of `px` pixels. `.None` when the SVG
+/// package refuses the document.
+pub fn svg_pixels(doc: str, px: u64) -> Option<Pixels> {
+    if doc.is_empty() || px == 0 { return .None }
+    let bytes: [u8] = doc
+    let .Ok(surface) = try svg.render(bytes, px, px) else { return .None }
+    .Some(Pixels { w: surface.width, h: surface.height, rgba: surface.pixels.clone() })
+}
+
+/// The width in points of the star field picture for a sidebar of `side_w` points: the next
+/// step of `STAGE_STEP` at or above it.
+pub fn stage_picture_w(side_w: f32) -> f32 {
+    let steps = (std.num.max(side_w, 1.0) / STAGE_STEP).ceil()
+    std.num.max(steps * STAGE_STEP, SIDEBAR_W)
+}
+
+priv fn art_key(what: str, a: f32, scale: f32, dark: bool) -> u64 {
+    let h = Stamp.new()
+    h.text(what)
+    h.add((a * 64.0).to_u64())
+    h.add((scale * 64.0).to_u64())
+    h.add(if dark { 1u64 } else { 0u64 })
+    h.value
+}
+
+/// Makes the pictures that the window needs now and does not hold: the star field for the
+/// width of the sidebar, the star field of the send button, and the provider marks. A
+/// picture is made again when the sidebar is wider than its star field, when the display
+/// scale changes and when the appearance changes. Returns true when the window got a
+/// picture, so that the next frame shows it. The loop calls this after each turn.
+pub fn App.sync_art(mut app: App, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let p = palette(app.dark)
+    let scale = if std.f32.is_finite(app.scale) && app.scale >= 1.0 { std.num.min(app.scale, 4.0) } else { 1.0 }
+    let made = false
+    if app.sheet == .Stage { return app.sync_stage_sheet(mut sh, scale) }
+    // The star field. A closed sidebar needs none.
+    if !app.sidebar_closed || app.art.find(SLOT_STAGE) is .None {
+        let w = stage_picture_w(app.side_w())
+        let key = art_key("stage", w, scale, app.dark)
+        if !app.art.has(SLOT_STAGE, key) {
+            if app.art.put(mut sh, SLOT_STAGE, key, w, STAGE_H, stage_pixels(w, scale, p)) { made = true }
+        }
+    }
+    let send_key = art_key("send", SEND_BUTTON, scale, app.dark)
+    if !app.art.has(SLOT_SEND, send_key) {
+        if app.art.put(mut sh, SLOT_SEND, send_key, SEND_BUTTON, SEND_BUTTON, stage_button_pixels(SEND_BUTTON, scale, p)) { made = true }
+    }
+    let providers: [suture.model.Provider; 2] = [.Claude, .Codex]
+    for provider in providers {
+        let color = if provider == .Claude { p.claude_mark } else { p.codex_mark }
+        for size in MARK_SIZES {
+            let slot = mark_slot(provider, size)
+            let key = art_key("mark", size, scale, app.dark)
+            if app.art.has(slot, key) { continue }
+            let .Some(pixels) = svg_pixels(mark_svg(provider, color), (size * scale + 0.5).to_u64()) else { continue }
+            if app.art.put(mut sh, slot, key, size, size, pixels) { made = true }
+        }
+    }
+    made
+}
+
+/// The slots of the pictures of the stage sheet: the star field at three widths, in the
+/// dark and the light appearance.
+pub const STAGE_SHEET_WIDTHS: [f32; 3] = [208.0, 256.0, 400.0]
+
+pub fn stage_sheet_slot(n: u64, dark: bool) -> u64 { 9000 + n * 2 + (if dark { 1u64 } else { 0u64 }) }
+
+/// Makes the pictures of the stage sheet, each at its exact width.
+priv fn App.sync_stage_sheet(mut app: App, mut sh: ui.Window, scale: f32) -> bool needs { ui.WindowHost } {
+    let made = false
+    for dark in [true, false] {
+        for n in 0..3u64 {
+            let w = STAGE_SHEET_WIDTHS[n]
+            let slot = stage_sheet_slot(n, dark)
+            let key = art_key("stage-sheet", w, scale, dark)
+            if app.art.has(slot, key) { continue }
+            if app.art.put(mut sh, slot, key, w, STAGE_H, stage_pixels(w, scale, palette(dark))) { made = true }
+        }
+        let slot = stage_sheet_slot(3, dark)
+        let key = art_key("send-sheet", SEND_BUTTON, scale, dark)
+        if !app.art.has(slot, key) {
+            if app.art.put(mut sh, slot, key, SEND_BUTTON, SEND_BUTTON, stage_button_pixels(SEND_BUTTON, scale, palette(dark))) { made = true }
+        }
+    }
+    made
+}

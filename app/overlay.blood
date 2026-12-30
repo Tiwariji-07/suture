@@ -1,0 +1,338 @@
+/// The parts of the window that lie over the rest: the tooltip, the open menu or popover,
+/// and the scroll bar thumb. Their looks are in `docs/LOOK.md` sections 4.12 and 4.13.
+///
+/// `ui` lays an overlay box out in the flow of its parent, so only the root of the window
+/// can put a box at a place of the window. `draw` in `window.blood` calls `draw_overlays`
+/// as the first child of the root row. The layer takes no room there: it is a box of no
+/// width whose content is as large as the window.
+///
+/// A control says where it is with the rectangle of its input event: `tip_after` sends it
+/// for a tooltip, and `menu_after` sends it for a menu. The state keeps the place
+/// (`App.tip` and `App.menu`), and this file draws the box beside it.
+namespace suture
+
+/// The text of the tooltip of a control of T3 Code that has no function in Suture.
+pub const NOT_IN_SUTURE: str = "Not in Suture"
+
+/// Gives the box that `v` drew last the tooltip `text`, with the key hint `keys`. Call it
+/// directly after the box: `ui` gives an input handler to the node that just closed. `id`
+/// is one number for each control: take it from `tip_key` before you draw the box. The tooltip
+/// shows above the control, or under it when `below` is true. An empty `text` gives no tooltip.
+pub fn tip_after(app: App, mut v: ui.View<Msg>, id: u64, text: str, keys: str, below: bool) {
+    hover_after(app, mut v, id, text, keys, below, .None)
+}
+
+/// Makes the box that `v` drew last the button of `menu`: a press opens the menu beside the
+/// box, and a press while the menu is open closes it. The box also gets the tooltip `text`.
+/// Call it directly after the box, and give the box no other input handler: `ui` keeps the
+/// first handler of a node.
+pub fn menu_after(app: App, mut v: ui.View<Msg>, id: u64, text: str, keys: str, below: bool, menu: Menu) {
+    hover_after(app, mut v, id, text, keys, below, .Some(menu.clone()))
+}
+
+priv fn hover_after(app: App, mut v: ui.View<Msg>, id: u64, text: str, keys: str, below: bool, menu: Option<Menu>) {
+    if text.is_empty() && menu is .None { return }
+    let on = if app.tip is .Some(tip) { tip.id == id } else { false }
+    let hover = ui.InputMask.of(.Move).with(.Leave)
+    let mask = if menu is .Some(_) { hover.with(.Down) } else { hover }
+    v.on_input_masked(mask) { move e =>
+        match e.kind {
+            .Down { button, clicks: _ } => {
+                if menu is .Some(m) {
+                    if button == .Left { ui.Reply.Send(Msg.OpenMenu { menu: m.clone(), anchor: anchor_of(e.rect) }) } else { ui.Reply.Pass }
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            .Leave => if on { ui.Reply.Send(Msg.TipLeave { id }) } else { ui.Reply.Pass }
+            // The pointer moves on the control whose tooltip the state has, or the control has none.
+            .Move => if on || text.is_empty() {
+                ui.Reply.Pass
+            } else {
+                ui.Reply.Send(Msg.TipHover { id, text: text.clone(), keys: keys.clone(), anchor: anchor_of(e.rect), below })
+            }
+            _ => ui.Reply.Pass
+        }
+    }
+}
+
+/// Where a menu or a popover goes beside the control that opened it.
+@derive(Copy, Eq, Show)
+pub struct MenuPlace {
+    /// True when the surface goes above the control, false when it goes under it.
+    pub above: bool = false
+    /// True when the right edges line up, false when the left edges line up.
+    pub align_end: bool = false
+    /// The width of the surface. Zero takes the width of its content, at least `MENU_MIN_W`.
+    pub w: f32 = 0.0
+    /// The padding inside the surface: `MENU_PAD` for a menu, `POPOVER_PAD` for a popover.
+    pub pad: f32 = MENU_PAD
+}
+
+/// Where the open menu goes. The agent menu opens above the composer. Each other menu opens
+/// under its control.
+pub fn menu_place(menu: Menu) -> MenuPlace {
+    match menu {
+        .Agent => MenuPlace { above: true, align_end: true }
+        .Panel => MenuPlace { align_end: true }
+        _ => MenuPlace {}
+    }
+}
+
+/// The style of the surface of a menu, a popover: radius 8, the surface of token 67 with a
+/// blur of the ground behind it, the border of token 68 and the menu shadow.
+pub fn menu_surface_style(p: Palette, pad: f32) -> ui.Style {
+    // T3 Code: the popover color at 84% with a blur behind it. The light surface is opaque.
+    let fill = if p.dark { p.popover.with_alpha(0.84) } else { p.menu }
+    let base = ui.Style {
+        overlay: true, blocks_input: true
+        bg: .Some(fill), frost: if p.dark { OVERLAY_FROST } else { 0.0 }
+        radius: RADIUS, border_w: BORDER_W, border: .Some(p.menu_border)
+        pad: ui.Insets.all(pad)
+    }
+    with_shadow(base, shadow_menu(p.dark))
+}
+
+/// The layer of the tooltip and the open menu. `draw` calls it as the first child of the
+/// root row.
+pub fn draw_overlays(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let shown = app.tip_shown()
+    if app.menu is .None && shown is .None { return }
+    v.col("overlays", ui.Box { w: .Fixed(0.0), h: .Fill }) { mut v =>
+        if app.menu is .Some(open) {
+            let place = menu_place(open.menu)
+            let side: OverlaySide = if place.align_end { .End } else { .Start }
+            overlay_at(app, mut v, "menu", app.menu_anchor(), place.above, side, true) { mut v =>
+                let w: ui.Sizing = if place.w > 0.0 { .Fixed(place.w) } else { .Hug }
+                let surface = v.style(menu_surface_style(p, place.pad))
+                v.col("surface", ui.Box { w, min_w: MENU_MIN_W, style: surface }) { mut v =>
+                    draw_menu_body(app, p, mut v)
+                }
+            }
+        }
+        if shown is .Some(tip) {
+            // The middle of the tooltip is over the middle of its control. Near an edge of
+            // the window, where it has no room for that, its edge is in line with the control.
+            let half = tooltip_w(tip, mut v) * 0.5 + OVERLAY_MARGIN
+            let middle = tip.anchor.x + tip.anchor.w * 0.5
+            let side: OverlaySide = if middle < half { .Start } else if app.win_w - middle < half { .End } else { .Center }
+            overlay_at(app, mut v, "tip", tip.anchor, !tip.below, side, false) { mut v => draw_tooltip(p, tip, mut v) }
+        }
+    }
+}
+
+/// The body of the open menu. Each menu belongs to the draw file of its control: the
+/// sidebar menus to `sidebar.blood`, the agent menu to `composer_view.blood`, the panel
+/// menu to `changes.blood`, and a named menu to `chat.blood`.
+priv fn draw_menu_body(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(open) = app.menu else { return }
+    match open.menu {
+        .Agent => draw_agent_menu(app, p, mut v)
+        .Filter | .Group { cwd: _ } | .Thread { id: _ } => draw_side_menu(app, p, mut v)
+        .Panel => draw_panel_menu(app, p, mut v)
+        .Named { name: _ } => draw_named_menu(app, p, mut v)
+    }
+}
+
+/// How an overlay box lines up with its control across the window.
+@derive(Copy, Eq, Show)
+priv enum OverlaySide {
+    /// The left edges are in line.
+    Start
+    /// The right edges are in line.
+    End
+    /// The middles are in line.
+    Center
+}
+
+/// Puts `body` at a place of the window: beside `anchor`, above it or under it, `MENU_GAP`
+/// away, and at least `OVERLAY_MARGIN` from the window edges. With `modal`, the rest of the
+/// window takes no click: a click there, and Escape, close the menu.
+priv fn overlay_at(
+    app: App, mut v: ui.View<Msg>, key: str, anchor: Anchor, above: bool, side: OverlaySide, modal: bool,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: modal })
+    v.stack(key, ui.Box { w: .Fixed(app.win_w), h: .Fixed(app.win_h), style: layer }) { mut v =>
+        if modal {
+            let ground = v.style(ui.Style { overlay: true, blocks_input: true })
+            v.col("ground", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+                // The keys of the window do not work under this box, and `ui` takes a key
+                // only from the box that blocks the others. So Escape is a key of this box.
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenu)
+                v.on_click(Msg.CloseMenu)
+            }
+        }
+        let most_x = std.num.max(app.win_w - OVERLAY_MARGIN, OVERLAY_MARGIN)
+        let most_y = std.num.max(app.win_h - OVERLAY_MARGIN, OVERLAY_MARGIN)
+        // Above: the bottom edge of the body is `MENU_GAP` over the control. Under: its top
+        // edge is `MENU_GAP` under the control.
+        let top = std.num.clamp(anchor.y + anchor.h + MENU_GAP, OVERLAY_MARGIN, most_y)
+        let bottom = std.num.clamp(app.win_h - anchor.y + MENU_GAP, OVERLAY_MARGIN, most_y)
+        let left = std.num.clamp(anchor.x, OVERLAY_MARGIN, most_x)
+        let right = std.num.clamp(app.win_w - anchor.x - anchor.w, OVERLAY_MARGIN, most_x)
+        // For the middle: a box with the same room on each side of the middle of the control.
+        let middle = anchor.x + anchor.w * 0.5
+        let reach = std.num.max(std.num.min(middle, app.win_w - middle), 0.0)
+        let pad = ui.Insets {
+            left: match side {
+                .Start => left
+                .End => OVERLAY_MARGIN
+                .Center => middle - reach
+            }
+            right: match side {
+                .Start => OVERLAY_MARGIN
+                .End => right
+                .Center => app.win_w - middle - reach
+            }
+            top: if above { OVERLAY_MARGIN } else { top }
+            bottom: if above { bottom } else { OVERLAY_MARGIN }
+        }
+        let justify: ui.Justify = match side {
+            .Start => .Start
+            .End => .End
+            .Center => .Center
+        }
+        let frame = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, pad, justify: if above { .End } else { .Start }, style: frame }) { mut v =>
+            v.row("line", ui.Box { justify }) { mut v => body(mut v) }
+        }
+    }
+}
+
+/// The width of the box of `tip` in points.
+priv fn tooltip_w(tip: Tip, mut v: ui.View<Msg>) -> f32 {
+    let w = v.measure_text(tip.text, font_tooltip()) + TOOLTIP_PAD_X * 2.0 + 2.0
+    let keys = if tip.keys.is_empty() { 0.0 } else { v.measure_text(tip.keys, font_small_medium()) + 12.0 + 8.0 }
+    std.num.min(w + keys, TOOLTIP_MAX_W)
+}
+
+/// The box of a tooltip: radius 6, the surface of token 69, the border of token 70, the
+/// tooltip shadow, and the text in style 7. A key hint follows the text as a key chip.
+priv fn draw_tooltip(p: Palette, tip: Tip, mut v: ui.View<Msg>) {
+    let base = ui.Style {
+        overlay: true, blocks_input: false
+        bg: .Some(p.tooltip), radius: RADIUS_MD, border_w: BORDER_W, border: .Some(p.tooltip_border)
+        pad: ui.Insets.xy(TOOLTIP_PAD_X, TOOLTIP_PAD_Y)
+        fade_enter: true
+    }
+    let surface = v.style(with_shadow(base, SHADOW_TOOLTIP))
+    v.row("box", ui.Box { w: .Hug, max_w: TOOLTIP_MAX_W, align: .Center, gap: 8.0, style: surface }) { mut v =>
+        let text = v.style(ui.Style { overlay: true, color: .Some(p.fg), font: font_tooltip() })
+        v.text("text", tip.text, text)
+        if !tip.keys.is_empty() { key_chip(p, mut v, "keys", tip.keys, p.tooltip, true) }
+    }
+}
+
+/// A key chip (`kbd`): 20 high, radius 4, side padding 6, style 6 in the muted text color,
+/// with the border of token 71 and the fill of token 72 on `ground`. `over` is true for a
+/// chip in an overlay box.
+pub fn key_chip(p: Palette, mut v: ui.View<Msg>, key: str, text: str, ground: ui.Color, over: bool) {
+    let chip = v.style(ui.Style {
+        overlay: over, blocks_input: false
+        bg: .Some(p.on(ground, .KbdFill)), radius: RADIUS_SM
+        border_w: BORDER_W, border: .Some(p.on(ground, .KbdBorder))
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), min_w: 20.0, align: .Center, justify: .Center, style: chip }) { mut v =>
+        let label = v.style(ui.Style { overlay: over, color: .Some(p.muted), font: font_small_medium() })
+        v.text("label", text, label)
+    }
+}
+
+/// One item of a menu: at least 28 high, radius 4, side padding 8, gap 8, style 2. The
+/// icon is 16, in the muted text color at 80%. `icon_name` and `keys` can be empty.
+pub struct MenuItem {
+    pub icon_name: str = ""
+    pub label: str
+    /// The key hint at the right end, in style 23.
+    pub keys: str = ""
+    /// True for the item of the choice that is in use: it has the accent fill and a check mark.
+    pub current: bool = false
+    pub disabled: bool = false
+    /// True for an item that deletes something: its text is in the error text color.
+    pub destructive: bool = false
+}
+
+/// Draws one menu item in the surface of the open menu. A click sends `msg`, and `on`
+/// closes the menu for each message of a click. A disabled item sends nothing.
+pub fn menu_item(p: Palette, mut v: ui.View<Msg>, key: str, item: MenuItem, move msg: Msg) {
+    let accent = p.on(p.menu, .Accent)
+    let row = if item.disabled {
+        v.style(ui.Style { overlay: true, radius: RADIUS_SM, opacity: DISABLED_OPACITY })
+    } else if item.current {
+        v.style(ui.Style { overlay: true, radius: RADIUS_SM, bg: .Some(accent), hover_bg: .Some(accent) })
+    } else {
+        v.style(ui.Style { overlay: true, radius: RADIUS_SM, hover_bg: .Some(accent), pressed_bg: .Some(accent) })
+    }
+    let pad = ui.Insets.xy(MENU_ITEM_PAD_X, 4.0)
+    v.row(key, ui.Box { min_h: MENU_ITEM_H, align: .Center, gap: MENU_ITEM_GAP, pad, style: row }) { mut v =>
+        if item.disabled { let _ = move msg } else { v.on_click(move msg) }
+        let ink = if item.destructive { p.error_fg } else { p.fg }
+        if !item.icon_name.is_empty() {
+            let tint = if item.destructive { p.error_fg } else { at(p.menu, p.muted, 0.8) }
+            overlay_icon(mut v, "icon", item.icon_name, ICON, tint)
+        }
+        let label = v.style(ui.Style { overlay: true, color: .Some(ink), font: font_ui() })
+        v.text_box("label", item.label, .Fill, .Fixed(LEADING_SM), label)
+        if !item.keys.is_empty() {
+            let hint = v.style(ui.Style { overlay: true, color: .Some(p.label), font: font_shortcut() })
+            v.text("keys", item.keys, hint)
+        }
+        if item.current { overlay_icon(mut v, "check", "check", ICON_SM, p.fg) }
+    }
+}
+
+/// The label of a group of menu items: padding 8 at the sides and 6 above and below, style 6
+/// in the muted text color.
+pub fn menu_label(p: Palette, mut v: ui.View<Msg>, key: str, text: str) {
+    let label = v.style(ui.Style { overlay: true, color: .Some(p.muted), font: font_small_medium(), pad: ui.Insets.xy(8.0, 6.0) })
+    v.text_box(key, text, .Fill, .Hug, label)
+}
+
+/// The line between two groups of menu items: 1 high in the border color, with 8 clear at
+/// the sides and 4 above and below.
+pub fn menu_separator(p: Palette, mut v: ui.View<Msg>, key: str) {
+    v.col(key, ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        let line = v.style(ui.Style { overlay: true, bg: .Some(p.on(p.menu, .Border)) })
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+/// `icon` for a box in an overlay: its strokes draw on the overlay layer too.
+pub fn overlay_icon(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    let (from, count) = icon_span(icon_alias(name))
+    v.canvas_static(key, ui.Size.new(size, size)) { mut c =>
+        c.set_overlay(true)
+        let st = ui.canvas.StrokeStyle { width: ICON_STROKE * size / 24.0, ink: color, caps: ui.CAP_ROUND }
+        paint_icon_ops(mut c, from, count, size / 24.0, st)
+    }
+}
+
+/// Where the thumb of a scroll bar is, for a list that is `view_h` points high, has
+/// `content_h` points of content and is scrolled by `at` points: the distance of the thumb
+/// from the top of its track, and its height. `.None` when the content needs no scroll.
+/// `track_h` is the height of the track.
+pub fn thumb_place(view_h: f32, content_h: f32, at: f32, track_h: f32) -> Option<(f32, f32)> {
+    if !(content_h > view_h + 0.5) || !(view_h > 0.0) || !(track_h > 0.0) { return .None }
+    let h = std.num.clamp(track_h * view_h / content_h, std.num.min(SCROLLBAR_MIN_THUMB, track_h), track_h)
+    let most = content_h - view_h
+    let share = std.num.clamp(at / most, 0.0, 1.0)
+    .Some(((track_h - h) * share, h))
+}
+
+/// The thumb of a scroll bar, for a list whose scroll position the app knows: 6 wide with
+/// radius 3 in token 28, token 29 under the pointer, on a clear track. Draw it in a stack
+/// over the list, as its last child: it sits at the right edge and takes no click. `view_h`
+/// is the height of the list, `content_h` is the height of its content, and `at` is the
+/// scroll offset. `inset` keeps the thumb from the ends: 0 for the message list and the
+/// panels, `SCROLLBAR_END_GAP` for the overlay kind.
+pub fn scroll_thumb(p: Palette, mut v: ui.View<Msg>, key: str, view_h: f32, content_h: f32, at: f32, inset: f32) {
+    let track_h = view_h - inset * 2.0
+    let .Some((top, h)) = thumb_place(view_h, content_h, at, track_h) else { return }
+    let pad = ui.Insets { left: 0.0, top: inset + top, right: SCROLLBAR_EDGE_GAP, bottom: 0.0 }
+    v.row(key, ui.Box { h: .Fixed(view_h), justify: .End, pad }) { mut v =>
+        let thumb = v.style(ui.Style { bg: .Some(p.scroll_thumb), hover_bg: .Some(p.scroll_thumb_hover), radius: SCROLLBAR_RADIUS })
+        v.rect("thumb", ui.Box { w: .Fixed(SCROLLBAR_W), h: .Fixed(h), style: thumb })
+    }
+}

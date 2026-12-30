@@ -1,0 +1,641 @@
+/// Tests for the shared parts of the look: the color tokens, the text styles, the layout
+/// numbers, the buttons, the icons, the star field, the tooltip, the menu and the scroll bar.
+/// The expected values are those of `docs/LOOK.md`.
+namespace suture
+
+// The tokens 1 to 87 of `docs/LOOK.md` section 1, in order: dark, then light.
+priv const DARK: [u32; 87] = [
+    0x000000, 0x000000, 0x111111, 0x111111, 0x111111, 0xf5f5f5, 0xdcdcdc, 0xa1a1a1, 0xa1a1a1, 0xa1a1a1,
+    0xa1a1a1, 0x080808, 0x080808, 0x0a0a0a, 0xf5f5f5, 0x141414, 0x1c1c1c, 0x346bf1, 0x346bf1, 0xffffff,
+    0x1e1e1e, 0xf5f5f5, 0x346bf1, 0x2f60d9, 0x101010, 0x090909, 0x181818, 0x5c5c5c, 0x737373, 0x000000,
+    0xf1f3f7, 0xa3a3a3, 0x8f8f8f, 0x8b8b8b, 0xa3a3a3, 0x131314, 0x1b1b1b, 0x111111, 0x141414, 0x0a0a0a,
+    0x191a1d, 0xb5b6b9, 0xfb414a, 0xff6467, 0x280a0c, 0xfca5a5, 0xfe9a00, 0xffb900, 0x291900, 0x00bc7d,
+    0x00d492, 0x2b7fff, 0x51a2ff, 0xa3b3ff, 0x00d492, 0xff6467, 0x00bc7d, 0xfb414a, 0xe23a43, 0xb4cbff,
+    0x2d3340, 0x8c6c1f, 0xeea52b, 0x0e0e0e, 0x1a1a1a, 0x151515, 0x0f0f0f, 0x262626, 0x111111, 0x242424,
+    0x252525, 0x111111, 0x3b3b3b, 0x32155b, 0x151443, 0x07152f, 0x4ea4ff, 0x696fea, 0xa85bea, 0xe4eaff,
+    0x5165d8, 0x283075, 0xc8d7ff, 0xd97757, 0xffffff, 0x51a2ff, 0x0b1724,
+]
+priv const LIGHT: [u32; 87] = [
+    0xfcfcfc, 0xfcfcfc, 0xffffff, 0xffffff, 0xfdfdfd, 0x18181b, 0x2f2f32, 0x71717b, 0x71717b, 0x71717b,
+    0x71717b, 0xfafafa, 0xfafafa, 0xf4f4f5, 0x18181b, 0xe4e4e7, 0xd4d4d8, 0x1b4ed8, 0x1b4ed8, 0xffffff,
+    0xebebed, 0x18181b, 0x1b4ed8, 0x3160db, 0xffffff, 0xfafafa, 0xe5e5e6, 0xd9d9d9, 0xbfbfbf, 0xfafafa,
+    0x18181b, 0x71717b, 0x71717b, 0x86858e, 0x71717b, 0xfcfcfc, 0xffffff, 0xffffff, 0xe4e4e7, 0xf4f4f5,
+    0xf4f4f5, 0x505053, 0xfb2c36, 0xc10007, 0xfcecec, 0xfb2c36, 0xfe9a00, 0xbb4d00, 0xfcf4e8, 0x00bc7d,
+    0x007a55, 0x2b7fff, 0x1447e6, 0x4f39f6, 0x007a55, 0xc10007, 0x00bc7d, 0xfb2c36, 0xfb414a, 0x26384e,
+    0xd1d6dd, 0xffde8b, 0xeea52b, 0xfefefe, 0xeaeaea, 0xfefefe, 0xffffff, 0xe8e8e8, 0xffffff, 0xe4e4e7,
+    0xdadada, 0xececed, 0xe5e5e6, 0x32155b, 0x151443, 0x07152f, 0x4ea4ff, 0x696fea, 0xa85bea, 0xe4eaff,
+    0x5165d8, 0x283075, 0xc8d7ff, 0xd97757, 0x000000, 0x155dfc, 0xdce6fc,
+]
+
+priv fn rgb_hex(rgb: u32) -> str { svg_color(ui.Color.from_rgb(rgb, 1.0)) }
+
+test "each color token of both appearances has the value of the look specification" {
+    for dark in [true, false] {
+        let tokens = palette(dark).tokens()
+        assert tokens.len() == 87
+        for i in 0..87u64 {
+            let want = if dark { DARK[i] } else { LIGHT[i] }
+            assert tokens[i].n == i + 1
+            std.test.assert_eq("token ${i + 1} ${tokens[i].name} dark=${dark}", hex_text(tokens[i].color), rgb_hex(want))
+        }
+    }
+}
+
+test "a token name is there one time, and each color is opaque but the clear ring" {
+    let tokens = Palette.dark().tokens()
+    for i in 0..tokens.len() {
+        assert tokens[i].color.a == 1.0
+        for j in 0..i { assert tokens[i].name != tokens[j].name }
+    }
+    assert Palette.dark().side.row_ring == ui.Color.clear()
+    assert hex_text(Palette.light().side.row_ring) == "#ececee"
+}
+
+test "the 18 monogram inks have the values of the look specification" {
+    let dark: [u32; 18] = [
+        0x99a1af, 0xff6467, 0xff8904, 0xffb900, 0xfdc700, 0x9ae600, 0x05df72, 0x00d492, 0x00d5be,
+        0x00d3f2, 0x00bcff, 0x51a2ff, 0x7c86ff, 0xa684ff, 0xc27aff, 0xed6aff, 0xfb64b6, 0xff637e,
+    ]
+    let light: [u32; 18] = [
+        0x4a5565, 0xe7000b, 0xf54900, 0xe17100, 0xd08700, 0x5ea500, 0x00a63e, 0x009966, 0x009689,
+        0x0092b8, 0x0084d1, 0x155dfc, 0x4f39f6, 0x7f22fe, 0x9810fa, 0xc800de, 0xe60076, 0xec003f,
+    ]
+    assert MONOGRAM_HUES.len() == 18
+    for i in 0..18u64 {
+        assert hex_text(Palette.dark().monogram[i]) == rgb_hex(dark[i])
+        assert hex_text(Palette.light().monogram[i]) == rgb_hex(light[i])
+    }
+}
+
+test "a color with alpha has its flat form on each ground" {
+    let p = Palette.dark()
+    // `docs/LOOK.md` gives these flat forms on the card and on the menu.
+    assert hex_text(p.on(p.card, .Border)) == "#242424"
+    assert hex_text(p.on(p.card, .Accent)) == "#1b1b1b"
+    assert hex_text(p.on(p.menu, .MenuBorder)) == "#262626"
+    assert hex_text(p.on(p.bg, .Border)) == hex_text(p.border)
+    assert hex_text(p.on(p.bg, .Input)) == hex_text(p.input)
+    assert hex_text(p.on(p.bg, .Secondary)) == hex_text(p.secondary)
+    assert hex_text(p.on(p.bg, .KbdBorder)) == hex_text(p.kbd_border)
+    assert hex_text(p.on(p.bg, .KbdFill)) == hex_text(p.kbd_fill)
+    // The light roles are opaque, so their ground does not change them.
+    let l = Palette.light()
+    assert l.on(l.card, .Border) == l.border
+    assert l.on(l.card, .Accent) == l.accent
+    assert hex_text(at(p.bg, p.fg, 0.12)) == "#1d1d1d"
+}
+
+test "the old palette names keep the colors that the draw files had" {
+    for dark in [true, false] {
+        let p = palette(dark)
+        assert p.sidebar == p.side.bg
+        assert p.row_hover == p.side.row_hover
+        assert p.row_selected == p.side.row_active
+        assert p.outline == p.composer_outline
+        assert p.primary_hover == p.send_hover
+        assert p.destructive == p.stop
+        assert p.destructive_hover == p.error
+    }
+}
+
+priv fn style_is(f: ui.Font, size: f32, line: f32, face: u8) -> bool {
+    f.size_pt == size && f.line_height == line && f.face == face
+}
+
+test "the 24 text styles have the sizes, lines and weights of the look specification" {
+    assert style_is(font_body(), 14.0, 22.75, ui.FACE_REGULAR)
+    assert style_is(font_ui(), 14.0, 20.0, ui.FACE_REGULAR)
+    assert style_is(font_ui_medium(), 14.0, 20.0, ui.FACE_MEDIUM)
+    assert style_is(font_brand(), 14.0, 20.0, ui.FACE_MEDIUM) && font_brand().letter_spacing == -0.35
+    assert style_is(font_small(), 12.0, 16.0, ui.FACE_REGULAR)
+    assert style_is(font_small_medium(), 12.0, 16.0, ui.FACE_MEDIUM)
+    assert style_is(font_tooltip(), 12.0, 16.5, ui.FACE_REGULAR)
+    assert style_is(font_tiny(), 11.0, 16.0, ui.FACE_REGULAR)
+    assert style_is(font_micro(), 10.0, 14.0, ui.FACE_MEDIUM)
+    assert style_is(font_badge(), 9.0, 9.0, ui.FACE_BOLD) && font_badge().letter_spacing == 0.225
+    assert style_is(font_badge_large(), 10.0, 10.0, ui.FACE_BOLD) && font_badge_large().letter_spacing == 0.25
+    assert font_monogram().size_pt == 8.25 && font_monogram().face == ui.FACE_MONO
+    assert style_is(font_h1(), 20.0, 26.0, ui.FACE_SEMIBOLD)
+    assert style_is(font_h2(), 18.0, 23.4, ui.FACE_SEMIBOLD)
+    assert style_is(font_h3(), 16.0, 20.8, ui.FACE_SEMIBOLD)
+    assert style_is(font_h4(), 14.0, 18.2, ui.FACE_SEMIBOLD)
+    assert style_is(font_strong(), 14.0, 22.75, ui.FACE_BOLD)
+    assert style_is(font_code_inline(), 11.9, 22.75, ui.FACE_MONO)
+    assert style_is(font_code_block(), 13.0, 17.875, ui.FACE_MONO)
+    assert style_is(font_code_header(), 11.0, 16.0, ui.FACE_MONO)
+    assert style_is(font_table(), 14.0, 22.75, ui.FACE_REGULAR)
+    assert style_is(font_table_head(), 14.0, 22.75, ui.FACE_SEMIBOLD)
+    assert style_is(font_footnote(), 12.0, 22.75, ui.FACE_REGULAR)
+    assert style_is(font_shortcut(), 12.0, 16.0, ui.FACE_MEDIUM) && font_shortcut().letter_spacing == 1.2
+    assert style_is(font_diff_count(), 12.0, 16.0, ui.FACE_MONO) && font_diff_count().tabular_digits
+    assert font_small_digits().tabular_digits && !font_small().tabular_digits
+}
+
+test "the layout numbers give the places of the title bar controls and the panel width" {
+    // The toggle is at 10, or at 90 beside the window buttons. The brand text is 40 after it.
+    assert toggle_left(false) == 10.0 && toggle_left(true) == 90.0
+    assert brand_left(false) == 50.0 && brand_left(true) == 130.0
+    assert TOPBAR_H == 52.0 && SIDEBAR_W == 256.0 && SIDEBAR_MIN_W == 208.0 && CHAT_MAX_W == 736.0
+    assert THREAD_CARD_H == THREAD_CARD_PAD_Y * 2.0 + 20.0 + 4.0 + 20.0 + 2.0 + 16.0
+    // The least of 70% of the window and the row minus 640, and never under the minimum.
+    assert panel_max_w(1600.0, 1344.0) == 704.0
+    assert panel_max_w(2400.0, 2144.0) == 1504.0
+    assert panel_max_w(3000.0, 2100.0) == 1460.0
+    assert panel_max_w(900.0, 644.0) == PANEL_MIN_W
+    assert shadow_composer(true) == Shadow {} && shadow_composer(false) == SHADOW_XS
+    assert shadow_menu(true).alpha > shadow_menu(false).alpha
+    let styled = with_shadow(ui.Style { radius: 6.0 }, SHADOW_TOOLTIP)
+    assert styled.radius == 6.0 && styled.shadow_blur == 6.0 && styled.shadow_dy == 4.0 && styled.shadow_alpha == 0.05
+}
+
+test "each button size has the box, the padding and the icon of section 3.1" {
+    let icon = button_metrics(.Icon)
+    assert icon.w == 32.0 && icon.h == 32.0 && icon.icon == 16.0 && icon.radius == 8.0
+    let sm = button_metrics(.IconSm)
+    assert sm.w == 28.0 && sm.h == 28.0 && sm.icon == 16.0
+    let xs = button_metrics(.IconXs)
+    assert xs.w == 24.0 && xs.h == 24.0 && xs.icon == 14.0
+    let micro = button_metrics(.IconMicro)
+    assert micro.w == 20.0 && micro.h == 20.0 && micro.icon == 12.0 && micro.radius == 4.0
+    let default = button_metrics(.Default)
+    assert default.w == 0.0 && default.h == 32.0 && default.pad_x == 11.0 && default.font.size_pt == 14.0
+    let text_sm = button_metrics(.Sm)
+    assert text_sm.h == 28.0 && text_sm.pad_x == 9.0 && text_sm.gap == 6.0
+    let text_xs = button_metrics(.Xs)
+    assert text_xs.h == 24.0 && text_xs.pad_x == 7.0 && text_xs.gap == 6.0 && text_xs.icon == 14.0 && text_xs.font.size_pt == 12.0
+    let text_micro = button_metrics(.Micro)
+    assert text_micro.h == 20.0 && text_micro.pad_x == 5.0 && text_micro.radius == 4.0 && text_micro.font.size_pt == 11.0
+    // Each label has the weight 500.
+    assert default.font.face == ui.FACE_MEDIUM && text_xs.font.face == ui.FACE_MEDIUM && text_micro.font.face == ui.FACE_MEDIUM
+}
+
+test "each button variant has the fills and the inks of section 3.1" {
+    let p = Palette.dark()
+    let clear = ui.Color.clear()
+    let ghost = button_ink(p, .Ghost, p.bg, false)
+    assert ghost.bg == clear && ghost.hover_bg == p.accent && ghost.text == p.fg && ghost.icon == p.muted
+    let muted = button_ink(p, .GhostMuted, p.bg, false)
+    assert muted.text == p.muted && muted.hover_text == p.fg && muted.hover_icon == p.fg
+    let primary = button_ink(p, .Primary, p.bg, false)
+    assert primary.bg == p.primary && primary.text == p.on_primary && primary.shadow == SHADOW_CONTROL
+    assert hex_text(primary.hover_bg) == "#2f60d9"
+    let outline = button_ink(p, .Outline, p.bg, false)
+    assert hex_text(outline.bg) == "#090909" && outline.border == p.input && outline.shadow == SHADOW_XS
+    let light_outline = button_ink(Palette.light(), .Outline, Palette.light().bg, false)
+    assert light_outline.bg == Palette.light().popover
+    // On the star field: white inks, and a white fill at 10% under the pointer.
+    let media = button_ink(p, .MediaNavigation, p.stage.mid, false)
+    assert media.bg == clear && media.hover_bg.a == 0.1 && hex_text(media.hover_icon) == "#ffffff"
+    // In the sidebar the hover fill is the sidebar accent.
+    let side = button_ink(p, .Ghost, p.side.bg, true)
+    assert side.hover_bg == p.side.accent && side.text == p.side.fg && side.icon == p.side.muted
+    // A disabled button has the opacity 64% and no hover fill.
+    let off = button_style(ghost, button_metrics(.IconSm), true)
+    assert off.opacity == DISABLED_OPACITY && off.hover_bg is .None
+    let on = button_style(ghost, button_metrics(.IconSm), false)
+    assert on.opacity == 1.0 && on.hover_bg == .Some(p.accent) && on.radius == 8.0
+    assert button_style(outline, button_metrics(.Sm), false).border_w == 1.0
+}
+
+test "a toggle has the accent fill while it is on, and a muted icon while it is off" {
+    let p = Palette.dark()
+    let off = ToggleState {}
+    let on = ToggleState { on: true }
+    assert TOGGLE == 28.0
+    assert toggle_style(p, p.bg, on).bg == .Some(p.accent)
+    assert toggle_style(p, p.bg, off).bg is .None
+    assert toggle_style(p, p.bg, off).hover_bg == .Some(p.accent)
+    assert toggle_style(p, p.bg, ToggleState { disabled: true }).hover_bg is .None
+    assert toggle_icon(p, p.bg, on) != toggle_icon(p, p.bg, off)
+    assert toggle_icon(p, p.bg, ToggleState { hot: true }) == toggle_icon(p, p.bg, on)
+    assert toggle_icon(p, p.bg, ToggleState { on: true, disabled: true }) == toggle_icon(p, p.bg, off)
+}
+
+test "a project has the monogram letters and the color of T3 Code" {
+    // The first letter and the last letter of one word.
+    assert monogram_letters("suture") == "SE"
+    assert monogram_letters("inkwell") == "IL"
+    // The first letters of the first word and the last word.
+    assert monogram_letters("blood lang") == "BL"
+    assert monogram_letters("my-big_project") == "MP"
+    // A digit of the first word comes before the last letter.
+    assert monogram_letters("web3 app") == "W3"
+    assert monogram_letters("x") == "XX"
+    assert monogram_letters("  ") == "PR"
+    assert monogram_letters("/") == "PR"
+    assert monogram_letters("über uns") == "ÜU"
+    // The color is a hash of the name with no case, so it stays with the project.
+    assert monogram_hue("Suture") == monogram_hue("suture")
+    assert monogram_hue("") == monogram_hue("project")
+    assert monogram_hue("a") == 97 % 18
+    assert monogram_hue("ab") == ((97 % 18) * 31 + 98) % 18
+    for name in ["suture", "blood", "notes", "a much longer project name"] { assert monogram_hue(name) < 18 }
+}
+
+// The icon names of `docs/LOOK.md` section 5.1, each one time.
+priv const SPEC_ICONS: [str; 65] = [
+    "panel-left-close", "panel-left", "arrow-left", "arrow-right", "search", "x", "list-filter", "square-pen",
+    "chevron-down", "git-pull-request-arrow", "ellipsis", "folder-code", "circle-dashed", "circle-dot-dashed",
+    "laptop", "bot", "circle-dot", "pin", "git-branch", "alarm-clock", "circle", "shield", "user", "settings",
+    "chart-no-axes-column", "gift", "circle-arrow-up", "pencil", "square-menu", "panel-bottom", "panel-right",
+    "maximize-2", "minimize-2", "chevron-right", "copy", "check", "git-fork", "reply", "terminal", "hammer",
+    "wrench", "eye", "globe", "brain", "list-todo", "message-circle", "code-xml", "zap", "circle-alert",
+    "triangle-alert", "wrap-text", "paperclip", "mic", "corner-up-right", "list-plus", "play", "plus",
+    "chevron-left", "messages-square", "file-diff", "files", "square-terminal", "earth", "arrow-up-right", "square",
+]
+
+test "the window has each icon of the look specification, with its SVG text and its commands" {
+    assert ICON_NAMES.len() == ICON_COUNT
+    for name in SPEC_ICONS {
+        assert icon_span(name).1 > 0
+        assert icon_svg_body(name).starts_with("<")
+    }
+    for i in 0..ICON_COUNT {
+        let name = ICON_NAMES[i]
+        let (from, count) = icon_span(name)
+        assert count >= 6 && from + count <= ICON_OPS.len()
+        // The first command of an icon is a move.
+        assert ICON_OPS[from] == 0.0
+        assert !icon_svg_body(name).is_empty()
+        for j in 0..i { assert ICON_NAMES[j] != name }
+    }
+    assert icon_span("no-such-icon") == (0, 0)
+    assert icon_svg_body("no-such-icon").is_empty()
+    assert icon_svg("no-such-icon", ui.Color.from_rgb(0xffffff, 1.0), 2.0).is_empty()
+    // The file names that the source of T3 Code has under an older name.
+    assert icon_svg_body("code-xml").contains("m14.5 4-5 16")
+    assert icon_svg_body("earth").contains("circle")
+    assert icon_svg_body("square-terminal").contains("rect")
+    assert icon_svg_body("circle-arrow-up").contains("M12 16V8")
+}
+
+/// The commands `from..from + count` of `ICON_OPS` as the data of one SVG path.
+priv fn ops_path(from: u64, count: u64) -> str {
+    let d = ""
+    let i = from
+    while i < from + count {
+        let kind = ICON_OPS[i]
+        if kind == 0.0 {
+            d.push("M${ICON_OPS[i + 1]} ${ICON_OPS[i + 2]} ")
+            i += 3
+        } else if kind == 1.0 {
+            d.push("L${ICON_OPS[i + 1]} ${ICON_OPS[i + 2]} ")
+            i += 3
+        } else if kind == 2.0 {
+            d.push("C${ICON_OPS[i + 1]} ${ICON_OPS[i + 2]} ${ICON_OPS[i + 3]} ${ICON_OPS[i + 4]} ${ICON_OPS[i + 5]} ${ICON_OPS[i + 6]} ")
+            i += 7
+        } else {
+            d.push("Z ")
+            i += 1
+        }
+    }
+    d
+}
+
+test "the commands of each icon draw the same shape as its SVG text" {
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    let px: u64 = 48
+    for n in 0..ICON_COUNT {
+        let name = ICON_NAMES[n]
+        let (from, count) = icon_span(name)
+        let .Some(file) = svg_pixels(icon_svg(name, white, 2.0), px) else { assert false; return }
+        let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"${ops_path(from, count)}\"/></svg>"
+        let .Some(ops) = svg_pixels(doc, px) else { assert false; return }
+        assert file.w == px && ops.w == px && file.rgba.len() == ops.rgba.len()
+        let ink: u64 = 0
+        let off: u64 = 0
+        let worst: u64 = 0
+        for i in 0..px * px {
+            let a = file.rgba[i * 4 + 3].to_u64()
+            let b = ops.rgba[i * 4 + 3].to_u64()
+            let d = if a > b { a - b } else { b - a }
+            ink += a
+            off += d
+            worst = std.num.max(worst, d)
+        }
+        // The icon has ink, and the two forms differ by less than 1% of it and by no whole pixel.
+        if !(ink > 255 * 20 && off * 100 < ink && worst < 96) {
+            std.test.fail_msg("icon ${name}: ink ${ink}, difference ${off}, largest ${worst}")
+        }
+    }
+}
+
+test "each icon fits in one canvas at each size, also the old names" {
+    let st = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(0xffffff, 1.0), caps: ui.CAP_ROUND }
+    for n in 0..ICON_COUNT {
+        let (from, count) = icon_span(ICON_NAMES[n])
+        for size in [12.0f32, 14.0, 16.0, 28.0] {
+            let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size, size), 0u64)
+            paint_icon_ops(mut c, from, count, size / 24.0, st)
+            assert c.len() > 0 && c.len() <= ui.canvas.CTX_STROKES
+            if c.dropped() != 0 { std.test.fail_msg("icon ${ICON_NAMES[n]} at ${size} drops ${c.dropped()} strokes") }
+        }
+    }
+    // Each SF Symbol name of the draw files before the look packages has a lucide icon.
+    let old: [str; 26] = [
+        "xmark", "checkmark", "chevron.down", "chevron.right", "chevron.up", "arrow.up", "arrow.down",
+        "arrow.triangle.branch", "plus.forwardslash.minus", "doc.on.doc", "stop.circle", "pause.circle", "nosign",
+        "exclamationmark.triangle.fill", "exclamationmark.circle", "exclamationmark.shield.fill",
+        "arrow.turn.up.right", "text.badge.plus", "play.fill", "sun.max", "square.and.pencil",
+        "folder.badge.plus", "folder.fill", "trash", "sparkle", "cube",
+    ]
+    for name in old { assert icon_span(icon_alias(name)).1 > 0 }
+    for name in ["plus", "pencil", "terminal", "brain", "moon", "folder", "clock"] { assert icon_alias(name) == name }
+    assert icon_alias("no.such.symbol") == "no.such.symbol"
+    // Each part of a filled status mark has its commands.
+    for part in ["check", "alert", "help", "shield", "shield-alert", "user-body", "user-alert-body", "user-alert", "clock-hands", "clock-bells"] {
+        assert mark_span(part).1 > 0
+    }
+    assert mark_span("none") == (0, 0)
+}
+
+test "the provider marks have a picture for Claude and Codex, and none for an ACP agent" {
+    let p = Palette.dark()
+    let .Some(claude) = svg_pixels(mark_svg(.Claude, p.claude_mark), 32) else { assert false; return }
+    let .Some(codex) = svg_pixels(mark_svg(.Codex, p.codex_mark), 32) else { assert false; return }
+    assert claude.w == 32 && claude.h == 32 && codex.w == 32 && codex.rgba.len() == 32 * 32 * 4
+    // The Claude mark is in its own color, and the Codex mark is white on the dark ground.
+    let seen = false
+    for i in 0..32u64 * 32 {
+        if claude.rgba[i * 4 + 3] == 255u8 {
+            assert claude.rgba[i * 4] == 0xd9u8 && claude.rgba[i * 4 + 1] == 0x77u8 && claude.rgba[i * 4 + 2] == 0x57u8
+            seen = true
+        }
+        if codex.rgba[i * 4 + 3] == 255u8 { assert codex.rgba[i * 4] == 255u8 }
+    }
+    assert seen
+    // The middle of the Codex mark is a hole: the shape has the even-odd fill rule.
+    assert codex.rgba[(16 * 32 + 16) * 4 + 3] == 0u8
+    assert mark_svg(.Acp, p.fg).is_empty()
+    assert svg_pixels("", 32) is .None
+    assert mark_slot(.Claude, 14.0) != mark_slot(.Codex, 14.0)
+    assert mark_slot(.Claude, 14.0) != mark_slot(.Claude, 16.0)
+    assert svg_color(p.claude_mark) == "#d97757"
+}
+
+priv fn pixel(px: Pixels, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * px.w + x) * 4
+    (px.rgba[i], px.rgba[i + 1], px.rgba[i + 2], px.rgba[i + 3])
+}
+
+test "the cover and the mask of the star field follow the stops of the look specification" {
+    assert stage_cover(0.0) == 0.0 && stage_cover(0.28) == 0.0
+    assert stage_cover(0.40) == 0.10 && stage_cover(0.52) == 0.30 && stage_cover(0.64) == 0.58
+    assert stage_cover(0.75) == 0.82 && stage_cover(0.85) == 0.96 && stage_cover(0.93) == 1.0 && stage_cover(1.0) == 1.0
+    // Between two stops the alpha goes in a straight line.
+    assert (stage_cover(0.46) - 0.20).abs() < 0.0001
+    assert stage_mask(0.0) == 1.0 && stage_mask(0.55) == 1.0 && stage_mask(0.92) == 0.0 && stage_mask(1.0) == 0.0
+    assert (stage_mask(0.735) - 0.5).abs() < 0.0001
+}
+
+test "the star field has the sky, a star, the fade into the sidebar and a clear lower edge" {
+    for dark in [true, false] {
+        let p = palette(dark)
+        let px = stage_pixels(64.0, 2.0, p)
+        assert px.w == 128 && px.h == 160 && px.rgba.len() == 128 * 160 * 4
+        // The top is opaque sky: more blue than red, and dark.
+        let (r, g, b, a) = pixel(px, 2, 2)
+        assert a == 255u8 && b > r && b > g && b < 120u8
+        // The star at (14, 10) units is at the pixel (23, 16): it is lighter than the sky beside it.
+        let (sr, _sg, _sb, _sa) = pixel(px, 23, 16)
+        let (nr, _ng, _nb, _na) = pixel(px, 30, 16)
+        assert sr > nr + 40u8
+        // The mask is full to 55% of the height, and the last rows are clear.
+        let (_r1, _g1, _b1, a55) = pixel(px, 64, 87)
+        assert a55 == 255u8
+        let (_r2, _g2, _b2, a_low) = pixel(px, 64, 159)
+        assert a_low == 0u8
+        // Under 93% of the height the color is the sidebar ground.
+        let (gr, gg, gb, _ga) = pixel(px, 64, 152)
+        assert hex_text(ui.Color.srgb(gr, gg, gb, 1.0)) == hex_text(p.side.bg)
+    }
+}
+
+test "the same input gives the same star field, and a wider one has the same left part" {
+    let p = Palette.dark()
+    let a = stage_pixels(40.0, 1.0, p)
+    let b = stage_pixels(40.0, 1.0, p)
+    assert a.rgba == b.rgba
+    let wide = stage_pixels(60.0, 1.0, p)
+    assert wide.w == 60 && wide.h == 80
+    for y in [0u64, 20, 50, 79] {
+        for x in [0u64, 13, 39] { assert pixel(a, x, y) == pixel(wide, x, y) }
+    }
+    // The display scale gives more pixels for the same points.
+    assert stage_pixels(40.0, 2.0, p).w == 80
+    assert stage_pixels(0.0, 2.0, p).w == 1
+}
+
+test "the clouds are at the lower left of the art, and the send button shows the art with no fade" {
+    let p = Palette.dark()
+    // One pixel for one art unit, with no fade.
+    let art = stage_art(0.0, 1.0, 600, 96, p, false)
+    // Inside the first cloud the art is lighter than the sky at the same height past the clouds.
+    let (_r, _g, cloud_b, a) = pixel(art, 44, 80)
+    let (_r2, _g2, sky_b, _a2) = pixel(art, 400, 80)
+    assert a == 255u8 && cloud_b > sky_b + 30u8
+    // The glow is around (216, 18), and it comes again 640 units to the right.
+    let (_r3, _g3, glow_b, _a3) = pixel(art, 216, 18)
+    let (_r4, _g4, far_b, _a4) = pixel(art, 500, 18)
+    assert glow_b > far_b
+    let button = stage_button_pixels(32.0, 1.0, p)
+    assert button.w == 32 && button.h == 32
+    for i in 0..32u64 * 32 { assert button.rgba[i * 4 + 3] == 255u8 }
+}
+
+test "the star field picture is as wide as the sidebar needs, in steps" {
+    assert stage_picture_w(208.0) == 256.0
+    assert stage_picture_w(256.0) == 256.0
+    assert stage_picture_w(257.0) == 384.0
+    assert stage_picture_w(400.0) == 512.0
+    assert stage_picture_w(0.0) == 256.0
+}
+
+test "the thumb of a scroll bar has the share and the place of the view in the content" {
+    // No scroll is needed: no thumb.
+    assert thumb_place(400.0, 400.0, 0.0, 400.0) is .None
+    assert thumb_place(400.0, 300.0, 0.0, 400.0) is .None
+    assert thumb_place(0.0, 300.0, 0.0, 0.0) is .None
+    // The view is a quarter of the content: the thumb is a quarter of the track.
+    assert thumb_place(400.0, 1600.0, 0.0, 400.0) == .Some((0.0, 100.0))
+    assert thumb_place(400.0, 1600.0, 1200.0, 400.0) == .Some((300.0, 100.0))
+    assert thumb_place(400.0, 1600.0, 600.0, 400.0) == .Some((150.0, 100.0))
+    // An offset past the end stays at the end, and a long list keeps a thumb that the user can see.
+    assert thumb_place(400.0, 1600.0, 9000.0, 400.0) == .Some((300.0, 100.0))
+    let .Some((top, h)) = thumb_place(400.0, 400000.0, 0.0, 400.0) else { assert false; return }
+    assert top == 0.0 && h == SCROLLBAR_MIN_THUMB
+}
+
+priv fn look_frame(mut w: ui.Scene<Msg>, app: App) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+}
+
+/// Sends one input through the scene and gives each message that results to `on`.
+priv fn look_input(mut w: ui.Scene<Msg>, mut app: App, ev: ui.Input) needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    w.input_with(
+        mut app,
+        ev,
+        { s, mut v => { draw(s, mut v) } },
+        { mut s, move m, move c => {
+            s.inbox.push(move m)
+            move c
+        } },
+    )
+    let cmds = ui.Cmds.new<Msg>()
+    for m in move std.mem.take(mut app.inbox) {
+        on(mut app, m, mut cmds)
+    }
+    w.invalidate()
+    look_frame(mut w, app)
+}
+
+priv fn sheet_app(sheet: Sheet, dark: bool) -> App needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    start_app(Args { demo: true, sheet, light: !dark }, "", "", "")
+}
+
+test "each proof sheet draws in both appearances" {
+    provide { std.sys.Host, suture.agent.Native } {
+        for sheet in [Sheet.Icons, Sheet.Tokens, Sheet.Stage] {
+            for dark in [true, false] {
+                let app = sheet_app(sheet, dark)
+                let w = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+                look_frame(mut w, app)
+                assert w.rect_of(ui.key("root").child("sheet")) is .Some(_)
+                // A sheet takes the place of the app.
+                assert w.rect_of(ui.key("root").child("main")) is .None
+            }
+        }
+        assert parse_sheet("icons") == .Some(.Icons) && parse_sheet("tokens") == .Some(.Tokens)
+        assert parse_sheet("stage") == .Some(.Stage) && parse_sheet("none") is .None
+        assert parse_args(["--sheet", "icons"]).sheet == .Icons
+        assert parse_args(["--sheet", "all"]).error is .Some(_)
+    }
+}
+
+priv fn sheet_button(key: str) -> ui.Id {
+    ui.key("root").child("sheet").child("more").child("buttons").child(key)
+}
+
+test "the pointer on a button gives its tooltip the place of the button, and a leave takes it away" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = sheet_app(.Icons, true)
+        let w = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+        w.prefer(.Instant)
+        look_frame(mut w, app)
+        let .Some(at) = w.rect_of(sheet_button("ghost")) else { assert false; return }
+        assert at.w == 32.0 && at.h == 32.0
+        look_input(mut w, mut app, .Move { x: at.x + 16.0, y: at.y + 16.0 })
+        let .Some(tip) = app.tip else { assert false; return }
+        assert tip.text == "New thread" && tip.keys == "⌘N" && !tip.below && !tip.shown
+        assert tip.anchor == Anchor { x: at.x, y: at.y, w: 32.0, h: 32.0 }
+        // The tooltip waits. A second move on the button sends nothing new.
+        assert app.tip_shown() is .None
+        let n = app.tips
+        look_input(mut w, mut app, .Move { x: at.x + 18.0, y: at.y + 14.0 })
+        assert app.tips == n
+        // Its timer shows it: a box above the button, with its middle over the middle of the button.
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, .TipDue { n }, mut cmds)
+        assert app.tip_shown() is .Some(_)
+        w.invalidate()
+        look_frame(mut w, app)
+        let .Some(box) = w.rect_of(ui.key("root").child("overlays").child("tip").child("frame").child("line").child("box")) else { assert false; return }
+        assert (box.y + box.h - (at.y - MENU_GAP)).abs() < 0.6
+        assert (box.x + box.w * 0.5 - (at.x + 16.0)).abs() < 2.0
+        // The layer takes no room from the window.
+        let .Some(layer) = w.rect_of(ui.key("root").child("overlays")) else { assert false; return }
+        assert layer.w == 0.0
+        // The pointer leaves the button.
+        look_input(mut w, mut app, .Move { x: 4.0, y: 4.0 })
+        assert app.tip is .None
+        assert w.rect_of(ui.key("root").child("overlays")) is .None
+        // A control with no function has the tooltip "Not in Suture".
+        let .Some(inert) = w.rect_of(sheet_button("inert")) else { assert false; return }
+        look_input(mut w, mut app, .Move { x: inert.x + 16.0, y: inert.y + 16.0 })
+        let .Some(not) = app.tip else { assert false; return }
+        assert not.text == NOT_IN_SUTURE
+    }
+}
+
+test "a press on a menu button opens its menu under the button, and a click outside closes it" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = sheet_app(.Icons, true)
+        let w = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+        w.prefer(.Instant)
+        look_frame(mut w, app)
+        let .Some(at) = w.rect_of(sheet_button("menu")) else { assert false; return }
+        look_input(mut w, mut app, .Move { x: at.x + 16.0, y: at.y + 16.0 })
+        look_input(mut w, mut app, .Down { x: at.x + 16.0, y: at.y + 16.0 })
+        look_input(mut w, mut app, .Up { x: at.x + 16.0, y: at.y + 16.0 })
+        assert app.menu_is(.Filter)
+        assert app.menu_anchor() == Anchor { x: at.x, y: at.y, w: 32.0, h: 32.0 }
+        // The press took the tooltip away.
+        assert app.tip is .None
+        let surface = ui.key("root").child("overlays").child("menu").child("frame").child("line").child("surface")
+        let .Some(menu) = w.rect_of(surface) else { assert false; return }
+        // The surface is `MENU_GAP` under the button, with the same left edge, and at least 160 wide.
+        assert (menu.y - (at.y + at.h + MENU_GAP)).abs() < 0.6
+        assert (menu.x - at.x).abs() < 0.6
+        assert menu.w >= MENU_MIN_W
+        // The item of the filter menu asks for the folder picker, and the menu closes.
+        let .Some(item) = w.rect_of(surface.child("open")) else { assert false; return }
+        assert item.h >= MENU_ITEM_H
+        look_input(mut w, mut app, .Move { x: item.x + 20.0, y: item.y + 10.0 })
+        look_input(mut w, mut app, .Down { x: item.x + 20.0, y: item.y + 10.0 })
+        look_input(mut w, mut app, .Up { x: item.x + 20.0, y: item.y + 10.0 })
+        assert app.pick_request
+        assert app.menu is .None
+        assert w.rect_of(surface) is .None
+        // Open again: a click on the rest of the window closes the menu and does nothing else.
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, .OpenMenu { menu: .Filter, anchor: Anchor { x: 300.0, y: 300.0, w: 28.0, h: 28.0 } }, mut cmds)
+        w.invalidate()
+        look_frame(mut w, app)
+        assert w.rect_of(surface) is .Some(_)
+        look_input(mut w, mut app, .Down { x: 20.0, y: 700.0 })
+        look_input(mut w, mut app, .Up { x: 20.0, y: 700.0 })
+        assert app.menu is .None
+        // Escape closes it too.
+        on(mut app, .OpenMenu { menu: .Filter, anchor: Anchor { x: 300.0, y: 300.0, w: 28.0, h: 28.0 } }, mut cmds)
+        w.invalidate()
+        look_frame(mut w, app)
+        look_input(mut w, mut app, .Key { key: .Escape, mods: ui.Mods {} })
+        assert app.menu is .None
+    }
+}
+
+test "the agent menu opens above its button with the right edges in line" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { demo: true }, "", "", "")
+        let cmds = ui.Cmds.new<Msg>()
+        let anchor = Anchor { x: 700.0, y: 700.0, w: 120.0, h: 28.0 }
+        on(mut app, .OpenMenu { menu: .Agent, anchor }, mut cmds)
+        let w = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+        look_frame(mut w, app)
+        let surface = ui.key("root").child("overlays").child("menu").child("frame").child("line").child("surface")
+        let .Some(menu) = w.rect_of(surface) else { assert false; return }
+        assert (menu.y + menu.h - (anchor.y - MENU_GAP)).abs() < 0.6
+        assert (menu.x + menu.w - (anchor.x + anchor.w)).abs() < 0.6
+        // The demo has Claude and Codex, and a click on Codex picks it for the thread.
+        assert w.rect_of(surface.child("choice").index(1).child("item")) is .Some(_)
+        assert menu_place(.Agent).above && menu_place(.Agent).align_end
+        assert !menu_place(.Filter).above && !menu_place(.Thread { id: 1 }).align_end
+        // The app behind the menu still draws.
+        assert w.rect_of(ui.key("root").child("main")) is .Some(_)
+    }
+}
+
+test "the star field box is as wide as the sidebar, and a mark box has its size" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = sheet_app(.Stage, true)
+        let w = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+        look_frame(mut w, app)
+        // Before the loop made the pictures, each field is an empty box of its width.
+        let .Some(field) = w.rect_of(ui.key("root").child("sheet").child("look").index(1).child("fields").child("field").index(2)) else { assert false; return }
+        assert field.w == 400.0 && field.h == STAGE_H + 60.0
+        assert app.art.find(SLOT_STAGE) is .None
+        assert stage_sheet_slot(0, true) != stage_sheet_slot(0, false)
+        assert stage_sheet_slot(0, true) != stage_sheet_slot(1, true)
+    }
+}

@@ -27,6 +27,84 @@ pub enum DragStep {
     End
 }
 
+/// One step of the drag of the strip that changes the width of the sidebar. `dx` is the
+/// distance of the pointer from the place where the drag started.
+@derive(Copy, Eq, Show)
+pub enum SideDrag {
+    Start
+    Move { dx: f32 }
+    End
+}
+
+/// A rectangle of the window in points: the place of the control that a tooltip or a menu
+/// belongs to. `anchor_of` makes it from the rectangle of an input event.
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// The place of a control from the rectangle that `ui` gives with an input event.
+pub fn anchor_of(r: ui.Rect) -> Anchor { Anchor { x: r.x, y: r.y, w: r.w, h: r.h } }
+
+/// The tooltip of the control under the pointer.
+@derive(Eq, Show)
+pub struct Tip {
+    /// A number for the control, from `tip_key`. Two controls never have the same one.
+    pub id: u64
+    pub text: str
+    /// The key of the command, for example "⌘N". Empty when the command has no key.
+    pub keys: str = ""
+    pub anchor: Anchor
+    /// True when the tooltip goes under its control, false when it goes above.
+    pub below: bool = false
+    /// False while the pointer rests on the control and the tooltip waits to show.
+    pub shown: bool = false
+    /// The number of this hover among all. The timer of the tooltip carries it.
+    pub n: u64 = 0
+}
+
+/// A menu or a popover of the window. One is open at a time.
+@derive(Eq, Show)
+pub enum Menu {
+    /// The agent choices of the composer.
+    Agent
+    /// The menu of the filter button in the search row. It holds "Open folder".
+    Filter
+    /// The menu of a project folder in the sidebar.
+    Group { cwd: str }
+    /// The menu of a thread row.
+    Thread { id: u64 }
+    /// The "more" menu of the right panel.
+    Panel
+    /// A menu that a draw file names itself.
+    Named { name: str }
+}
+
+/// The open menu and the place of the control that opened it.
+@derive(Eq, Show)
+pub struct MenuOpen {
+    pub menu: Menu
+    pub anchor: Anchor
+}
+
+/// A tab of the right panel: a kind of content that Suture has.
+@derive(Copy, Eq, Show)
+pub enum PanelTab { Changes, Terminal }
+
+/// A section of the sidebar with a header that opens and closes it.
+@derive(Copy, Eq, Show)
+pub enum Section { Working, Settled }
+
+/// Names one turn: the reply at index `msg` of the thread with the id `thread`.
+@derive(Copy, Eq, Show)
+pub struct TurnKey {
+    pub thread: u64
+    pub msg: u64
+}
+
 /// Everything the user, a timer or an agent can do to the app.
 @derive(Eq, Show)
 pub enum Msg {
@@ -110,8 +188,9 @@ pub enum Msg {
     ChangesPoll
     /// An event of the diff view in the tool card `key`.
     CardView { key: CardKey, ev: DiffEv }
-    /// The window has a new size, in points.
-    Resized { w: f32, h: f32 }
+    /// The window has a new size, in points. `scale` is its display scale: device pixels for
+    /// one point. Zero keeps the scale that the app has.
+    Resized { w: f32, h: f32, scale: f32 = 0.0 }
     ToggleTheme
     /// Goes back to the newest message and follows the stream again.
     JumpToBottom
@@ -139,6 +218,45 @@ pub enum Msg {
     TermExited { thread: u64, code: Option<u32>, signal: Option<u32> }
     /// Starts a new shell for the selected thread.
     TermRestart
+    /// Opens or closes the sidebar (Cmd+B, and the toggle in the sidebar header).
+    ToggleSidebar
+    /// A drag of the strip on the right edge of the sidebar.
+    SidebarDrag { step: SideDrag }
+    /// The pointer came over the strip on the right edge of the sidebar, or left it.
+    SidebarEdge { over: bool }
+    /// The text of the search field of the sidebar changed.
+    Search { text: str }
+    /// Empties the search field.
+    SearchClear
+    /// Goes to the thread that was open before this one (Cmd+[).
+    Back
+    /// Goes forward again after `Back` (Cmd+]).
+    Forward
+    /// Shows the work of a turn that is folded, or folds it again.
+    ToggleTurn { key: TurnKey }
+    /// Opens or closes a section of the sidebar.
+    ToggleSection { section: Section }
+    /// The pointer came over a control that has a tooltip. `tip` makes this message.
+    TipHover { id: u64, text: str, keys: str = "", anchor: Anchor, below: bool = false }
+    /// The pointer left the control with this tooltip.
+    TipLeave { id: u64 }
+    /// The timer of hover number `n` ended: its tooltip shows.
+    TipDue { n: u64 }
+    /// Opens a menu at the control with the place `anchor`. A second one for the open menu
+    /// closes it.
+    OpenMenu { menu: Menu, anchor: Anchor }
+    /// Closes the open menu. Each message of a click on a menu item also closes it.
+    CloseMenu
+    /// Shows this tab in the right panel, and opens the panel when it is closed.
+    PanelTab { tab: PanelTab }
+    /// Lets the right panel cover the chat column, or gives the chat column back.
+    TogglePanelMax
+    /// Takes away the banner of the failed turn of this thread.
+    DismissError { thread: u64 }
+    /// The timer of message copy number `n` ended. The check mark of that copy goes away.
+    MsgCopyDone { n: u64 }
+    /// One second passed while a turn runs. The loop set `App.now_ms`, and the times draw again.
+    ClockTick
     /// Closes the window and ends the app.
     Quit
 }
@@ -236,6 +354,57 @@ pub struct App {
     pub queue_edit: Option<QueueEdit> = .None
     /// True when a long queue shows all its rows.
     pub queue_all: bool = false
+    /// Width of the sidebar in points, as the user set it. `App.side_w` gives the width in use.
+    pub sidebar_w: f32 = SIDEBAR_W
+    /// True when the sidebar is closed.
+    pub sidebar_closed: bool = false
+    /// The width that the sidebar had when the drag of its strip started.
+    pub sidebar_drag_from: f32 = SIDEBAR_W
+    pub sidebar_dragging: bool = false
+    /// True while the pointer is over the strip on the right edge of the sidebar.
+    pub sidebar_edge: bool = false
+    /// The text of the search field of the sidebar. A row shows when `App.search_hit` is true.
+    pub search: str = ""
+    /// The ids of the threads that the user opened, oldest first, and the place in that list
+    /// of the thread that is open now. `Back` and `Forward` move the place.
+    pub history: Vec<u64> = []
+    pub history_at: u64 = 0
+    /// The turns whose work shows though the turn ended. The work of each other ended turn
+    /// is folded into its "Worked for" row. `App.turn_folded` gives the state of a turn.
+    pub open_turns: Vec<TurnKey> = []
+    /// The sections of the sidebar that are closed.
+    pub closed_sections: Vec<Section> = []
+    /// The tooltip of the control under the pointer.
+    pub tip: Option<Tip> = .None
+    /// Counts the hovers of controls with a tooltip.
+    pub tips: u64 = 0
+    /// The open menu.
+    pub menu: Option<MenuOpen> = .None
+    /// The tab that the right panel shows.
+    pub panel_tab: PanelTab = .Changes
+    /// True when the right panel covers the chat column because the user asked for it.
+    pub panel_max: bool = false
+    /// The failed turns whose banner the user took away: the thread and the number of
+    /// messages that it had then. A later failure of the thread shows its banner again.
+    pub dismissed: Vec<TurnKey> = []
+    /// The message whose copy button shows the check mark.
+    pub msg_copied: Option<TurnKey> = .None
+    /// Counts the copies of messages.
+    pub msg_copies: u64 = 0
+    /// The time now, in milliseconds since 1970-01-01 00:00 UTC. The loop sets it before
+    /// each turn, because `on` reads no clock. Zero in a run with no clock: the threads then
+    /// get no times.
+    pub now_ms: i64 = 0
+    /// The local time zone, in seconds east of UTC, for the times that the window shows.
+    pub zone_s: i64 = 0
+    /// True in a demo run: the loop then leaves `now_ms` as it is.
+    pub clock_fixed: bool = false
+    /// The proof sheet that the window shows in place of the app (`--sheet`).
+    pub sheet: Sheet = .None
+    /// The pictures that the window holds: the star field and the provider marks.
+    pub art: Art = Art {}
+    /// The display scale of the window: device pixels for one point.
+    pub scale: f32 = 2.0
 }
 
 /// Adds an empty thread in `app.cwd` and selects it. Saves nothing.
@@ -390,7 +559,15 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     // not make keep the question open.
     let passive = msg is .DeleteThread { .. } | .Tick | .AgentWake { .. } | .Resized { .. } | .ComposerFocus { .. } | .ChangesView { .. } | .CardView { .. }
         | .CopyDone { .. } | .Term { .. } | .TermWake | .TermEdge { .. } | .TermExited { .. } | .StopCheck { .. } | .NoticeDone { .. } | .ComposerMods { .. } | .ChangesPoll
-    if !passive { app.confirm_delete = .None }
+        | .TipHover { .. } | .TipLeave { .. } | .TipDue { .. } | .SidebarEdge { .. } | .MsgCopyDone { .. } | .ClockTick
+    let had_menu = app.menu is .Some(_)
+    if !passive {
+        app.confirm_delete = .None
+        // A click or a key takes the tooltip away. A click in a menu also closes the menu:
+        // each of its items sends its own message.
+        app.tip = .None
+        if !(msg is .OpenMenu { .. }) { app.menu = .None }
+    }
     match move msg {
         .NewThread => {
             app.open_thread(app.cwd.clone())
@@ -432,6 +609,9 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if thread_index(app.threads, thread) is .Some(i) {
                 if index < app.threads[i].messages.len() {
                     app.copy_request = .Some(message_text(app.threads[i].messages[index]))
+                    app.msg_copied = .Some(TurnKey { thread, msg: index })
+                    app.msg_copies += 1
+                    cmds.after(std.time.millis(COPIED_MS), Msg.MsgCopyDone { n: app.msg_copies })
                 }
             }
         }
@@ -448,7 +628,9 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Escape => {
             // T3 Code: `thread.stop` on Escape when the composer is empty.
-            if app.queue_edit is .Some(_) {
+            if had_menu {
+                // The key closed the open menu, and does no more.
+            } else if app.queue_edit is .Some(_) {
                 app.end_queue_edit()
             } else if app.busy() && app.composer.is_blank() {
                 let _ = app.act(.Stop, mut cmds)
@@ -565,6 +747,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             } else {
                 app.changes.cancel()
                 app.changes.clear()
+                app.panel_max = false
             }
             app.rev += 1
         }
@@ -586,8 +769,10 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
             return
         }
-        .Resized { w, h } => {
-            if w == app.win_w && h == app.win_h { return }
+        .Resized { w, h, scale } => {
+            let scaled = scale > 0.0 && scale != app.scale
+            if scaled { app.scale = scale }
+            if w == app.win_w && h == app.win_h && !scaled { return }
             app.win_w = w
             app.win_h = h
             app.changes.resize(app.changes_size())
@@ -656,8 +841,119 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .TermExited { thread, code, signal } => app.term_exited(thread, code, signal)
         .TermRestart => app.restart_terminal(mut cmds)
+        .ToggleSidebar => {
+            app.sidebar_closed = !app.sidebar_closed
+            app.sidebar_dragging = false
+            app.changes.resize(app.changes_size())
+            app.save_settings()
+            app.rev += 1
+        }
+        .SidebarDrag { step } => {
+            match step {
+                .Start => {
+                    // A drag of the strip of a closed sidebar starts at no width.
+                    app.sidebar_drag_from = app.side_w()
+                    app.sidebar_dragging = true
+                }
+                .Move { dx } => {
+                    if !app.sidebar_dragging { return }
+                    let want = app.sidebar_drag_from + dx
+                    app.sidebar_closed = sidebar_closes(want)
+                    if !app.sidebar_closed { app.sidebar_w = sidebar_width(want, app.win_w) }
+                    app.changes.resize(app.changes_size())
+                    app.rev += 1
+                }
+                .End => {
+                    app.sidebar_dragging = false
+                    app.save_settings()
+                    cmds.focus(composer_id())
+                }
+            }
+        }
+        .SidebarEdge { over } => {
+            app.sidebar_edge = over
+            return
+        }
+        .Search { text } => {
+            app.search = text
+            return
+        }
+        .SearchClear => {
+            app.search = ""
+            return
+        }
+        .Back => app.go_history(false)
+        .Forward => app.go_history(true)
+        .ToggleTurn { key } => {
+            toggle(mut app.open_turns, key)
+            app.rev += 1
+        }
+        .ToggleSection { section } => {
+            toggle(mut app.closed_sections, section)
+            return
+        }
+        .TipHover { id, text, keys, anchor, below } => {
+            // An open menu covers the controls, so no tooltip shows beside it.
+            if app.menu is .Some(_) { return }
+            if app.tip is .Some(old) {
+                if old.id == id {
+                    // The same control: the pointer moved on it.
+                    return
+                }
+            }
+            // The tooltip of the next control shows at once when one shows already.
+            let warm = if app.tip is .Some(old) { old.shown } else { false }
+            app.tips += 1
+            app.tip = .Some(Tip { id, text, keys, anchor, below, shown: warm, n: app.tips })
+            if !warm { cmds.after(std.time.millis(TOOLTIP_DELAY_MS), Msg.TipDue { n: app.tips }) }
+            return
+        }
+        .TipLeave { id } => {
+            if app.tip is .Some(old) {
+                if old.id == id { app.tip = .None }
+            }
+            return
+        }
+        .TipDue { n } => {
+            if std.mem.take(mut app.tip) is .Some(due) {
+                let shown = due.shown || due.n == n
+                app.tip = .Some(Tip { shown, ..due })
+            }
+            return
+        }
+        .OpenMenu { menu, anchor } => {
+            let same = if app.menu is .Some(open) { open.menu == menu } else { false }
+            app.menu = if same { .None } else { .Some(MenuOpen { menu, anchor }) }
+            return
+        }
+        .CloseMenu => return
+        .PanelTab { tab } => {
+            app.panel_tab = tab
+            if !app.changes.open {
+                app.changes.open = true
+                app.load_changes()
+            }
+            app.rev += 1
+        }
+        .TogglePanelMax => {
+            if app.changes.open { app.panel_max = !app.panel_max }
+            app.rev += 1
+        }
+        .DismissError { thread } => {
+            if thread_index(app.threads, thread) is .Some(i) {
+                let key = TurnKey { thread, msg: app.threads[i].messages.len() }
+                if !app.dismissed.contains(key) { app.dismissed.push(key) }
+                app.rev += 1
+            }
+        }
+        .MsgCopyDone { n } => {
+            if n == app.msg_copies { app.msg_copied = .None }
+            return
+        }
+        .ClockTick => return
         .Quit => cmds.quit()
     }
+    app.track_visit()
     app.look_at_folder()
     app.sync_cards()
     app.sync_docs()
@@ -668,6 +964,210 @@ priv fn App.answer(mut app: App, allow: bool, mut cmds: ui.Cmds<Msg>) needs { su
     if !app.has_thread() { return }
     let request_id = if app.threads[app.selected].approval is .Some(approval) { approval.request_id.clone() } else { return }
     let _ = app.act(.AnswerApproval { request_id, allow }, mut cmds)
+}
+
+/// The width of the sidebar for a wanted width `want` in a window that is `win_w` points
+/// wide: at least `SIDEBAR_MIN_W`, and at most what leaves `SIDEBAR_REST_MIN_W` for the rest
+/// of the window. T3 Code: `threadSidebarWidth.ts`.
+pub fn sidebar_width(want: f32, win_w: f32) -> f32 {
+    let most = std.num.max(SIDEBAR_MIN_W, win_w - SIDEBAR_REST_MIN_W)
+    if !std.f32.is_finite(want) { return std.num.min(SIDEBAR_W, most) }
+    std.num.clamp(want, SIDEBAR_MIN_W, most)
+}
+
+/// True when a drag to the width `want` closes the sidebar: under a quarter of the minimum.
+pub fn sidebar_closes(want: f32) -> bool { want < SIDEBAR_MIN_W * SIDEBAR_CLOSE_SHARE }
+
+/// The width that the sidebar takes from the window now: zero when it is closed. Each
+/// draw file that needs the room beside the sidebar reads this, not `SIDEBAR_W`.
+pub fn App.side_w(app: App) -> f32 {
+    if app.sidebar_closed { return 0.0 }
+    sidebar_width(app.sidebar_w, app.win_w)
+}
+
+/// The window width that gives `changes_w` and `changes_cover` the room beside the sidebar
+/// as it is now. The two functions count with a sidebar of `SIDEBAR_W`.
+pub fn App.layout_w(app: App) -> f32 { app.win_w + SIDEBAR_W - app.side_w() }
+
+/// True when the title of `thread` has the search text. An empty search has each thread.
+/// The match does not look at the case of letters.
+pub fn App.search_hit(app: App, thread: suture.model.Thread) -> bool {
+    let want = app.search.trim().lower()
+    if want.is_empty() { return true }
+    thread.title.lower().contains(want)
+}
+
+/// True when the app can go back, and when it can go forward.
+pub fn App.can_back(app: App) -> bool { app.history_at > 0 && app.history.len() > 0 }
+pub fn App.can_forward(app: App) -> bool { app.history_at + 1 < app.history.len() }
+
+/// Keeps the list of visited threads right after a message: it drops the threads that are
+/// gone, and it adds the selected thread when the user opened it in another way than with
+/// `Back` or `Forward`. A new visit takes away what `Forward` could reach.
+pub fn App.track_visit(mut app: App) {
+    if !app.has_thread() { return }
+    let id = app.threads[app.selected].id
+    let gone = false
+    for h in app.history {
+        if thread_index(app.threads, h) is .None { gone = true }
+    }
+    if gone {
+        let kept: Vec<u64> = []
+        let at: u64 = 0
+        for i in 0..app.history.len() {
+            if thread_index(app.threads, app.history[i]) is .None { continue }
+            // Two visits of one thread with a deleted thread between them are one visit.
+            if kept.len() > 0 && kept[kept.len() - 1] == app.history[i] { continue }
+            kept.push(app.history[i])
+            if i <= app.history_at { at = kept.len() - 1 }
+        }
+        app.history = kept
+        app.history_at = at
+    }
+    if app.history.len() > 0 && app.history_at < app.history.len() && app.history[app.history_at] == id { return }
+    if app.history.len() > 0 { app.history.truncate(app.history_at + 1) }
+    app.history.push(id)
+    if app.history.len() > HISTORY_MAX { drop_at(mut app.history, 0) }
+    app.history_at = app.history.len() - 1
+}
+
+/// The most threads that the list of visited threads keeps.
+pub const HISTORY_MAX: u64 = 100
+
+/// Goes one place back or forward in the list of visited threads.
+priv fn App.go_history(mut app: App, forward: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if forward && !app.can_forward() { return }
+    if !forward && !app.can_back() { return }
+    let at = if forward { app.history_at + 1 } else { app.history_at - 1 }
+    let .Some(index) = thread_index(app.threads, app.history[at]) else { return }
+    app.history_at = at
+    app.select(index)
+}
+
+/// True when the work of the turn of the reply at index `m` of the thread at `i` is folded
+/// into its "Worked for" row. The turn that runs now always shows its work. An ended turn
+/// is folded until the user opens it (`Msg.ToggleTurn`).
+pub fn App.turn_folded(app: App, i: u64, m: u64) -> bool {
+    if i >= app.threads.len() { return false }
+    let t = app.threads[i]
+    if m + 1 == t.messages.len() && t.turn.has_driver() { return false }
+    !app.open_turns.contains(TurnKey { thread: t.id, msg: m })
+}
+
+/// True when the sidebar shows the rows of `section`.
+pub fn App.section_open(app: App, section: Section) -> bool { !app.closed_sections.contains(section) }
+
+/// The indexes of the threads of the "Working" section: each thread with a turn in progress.
+pub fn App.working(app: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..app.threads.len() {
+        if app.threads[i].turn.has_driver() { out.push(i) }
+    }
+    out
+}
+
+/// True when a thread has a turn in progress, so the times in the window must count.
+pub fn App.any_busy(app: App) -> bool {
+    for t in app.threads {
+        if t.turn.has_driver() { return true }
+    }
+    false
+}
+
+/// True when the banner of the failed turn of the thread at `i` shows: the thread failed,
+/// and the user did not take the banner of this failure away.
+pub fn App.error_shown(app: App, i: u64) -> bool {
+    if i >= app.threads.len() { return false }
+    let t = app.threads[i]
+    if t.status != .Failed { return false }
+    !app.dismissed.contains(TurnKey { thread: t.id, msg: t.messages.len() })
+}
+
+/// True when the copy button of the message at index `m` of the thread `thread` shows its
+/// check mark.
+pub fn App.msg_is_copied(app: App, thread: u64, m: u64) -> bool {
+    app.msg_copied == .Some(TurnKey { thread, msg: m })
+}
+
+/// The tooltip that shows now.
+pub fn App.tip_shown(app: App) -> Option<Tip> {
+    let .Some(tip) = app.tip else { return .None }
+    if !tip.shown { return .None }
+    .Some(Tip { id: tip.id, text: tip.text.clone(), keys: tip.keys.clone(), anchor: tip.anchor, below: tip.below, shown: true, n: tip.n })
+}
+
+/// True when `menu` is the open menu.
+pub fn App.menu_is(app: App, menu: Menu) -> bool {
+    if app.menu is .Some(open) { return open.menu == menu }
+    false
+}
+
+/// The place of the control that opened the open menu.
+pub fn App.menu_anchor(app: App) -> Anchor {
+    if app.menu is .Some(open) { return open.anchor }
+    Anchor {}
+}
+
+/// A span of time in the short form of the sidebar: "now", "10m", "4h", "1d", "3w". The
+/// span is from `then` to `now`, both in milliseconds. Empty when a time is not known.
+pub fn ago_text(now: i64, then: i64) -> str {
+    if now <= 0 || then <= 0 { return "" }
+    let s = std.num.max(now - then, 0) / 1000
+    if s < 60 { return "now" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 { return "${s / 3600}h" }
+    if s < 86400 * 7 { return "${s / 86400}d" }
+    "${s / (86400 * 7)}w"
+}
+
+/// A length of time in the form of the timeline: "17s", "4m 5s", "1h 6m 35s".
+pub fn duration_text(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m ${s % 60}s" }
+    "${s / 3600}h ${(s % 3600) / 60}m ${s % 60}s"
+}
+
+/// A time of day in the form of the timeline, for example "12:55 pm". `at` is in
+/// milliseconds since 1970-01-01 00:00 UTC, and `zone_s` is the time zone in seconds east
+/// of UTC. Empty when the time is not known.
+pub fn clock_text(at: i64, zone_s: i64) -> str {
+    if at <= 0 { return "" }
+    let day: i64 = 86400
+    let local = ((at / 1000 + zone_s) % day + day) % day
+    let hour = local / 3600
+    let minute = (local % 3600) / 60
+    let shown = if hour % 12 == 0 { 12i64 } else { hour % 12 }
+    let pad = if minute < 10 { "0" } else { "" }
+    "${shown}:${pad}${minute} ${if hour < 12 { "am" } else { "pm" }}"
+}
+
+/// The lines that a diff adds and removes, over all its files.
+pub fn diff_counts(files: Vec<suture.gitx.DiffFile>) -> (u64, u64) {
+    let added: u64 = 0
+    let removed: u64 = 0
+    for f in files {
+        for h in f.hunks {
+            for line in h.lines {
+                if line.kind == .Added { added += 1 }
+                if line.kind == .Deleted { removed += 1 }
+            }
+        }
+    }
+    (added, removed)
+}
+
+/// Records the size of the diff of the thread with the id `thread`. The Changes panel
+/// calls it for each diff that it reads. The next save of the thread keeps the counts.
+pub fn App.note_diff(mut app: App, thread: u64, added: u64, removed: u64) {
+    if thread_index(app.threads, thread) is .Some(i) { app.threads[i].set_diff_counts(added, removed) }
+}
+
+/// A count of lines in the short form of a diff count: "742", "1.2k", "15k".
+pub fn count_text(n: u64) -> str {
+    if n < 1000 { return "${n}" }
+    if n < 10000 { return "${n / 1000}.${(n % 1000) / 100}k" }
+    "${n / 1000}k"
 }
 
 /// The text parts of a message, with an empty line between two parts.

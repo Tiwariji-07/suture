@@ -711,11 +711,15 @@ The send arrow and the stop square are not lucide icons. Their shapes are in sec
 
 The source imports some icons by an older name: `Code2Icon` is the file `code-xml`, `Globe2` is `earth`, `TerminalSquare` is `square-terminal`, `ArrowUpCircleIcon` is `circle-arrow-up`. Check each file name in the package, because the package is not in the reference checkout.
 
-### 5.2 How Suture draws icons now
+### 5.2 How Suture drew icons before package 1
+
+Package 1 replaced what this section says. Section 10.7 has the names of now.
 
 `app/window.blood:63-65` has one function, `icon`. It calls `v.system_symbol` with an SF Symbol name, a box size, a glyph size of 82% of the box and weight 1. `pkg/diffview/draw.blood:94-96, 164` does the same. The running mark is an arc on a canvas (`app/window.blood:68-76`). SF Symbols have other shapes and other stroke weights than lucide icons, so they cannot match.
 
 ### 5.3 What a builder must do
+
+Package 1 did these steps. It tested draw path A and draw path B on one screenshot at 12, 14 and 16 points at display scale 2. The two gave the same pixels to the eye, and it kept path B: an icon then takes each color with no picture for each color, it follows the display scale with no new upload, and `icon` needs no state. The commands of path B are in `app/icons.blood` beside the SVG text, and a test draws both forms of each icon and compares them.
 
 1. Put the lucide SVG source of each icon of section 5.1 in the repository, for example as text constants in a new file `app/icons.blood`. The source is the package `lucide-static` at version 0.564.0. Its license is ISC. Add the license text to a `NOTICE.md` file. The files are not in the reference checkout (see section 9).
 2. Each lucide file has a 24 unit box, no fill, stroke width 2, round caps and round joins. Change the stroke width to 1.75 at draw time. Tool row icons keep 2.
@@ -759,6 +763,8 @@ The source imports some icons by an older name: `Code2Icon` is the file `code-xm
 ### 6.1 Star field in Suture
 
 No one `ui` call draws the star field. Build it once as pixels, in a new file `app/stage.blood`:
+
+Package 1 did this. The picture is as wide as the sidebar needs, in steps of 128 points, and the box of `draw_stage` cuts it to the sidebar width. So a drag of the resize strip makes a new picture only at each step.
 
 1. Make an RGBA buffer of the sidebar width by 80 points, times the display scale.
 2. For each pixel, compute layers 1 to 4 of section 4.1 in code: the mirrored sky gradient, the glow ellipse, the star dots and sparkles, and the two clouds. For the clouds, fill the shapes into a second buffer and apply a Gaussian blur of 4 units (3.33 points).
@@ -875,3 +881,226 @@ New state that package 1 adds: sidebar width and collapsed flag, search query, t
 | the pixel scale of the T3 Code screenshot | not known | no size in this file comes from the screenshot |
 | the provider marks (Claude, Codex) as shapes | they are in `C/Icons.tsx`. This file gives only their colours | read the path data from `C/Icons.tsx` when the badge is built |
 | the left inset 90 for the macOS window buttons | it is a default in a CSS variable that the desktop shell can change (`C/AppSidebarLayout.tsx:74`) | 90. Suture has `TRAFFIC_LIGHTS_W` 92 now |
+
+## 10. Shared parts
+
+Package 1 is in the checkout. This section lists each name that packages 2, 3 and 4 must use. Read it before you write code. Each draw function gets `app: App` and `p: Palette`, as before.
+
+### 10.1 Rules
+
+- Read each color, size and font from `app/theme.blood`. Do not write a hex value or a size in a draw file.
+- In the sidebar, read `p.side.*`. The fields of `p` with the same role have the values of the main column.
+- A field of `Palette` is the flat color on the canvas. For a role on another ground (a card, a bubble, a menu), use `p.on(ground, tint)`. For "color X at N%", use `at(ground, ink, alpha)`.
+- Give `icon` an opaque color. The strokes of an icon lie over each other where they meet, so an ink with alpha has darker points there.
+- Read the room beside the sidebar from `app.side_w()`. Do not read `SIDEBAR_W`: it is only the default width.
+- `ui` gives an input handler to the node that closed last, and it keeps only the first handler of a node. So `tip_after` and `menu_after` go directly after their box, and a box has one of the two.
+- Under an open menu, a key of the window does not work. A key for a menu must be in the box that blocks the others (see `overlay_at` in `app/overlay.blood`).
+- The `ui` limits of section 6 stay. Letter spacing and equal-width digits do nothing on the Mac. The font functions set the two fields, so that the look is right on a host that has them.
+
+### 10.2 Color tokens (`app/theme.blood`)
+
+`palette(app.dark)` gives the `Palette`. The number is the token number of section 1.
+
+| Tokens | Fields of `Palette` |
+|---|---|
+| 1 to 11 | `bg`, `chrome`, `card`, `popover`, `raised`, `fg`, `fg_soft`, `muted`, `placeholder`, `label`, `icon_muted` |
+| 12 to 20 | `secondary`, `muted_fill`, `accent`, `on_accent`, `border`, `input`, `ring`, `primary`, `on_primary` |
+| 21 to 29 | `message`, `on_message`, `send`, `send_hover`, `code_bg`, `code_block`, `code_inline`, `scroll_thumb`, `scroll_thumb_hover` |
+| 30 to 42 | `side.bg`, `side.fg`, `side.muted`, `side.label`, `side.icon`, `side.icon_muted`, `side.row_hover`, `side.row_active`, `side.row_selected`, `side.border`, `side.control`, `side.accent`, `side.group_title` |
+| light row ring | `side.row_ring`. It is clear in the dark appearance |
+| 43 to 54 | `error`, `error_fg`, `error_surface`, `tool_error`, `warning`, `warning_fg`, `warning_surface`, `success`, `success_fg`, `info`, `info_fg`, `needs_input` |
+| 55 to 63 | `diff_add`, `diff_del`, `diff_add_base`, `diff_del_base`, `stop`, `term_cursor`, `term_selection`, `search_match` with `on_search_match`, `search_active` with `on_search_active` |
+| 64 to 73 | `composer`, `composer_outline`, `composer_highlight`, `menu`, `menu_border`, `tooltip`, `tooltip_border`, `kbd_border`, `kbd_fill`, `badge_fill` |
+| 74 to 83 | `stage.top`, `stage.mid`, `stage.bottom`, `stage.highlight`, `stage.secondary`, `stage.tertiary`, `stage.line`, `stage.glow`, `stage.glow_mid`, `stage.sparkle` |
+| 84 to 87 | `claude_mark`, `codex_mark`, `monogram[i]` (18 inks), `monogram_tile(ground, ink)` |
+
+| Helper | Use |
+|---|---|
+| `p.on(ground: ui.Color, tint: Tint) -> ui.Color` | The flat form of a role with alpha on `ground`. `Tint` is `.Accent`, `.Border`, `.Input`, `.Secondary`, `.MenuBorder`, `.KbdBorder`, `.KbdFill` or `.CodeInline` |
+| `at(ground, ink, alpha) -> ui.Color` | `ink` at `alpha` on `ground`, as one flat color |
+| `p.dark: bool` | True for the dark appearance |
+| `p.tokens() -> Vec<Token>` | Each token with its number and name, for the token sheet |
+| `monogram_hue(name) -> u64`, `monogram_letters(name) -> str` | The color index and the letters of a project, by the rules of T3 Code |
+
+The hover color of the stop button is `p.error`. The "Working" status is `p.info_fg`.
+
+**Old names.** These fields of `Palette` keep the draw files of before the look packages in the build. Each package takes them out of its files. The last package deletes them from `Palette`.
+
+| Old name | New name |
+|---|---|
+| `p.sidebar` | `p.side.bg` |
+| `p.row_hover` | `p.side.row_hover` |
+| `p.row_selected` | `p.side.row_active` |
+| `p.outline` | `p.composer_outline` |
+| `p.primary_hover` | `p.send_hover` |
+| `p.destructive` | `p.stop` |
+| `p.destructive_hover` | `p.error` |
+| `p.running` | no token: the old teal. The new look uses `p.info_fg` |
+
+Four names have a new meaning, and package 1 changed the draw files for them: `p.error`, `p.warning`, `p.success` and `p.info` are the base colors now (tokens 43, 47, 50 and 52). The text colors are `p.error_fg`, `p.warning_fg`, `p.success_fg` and `p.info_fg`. `p.label` is token 10 now: in the sidebar, read `p.side.label`. `p.accent` is white 4% now, and `p.code_bg` is token 25.
+
+### 10.3 Radii, borders, shadows
+
+| Name | Value |
+|---|---|
+| `RADIUS_SM`, `RADIUS_MD`, `RADIUS`, `RADIUS_LG`, `RADIUS_XL`, `RADIUS_2XL`, `RADIUS_3XL` | 4, 6, 8, 8, 12, 16, 20. A capsule is `corners: .Capsule` |
+| `BORDER_W`, `RING_W`, `RING_SOFT`, `DISABLED_OPACITY` | 1, 2, 0.7, 0.64 |
+| `SHADOW_XS`, `SHADOW_SM`, `SHADOW_MD`, `SHADOW_LG`, `SHADOW_TOOLTIP`, `SHADOW_CONTROL` | A `Shadow { blur, dy, alpha }` each |
+| `shadow_composer(dark)`, `shadow_menu(dark)` | The shadow of the composer, and of a menu or a popover |
+| `with_shadow(style: ui.Style, s: Shadow) -> ui.Style` | Puts a shadow in a style |
+| `SCROLLBAR_W`, `SCROLLBAR_RADIUS`, `SCROLLBAR_END_GAP`, `SCROLLBAR_EDGE_GAP` | 6, 3, 4, 1 |
+| `TOP_FADE`, `SIDEBAR_LIST_FADE`, `OVERLAY_FROST` | 24, 12, and the frost of a dark menu |
+
+### 10.4 Text styles
+
+Each function gives a `ui.Font`. The number is the style number of section 2.2.
+
+`font_body` (1), `font_ui` (2), `font_ui_medium` (3), `font_brand` (4), `font_small` (5), `font_small_digits` (5 with equal-width digits), `font_small_medium` (6), `font_tooltip` (7), `font_tiny` (8), `font_micro` (9), `font_badge` (10), `font_badge_large` (11), `font_monogram` (12), `font_h1` (13), `font_h2` (14), `font_h3` (15), `font_h4` (16), `font_strong` (17), `font_code_inline` (18), `font_code_block` (19), `font_code_header` (20), `font_table` and `font_table_head` (21), `font_footnote` (22), `font_shortcut` (23), `font_diff_count` (24).
+
+Old styles that stay until their files change: `font_code` (11 point mono of the tool cards), `font_mono_small`, `font_title` (the headline of the empty state, which T3 Code does not have).
+
+### 10.5 Layout numbers
+
+| Group | Names |
+|---|---|
+| base | `SPACE` 4, `TOPBAR_H` 52, `TOPBAR_PAD_X` 20 |
+| sidebar | `SIDEBAR_W` 256 (default), `SIDEBAR_MIN_W` 208, `SIDEBAR_REST_MIN_W` 640, `SIDEBAR_CLOSE_SHARE` 0.25, `SIDEBAR_STRIP_W` 16, `SIDEBAR_STRIP_LINE` 2, `SIDEBAR_BORDER_W` 1, `SIDEBAR_INSET` 8, `SIDEBAR_ROW_INSET` 10, `SIDEBAR_CONTROL_GAP` 8, `STAGE_H` 80, `SEARCH_H` 32, `GROUP_HEADER_H` 32, `FOOT_BUTTON` 32, `MONOGRAM` 16 |
+| thread card | `THREAD_CARD_H` 78, `THREAD_CARD_GAP` 2, `THREAD_CARD_PAD_X` 10, `THREAD_CARD_PAD_Y` 8, `THREAD_INDENT` 20 |
+| title bar | `TITLEBAR_CONTROL` 28, `TITLEBAR_CONTROL_GAP` 12, `CONTROLS_RIGHT` 12, `toggle_left(app.window_buttons)` 10 or 90, `brand_left(app.window_buttons)` 50 or 130 |
+| chat | `CHAT_MAX_W` 736, `CHAT_GUTTER` 48, `CHAT_GUTTER_NARROW` 12, `CHAT_TOP_PAD` 16 |
+| right panel | `PANEL_W` 540, `PANEL_MIN_W` 360, `PANEL_MAX_SHARE` 0.7, `PANEL_REST_MIN_W` 640, `PANEL_SHEET_BELOW` 980, `PANEL_TABS_RIGHT` 112, `PANEL_TAB_H` 24, `PANEL_TAB_MAX_W` 144, `PANEL_HEADER_H` 36, `panel_max_w(win_w, row_w)` |
+| icons | `ICON` 16, `ICON_SM` 14, `ICON_XS` 12, `ICON_STROKE` 1.75, `ICON_STROKE_TOOL` 2, `ICON_STROKE_CUT` 2.5 |
+| overlays | `MENU_MIN_W` 160, `MENU_PAD` 4, `MENU_GAP` 4, `MENU_ITEM_H` 28, `MENU_ITEM_PAD_X` 8, `MENU_ITEM_GAP` 8, `POPOVER_W` 256, `POPOVER_W_WIDE` 320, `POPOVER_W_WIDEST` 384, `POPOVER_PAD` 16, `TOOLTIP_MAX_W` 320, `TOOLTIP_DELAY_MS` 600, `OVERLAY_MARGIN` 8 |
+| terminal | `TERM_H` 280, `TERM_MIN_H` 180, `TERM_MAX_SHARE` 0.75 |
+
+The old sizes of the sidebar rows (`SIDEBAR_ROW_H`, `SIDEBAR_ROW_GAP`, `SIDEBAR_GROUP_GAP`, `ROW_ACTION`, `TRAFFIC_LIGHTS_W`) stay until package 2 takes them out.
+
+### 10.6 Buttons and toggles (`app/theme.blood` and `app/window.blood`)
+
+| Name | Use |
+|---|---|
+| `ButtonSize` | `.Icon` 32, `.IconSm` 28, `.IconXs` 24, `.IconMicro` 20, `.Default`, `.Sm`, `.Xs`, `.Micro` |
+| `ButtonKind` | `.Ghost`, `.GhostMuted`, `.Primary` (the variant `default` of T3 Code), `.Outline`, `.MediaNavigation` (on the star field) |
+| `ButtonSpec { kind, size, ground, side, disabled, tip, keys, tip_below, icon, tint, hot_tint }` | What a button is. `ground` is the color under it, and it has no default. `side: true` in the sidebar. `tip` and `keys` are its tooltip |
+| `icon_button(app, p, mut v, key, name, spec, move msg)` | A square button with one lucide icon |
+| `text_button(app, p, mut v, key, name, label, spec, move msg)` | A button with a label, and an icon when `name` is not empty |
+| `menu_button(app, p, mut v, key, name, spec, menu: Menu)` | An icon button that opens `menu` |
+| `inert_button(app, p, mut v, key, name, spec)` | A control with no function: the normal look, no click, the tooltip "Not in Suture". Only for the bottom bar of the sidebar and the footer of the composer |
+| `toggle_button(app, p, mut v, key, name, on: bool, spec, move msg)` | The toggle of section 3.1 |
+| `button_metrics(size) -> ButtonMetrics`, `button_ink(p, kind, ground, side) -> ButtonInk`, `button_style(ink, metrics, disabled) -> ui.Style` | The numbers, the colors and the box style, for a button that you draw yourself |
+| `toggle_style(p, ground, state)`, `toggle_icon(p, ground, state)`, `ToggleState { on, hot, disabled }`, `TOGGLE` 28 | The same for a toggle |
+| `key_chip(p, mut v, key, text, ground, over: bool)` | A key chip such as "⇥ Tab" |
+| `NOT_IN_SUTURE` | The tooltip text "Not in Suture" |
+
+`ui` has no scale on hover or press and no inside shadow, so a button has no press scale and no control highlight.
+
+### 10.7 Icons, marks and pictures (`app/window.blood`, `app/icons.blood`, `app/art.blood`)
+
+| Name | Use |
+|---|---|
+| `icon(mut v, key, name, size, color)` | The one way to draw a lucide icon. `name` is a lucide file name, for example "square-pen". Stroke 1.75 |
+| `icon_stroked(mut v, key, name, size, color, stroke)` | An icon with another stroke. A tool row uses `ICON_STROKE_TOOL` |
+| `overlay_icon(mut v, key, name, size, color)` | `icon` for a box in a menu or a popover |
+| `ICON_NAMES`, `ICON_COUNT` | The 84 names: the 65 of section 5.1, then `sun`, `moon`, `trash-2`, `folder`, `folder-open`, `folder-plus`, `chevron-up`, `arrow-up`, `arrow-down`, `clock`, `ban`, `circle-stop`, `circle-pause`, `shield-alert`, `sparkles`, `box`, `columns-2`, `rows-2`, `refresh-cw` |
+| `filled_mark(mut v, key, mark: FilledMark, size, color, ground)` | A filled status mark. `FilledMark` is `.CircleCheck`, `.CircleAlert`, `.CircleHelp`, `.ShieldAlert`, `.User`, `.UserAlert` or `.AlarmClock`. `ground` is the color under the mark |
+| `provider_mark(app, mut v, key, provider, size, opacity, fallback)` | The Claude or the Codex mark. An ACP agent shows the icon "bot" in `fallback` |
+| `monogram(p, mut v, key, name, ground)` | The monogram tile of a project |
+| `draw_stage(app, mut v, key)` | The star field: `app.side_w()` wide and `STAGE_H` high. Draw it first in a stack, under the header row |
+| `draw_stage_button(app, mut v, key)` | The star field in the round send button |
+| `spinner(mut v, key, size, color)` | The arc that turns, as before |
+
+An unknown icon name draws an empty box. `icon` still takes the SF Symbol names that the old draw files have (`icon_alias`). Write lucide names in new code. To add an icon, add its file name to `EXTRA` in `app/icons_gen.py` and run the script: its first lines have the command. The provider marks and the star field are pictures that the loop makes after the first frame (`App.sync_art`), so the first frame has empty boxes for them, and a test with no window has none.
+
+### 10.8 Tooltip, menu, popover and scroll bar (`app/overlay.blood`)
+
+| Name | Use |
+|---|---|
+| `tip_after(app, mut v, id: u64, text, keys, below: bool)` | Gives the box that closed last a tooltip. The button helpers call it for `spec.tip` |
+| `tip_key(mut v, key) -> u64` | One number for the control `key` in the open box, for `tip_after`. Take it before you draw the control |
+| `menu_after(app, mut v, id, text, keys, below, menu: Menu)` | Makes the box that closed last the button of `menu`, with a tooltip |
+| `menu_item(p, mut v, key, item: MenuItem, move msg)` | One item. `MenuItem { icon_name, label, keys, current, disabled, destructive }` |
+| `menu_label(p, mut v, key, text)`, `menu_separator(p, mut v, key)` | A group label and a line |
+| `menu_place(menu) -> MenuPlace` | Where a menu opens: `.Agent` above its button with the right edges in line, `.Panel` under with the right edges in line, each other one under with the left edges in line. To change a place or a width, ask the orchestrator |
+| `menu_surface_style(p, pad) -> ui.Style` | The surface of a menu or a popover, if you draw one yourself |
+| `scroll_thumb(p, mut v, key, view_h, content_h, at, inset)` | The 6 point thumb. Draw it in a stack over the list, as the last child. `thumb_place` gives its place |
+| `draw_overlays(app, p, mut v)` | The layer of the tooltip and the menu. Only `draw` in `window.blood` calls it |
+
+**The body of a menu.** `draw_overlays` draws the surface and calls one function for its content. Each function is in the draw file of its package, and package 1 made a first form of each:
+
+| Menu | Function | File |
+|---|---|---|
+| `Menu.Agent` | `draw_agent_menu(app, p, mut v)` | `app/composer_view.blood` (package 4) |
+| `Menu.Filter`, `Menu.Group { cwd }`, `Menu.Thread { id }` | `draw_side_menu(app, p, mut v)`. Read `app.menu` to know which one | `app/sidebar.blood` (package 2) |
+| `Menu.Panel` | `draw_panel_menu(app, p, mut v)` | `app/changes.blood` (package 4) |
+| `Menu.Named { name }` | `draw_named_menu(app, p, mut v)` | `app/chat.blood` (package 3) |
+
+A box in a menu needs `overlay: true` in its style. The message of an item closes the menu: `on` does that for each message of a click or a key.
+
+### 10.9 Messages (`Msg` in `app/state.blood`)
+
+| Case | What it does |
+|---|---|
+| `ToggleSidebar` | Opens or closes the sidebar. Cmd+B sends it |
+| `SidebarDrag { step: SideDrag }` | The drag of the resize strip: `.Start`, `.Move { dx }`, `.End`. Under a quarter of the minimum width, the sidebar closes |
+| `SidebarEdge { over }` | The pointer is over the resize strip, for the 2 point line |
+| `Search { text }`, `SearchClear` | The text of the search field |
+| `Back`, `Forward` | The history buttons. Cmd+[ and Cmd+] send them |
+| `ToggleTurn { key: TurnKey }` | Opens or folds the work of an ended turn. `TurnKey { thread, msg }` names the reply |
+| `ToggleSection { section }` | Opens or closes `.Working` or `.Settled` |
+| `TipHover`, `TipLeave`, `TipDue` | The tooltip. `tip_after` sends them |
+| `OpenMenu { menu, anchor }`, `CloseMenu` | The menu. `menu_after` sends the first one |
+| `PanelTab { tab }` | Shows `.Changes` or `.Terminal` in the right panel, and opens the panel |
+| `TogglePanelMax` | Lets the right panel cover the chat column |
+| `DismissError { thread }` | Takes the banner of the failed turn away |
+| `CopyMessage { thread, msg }` | As before. It now also shows the check mark for `COPIED_MS` |
+| `Resized { w, h, scale }` | As before, with the display scale |
+| `ClockTick`, `MsgCopyDone { n }` | Timers. A draw file does not send them |
+
+The old cases stay as they are: `NewThread`, `NewThreadIn`, `Select`, `DeleteThread`, `ToggleGroup`, `ToggleCard`, `PickFolder`, `ToggleTheme`, `ToggleTerminal`, `ToggleChanges`, `Approve`, `Deny`, `Send`, `Stop`, `PickProvider` and the others. `TogglePicker` and `App.picker_open` are the old agent picker: package 4 uses `Menu.Agent` in their place.
+
+### 10.10 State (`App` in `app/state.blood`)
+
+| Field or function | Use |
+|---|---|
+| `app.side_w() -> f32` | The width that the sidebar takes: 0 when it is closed. In a window under 896 points it is smaller than the width that the user set |
+| `app.sidebar_closed`, `app.sidebar_w`, `app.sidebar_dragging`, `app.sidebar_edge` | The sidebar state. The settings keep the width and the closed flag |
+| `app.layout_w() -> f32` | The window width for `changes_w` and `changes_cover`, which count with a sidebar of 256 |
+| `app.search`, `app.search_hit(thread) -> bool` | The search text, and true for a thread that it selects |
+| `app.can_back()`, `app.can_forward()` | For the disabled state of the history buttons |
+| `app.turn_folded(i, m) -> bool` | True when the work of the reply `m` of the thread at `i` is folded. A turn that runs is never folded |
+| `app.section_open(section) -> bool`, `app.working() -> Vec<u64>` | The sections, and the indexes of the threads with a turn |
+| `app.menu_is(menu) -> bool`, `app.menu_anchor() -> Anchor` | The open menu |
+| `app.tip_shown() -> Option<Tip>` | The tooltip that shows now |
+| `app.panel_tab`, `app.panel_max` | The right panel. The panel is open when `app.changes.open` is true |
+| `app.error_shown(i) -> bool` | True when the thread at `i` failed and its banner was not taken away |
+| `app.msg_is_copied(thread, m) -> bool` | True while the copy button of a message shows the check mark |
+| `app.now_ms`, `app.zone_s` | The time now and the time zone. The loop sets them. A demo run has the fixed time `DEMO_NOW_MS` |
+| `app.any_busy() -> bool` | True when a turn runs. The loop then draws the window each second |
+| `app.scale`, `app.art` | The display scale and the pictures. A draw file reads the pictures through `draw_stage` and `provider_mark` |
+| `ago_text(now, then)`, `duration_text(ms)`, `clock_text(at, app.zone_s)`, `count_text(n)` | "10m", "1h 6m 35s", "12:55 pm", "1.4k". Each time is in milliseconds. A time that is not known gives an empty text |
+
+### 10.11 Model data (`pkg/model`)
+
+| Field or function | Use |
+|---|---|
+| `Message.at`, `Message.end` | When the message was made, and for a reply, when its last event came. Milliseconds since 1970. Zero when the time is not known |
+| `Thread.updated_at` | The time of the last event: for the time on a thread row |
+| `Thread.turn_started_at` | When the turn that runs now started: for "Working for 12s" and the status row |
+| `thread.worked_ms(m) -> Option<i64>` | The length of the turn of the reply `m`: for "Worked for 17s" |
+| `Thread.added`, `Thread.removed`, `Thread.diff_known` | The diff counts. They are known after the Changes panel read a diff of the thread |
+
+`App.feed` in `app/rules.blood` gives each new message its time, so `pkg/turns` has no clock. Thread files have version 5, and settings files have version 4. Each older version loads.
+
+### 10.12 Proof sheets and play steps
+
+`build/suture --demo --sheet icons|tokens|stage|type --screenshot FILE` draws a sheet in place of the app (`app/sheets.blood`). Add `--light` for the light appearance. The icon sheet also shows the status marks, the provider marks, the monogram tiles, each button variant and a key chip. The stage sheet shows the header controls on the star field. The type sheet shows each text style, the short forms of times and counts, the shadows and the scroll bar thumb. Use a sheet to look at a shared part alone.
+
+For a screenshot of a hover look, a tooltip or a menu in your own part, `--play` has three steps that name a node by its path from the root row, with `/` between two keys and `#N` for an index:
+
+| Step | What it does |
+|---|---|
+| `click:id:NODE` | A click in the middle of the node, for example `click:id:side/head/toggle` |
+| `hover:NODE` | Moves the pointer to the middle of the node. Add `wait:700` after it for the tooltip |
+| `drag:id:NODE:DX:DY` | A drag from the middle of the node, for example the resize strip |
+
+Each step prints the state of the shared parts (`play_look` in `app/play.blood`): the sidebar width, the search text and its hits, the place in the visited threads, the folded turns, the open menu, the tooltip, the panel tab, the error banner and the copied message.

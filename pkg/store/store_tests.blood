@@ -159,7 +159,7 @@ test "a version three thread keeps the session of its other provider" {
         // The next save has the new version, and the kept session stays.
         save_thread("/data", t)?
         let json = std.sys.Fs.read_text("/data/threads/9.json")?
-        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 4
+        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == THREAD_VERSION
         assert !json.contains("parked_session")
         assert load_thread("/data", 9)? == t
     }
@@ -247,5 +247,56 @@ test "an agent list that is no JSON, or of a later version, gives an error" {
         std.sys.write_text("/data/agents.json", r#"{"version":2,"agents":[]}"#)?
         let .Err(e) = try load_agents("/data") else { assert false; return }
         assert e.message == "Unsupported version 2"
+    }
+}
+
+test "a version four thread loads with no times and no diff counts, and the next save keeps the new ones" {
+    provide { std.sys.MemFs } {
+        // Output of the version 4 writer, before a message and a thread had a time.
+        let old = r#"{"version":4,"data":{"id":11,"title":"old","provider":"Acp","agent":"gemini","loads_sessions":false,"model":"","cwd":"/w","project":"/w","base_commit":"abc","session_id":"g1","status":"Idle","messages":[{"role":"User","parts":[{"Text":{"md":"hello"}}]},{"role":"Assistant","parts":[{"Text":{"md":"hi"}}]}],"approval":null,"error":"","turn":{"run":"Idle","queue":[],"last_request":null,"outcome":"Completed","next_id":1,"parked":[{"provider":"Claude","agent":"","session_id":"c1"}]}}}"#
+        std.sys.Fs.make_dir_all("/data/threads")?
+        std.sys.write_text("/data/threads/11.json", old)?
+        let t = load_thread("/data", 11)?
+        assert t.agent == "gemini" && !t.loads_sessions
+        assert t.turn.parked == [suture.model.ParkedSession { provider: .Claude, session_id: "c1" }]
+        assert t.messages.len() == 2
+        // A time that is not known is zero, and the window shows no time for it.
+        assert t.messages[0].at == 0 && t.messages[1].end == 0
+        assert t.updated_at == 0 && t.turn_started_at == 0
+        assert t.added == 0 && t.removed == 0 && !t.diff_known
+        assert t.worked_ms(1) is .None
+        // A new event has a time, and the times of the old messages stay not known.
+        t.push_user("again")
+        t.stamp(2, 1_800_000_000_000)
+        t.start_turn_at(1_800_000_000_000)
+        t.apply(.TextDelta { text: "ok" })
+        t.stamp(3, 1_800_000_017_000)
+        t.set_diff_counts(12, 3)
+        save_thread("/data", t)?
+        let json = std.sys.Fs.read_text("/data/threads/11.json")?
+        assert std.json.decode<Record<suture.model.Thread>>(json)?.version == 5
+        let back = load_thread("/data", 11)?
+        assert back == t
+        assert back.messages[0].at == 0
+        assert back.messages[2].at == 1_800_000_000_000
+        assert back.worked_ms(3) == .Some(17_000)
+        assert back.updated_at == 1_800_000_017_000 && back.turn_started_at == 1_800_000_000_000
+        assert back.added == 12 && back.removed == 3 && back.diff_known
+    }
+}
+
+test "the settings keep the sidebar width and the closed flag, and version three loads" {
+    provide { std.sys.MemFs } {
+        let s = Settings { sidebar_width: 312.0, sidebar_collapsed: true }
+        save_settings("/data", s)?
+        assert load_settings("/data")? == s
+        let json = std.sys.Fs.read_text("/data/settings.json")?
+        assert std.json.decode<Record<Settings>>(json)?.version == SETTINGS_VERSION
+        // Output of the version 3 writer, before the two fields.
+        std.sys.write_text("/data/settings.json", r#"{"version":3,"data":{"theme":"light","selected_thread":2,"default_provider":"Acp","default_agent":"gemini","default_model":"","projects":["/w"],"terminal_height":300.0,"follow_up":"queue"}}"#)?
+        let old = load_settings("/data")?
+        assert old.theme == "light" && old.default_agent == "gemini" && old.terminal_height == 300.0
+        assert old.sidebar_width == 0.0
+        assert !old.sidebar_collapsed
     }
 }

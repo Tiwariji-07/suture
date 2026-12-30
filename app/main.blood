@@ -15,7 +15,7 @@ priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, 
         theme: if app.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
         capacity: 2048
     })
-    sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
+    sh.on_change { info => Msg.Resized { w: info.w, h: info.h, scale: info.scale } }
     for watch in app.turns.watches() {
         sh.fd(watch.fd, Msg.AgentWake { thread: watch.thread })
     }
@@ -30,9 +30,23 @@ priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, 
     if timers && app.changes.waiting() {
         sh.every("changes-read", std.time.millis(CHANGES_POLL_MS), Msg.ChangesPoll)
     }
+    // The times of a running turn count up, so the window draws them each second.
+    if timers && app.any_busy() {
+        sh.every("clock", std.time.millis(CLOCK_TICK_MS), Msg.ClockTick)
+    }
     if timers && quit_after > 0 {
         sh.every("quit-after", std.time.millis(quit_after.to_i64()), Msg.Quit)
     }
+}
+
+/// Time between two draws of the times while a turn runs.
+priv const CLOCK_TICK_MS: i64 = 1000
+
+/// Gives the app the time now. `on` reads no clock, so the loop calls this before each turn.
+/// A demo run keeps the time of its built-in threads, so that its screenshots stay the same.
+priv fn set_clock(mut app: App) needs { std.sys.Clock } {
+    if app.clock_fixed { return }
+    app.now_ms = std.time.wall_ns() / 1000000
 }
 
 /// What the loop knows about the message list from the turn before.
@@ -132,7 +146,8 @@ priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st
 /// not have: the fonts of the Markdown view, the shells of the terminals, their output,
 /// and the scroll position of the message list.
 priv fn after_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st: ScrollSync)
-    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    set_clock(mut app)
     if !st.bound && r.is_open(ui.app.MAIN) {
         st.bound = true
         // The window exists now: it has the italic fonts and the real advance of each font.
@@ -145,6 +160,10 @@ priv fn after_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st:
         r.invalidate(ui.app.MAIN)
         r.wake_now()
     }
+    // The pictures of the window need the window, so the loop makes them here.
+    let drew = false
+    let _ = r.with_window(ui.app.MAIN, |mut sh| { drew = app.sync_art(mut sh) })
+    if drew { r.invalidate(ui.app.MAIN) }
     // The terminal sets the pointer of its own area. The edge above it comes after.
     if st.edge && !app.terms.edge {
         let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.set_cursor(.Default) })
@@ -210,7 +229,7 @@ priv fn after_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st:
 
 /// Runs the window until the user closes it.
 priv fn run_window(mut app: App, a: Args) -> u8
-    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let st = ScrollSync {}
@@ -330,7 +349,7 @@ priv fn dispatch(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move msg:
 /// the wake of each driver, because the off-screen host watches no descriptor, and it runs
 /// one turn of the loop, so that the timers of `on` come due.
 priv fn pump_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
-    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     for watch in app.turns.watches() {
         dispatch(mut r, mut app, .AgentWake { thread: watch.thread })
     }
@@ -357,7 +376,7 @@ priv const AGENT_POLL_MS: i64 = 20
 
 /// Opens an off-screen window and draws `app` until the frame is stable.
 priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync, turns: u64)
-    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     for _ in 0..turns {
         let go = r.next(
             mut app,
@@ -535,6 +554,34 @@ priv fn run_play(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, 
                         inject(mut r, mut app, .Move { x, y: y + dy * 0.5 })
                         inject(mut r, mut app, .Move { x, y: y + dy })
                         inject(mut r, mut app, .Up { x, y: y + dy })
+                    }
+                    .None => std.sys.Stdio.eprintln("play: ${step} has no place in the window")
+                }
+            }
+            .ClickNode { node } => {
+                match middle_of(mut r, play_node_id(node)) {
+                    .Some((x, y)) => {
+                        inject(mut r, mut app, .Move { x, y })
+                        inject(mut r, mut app, .Down { x, y })
+                        inject(mut r, mut app, .Up { x, y })
+                    }
+                    .None => std.sys.Stdio.eprintln("play: ${step} has no place in the window")
+                }
+            }
+            .Hover { node } => {
+                match middle_of(mut r, play_node_id(node)) {
+                    .Some((x, y)) => inject(mut r, mut app, .Move { x, y })
+                    .None => std.sys.Stdio.eprintln("play: ${step} has no place in the window")
+                }
+            }
+            .DragNode { node, dx, dy } => {
+                match middle_of(mut r, play_node_id(node)) {
+                    .Some((x, y)) => {
+                        inject(mut r, mut app, .Move { x, y })
+                        inject(mut r, mut app, .Down { x, y })
+                        inject(mut r, mut app, .Move { x: x + dx * 0.5, y: y + dy * 0.5 })
+                        inject(mut r, mut app, .Move { x: x + dx, y: y + dy })
+                        inject(mut r, mut app, .Up { x: x + dx, y: y + dy })
                     }
                     .None => std.sys.Stdio.eprintln("play: ${step} has no place in the window")
                 }
@@ -877,6 +924,10 @@ pub fn main() -> u8 {
         let cwd = std.sys.Env.var("PWD") ?? ""
         let data = data_folder(a, std.sys.Env.var("SUTURE_HOME") ?? "", home)
         let app = start_app(a, cwd, home, data)
+        set_clock(mut app)
+        // The local time zone, for the times of day that the window shows.
+        let now = std.time.Timestamp { ns: std.time.wall_ns() }
+        app.zone_s = std.sys.Clock.zone_offset(now) ?? 0
         // The window runs this program again to read a diff (`--diff-of`).
         app.exe = own_program()
         app.run_id = std.sys.Clock.now()
