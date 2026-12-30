@@ -18,6 +18,15 @@ pub enum DiffEv {
     ScrollFiles { dy: f32 }
 }
 
+/// One step of the drag that changes the height of the terminal panel. `dy` is the
+/// distance of the pointer from the place where the drag started.
+@derive(Copy, Eq, Show)
+pub enum DragStep {
+    Start
+    Move { dy: f32 }
+    End
+}
+
 /// Everything the user, a timer or an agent can do to the app.
 @derive(Eq, Show)
 pub enum Msg {
@@ -69,6 +78,26 @@ pub enum Msg {
     Tick
     /// The descriptor of the driver of this thread has data.
     AgentWake { thread: u64 }
+    /// A click on a link in a message. Only an `http` or `https` address opens.
+    OpenLink { href: str }
+    /// A click on the copy button of a code block.
+    CopyCode { code: CodeRef }
+    /// The timer of copy number `n` ended. The check mark of that copy goes away.
+    CopyDone { n: u64 }
+    /// Shows or hides the terminal panel of the selected thread (Cmd+J).
+    ToggleTerminal
+    /// An input event for the terminal of this thread.
+    Term { thread: u64, input: TermIn }
+    /// The descriptor or the timer of a terminal. The loop does the work after the turn.
+    TermWake
+    /// A drag of the top edge of the terminal panel.
+    TermDrag { step: DragStep }
+    /// The pointer came over the top edge of the terminal panel, or left it.
+    TermEdge { over: bool }
+    /// The shell of this thread ended by itself.
+    TermExited { thread: u64, code: Option<u32>, signal: Option<u32> }
+    /// Starts a new shell for the selected thread.
+    TermRestart
     /// Closes the window and ends the app.
     Quit
 }
@@ -131,6 +160,15 @@ pub struct App {
     /// Size of the window in points.
     pub win_w: f32 = WINDOW_W
     pub win_h: f32 = WINDOW_H
+    /// The Markdown documents of the messages.
+    pub md: Markdown = Markdown {}
+    /// The terminals of the threads and the terminal panel.
+    pub terms: Terms = Terms {}
+    /// An address that `Msg.OpenLink` wants in the browser. The loop opens it and clears it.
+    pub open_request: Option<str> = .None
+    /// Counts the messages that can move the parts of the message list. The loop reads
+    /// the places of the Markdown documents again after each change.
+    pub shape: u64 = 0
 }
 
 /// Adds an empty thread in `app.cwd` and selects it. Saves nothing.
@@ -189,6 +227,9 @@ pub fn App.sidebar_order(app: App) -> Vec<u64> {
 
 priv fn App.select(mut app: App, index: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if index >= app.threads.len() || index == app.selected { return }
+    // A terminal that goes out of view gives the keyboard back.
+    app.blur_terminals()
+    app.terms.keys_for = .None
     app.selected = index
     // The next new thread starts in the project of the thread that the user looks at.
     app.cwd = app.project_of(app.threads[index].cwd)
@@ -266,6 +307,9 @@ priv fn App.delete_thread(mut app: App, id: u64) needs { suture.agent.Native, st
     app.turns.drop_thread(id)
     drop_at(mut app.threads, i)
     app.open.retain { k => k.thread != id }
+    app.md.drop_thread(id)
+    // The loop ends the shell of the thread after this message.
+    app.drop_terminal(id)
     if app.worktree_for == .Some(id) { app.worktree_for = .None }
     app.forget_thread(id)
     if app.threads.is_empty() {
@@ -296,6 +340,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     // Only a second click on the same button confirms a delete. Events that the user did
     // not make keep the question open.
     let passive = msg is .DeleteThread { .. } | .Tick | .AgentWake { .. } | .Resized { .. } | .ComposerFocus { .. } | .ChangesView { .. } | .CardView { .. }
+        | .CopyDone { .. } | .Term { .. } | .TermWake | .TermEdge { .. } | .TermExited { .. }
     if !passive { app.confirm_delete = .None }
     match move msg {
         .NewThread => {
@@ -328,6 +373,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .ComposerFocus { on } => {
             app.composer_focused = on
+            if on { app.terms.had_keys = false }
             return
         }
         .Paste => app.paste_request = true
@@ -402,6 +448,7 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .ToggleTheme => {
             app.dark = !app.dark
             app.show_changes()
+            app.theme_terminals()
             app.save_settings()
         }
         .JumpToBottom => {
@@ -417,10 +464,64 @@ pub fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if woke.changed { app.rev += 1 }
             if woke.ended { app.turn_ended(i) }
         }
+        .OpenLink { href } => {
+            // Any other address stays text: a click on it does nothing.
+            if opens_in_browser(href) { app.open_request = .Some(href) }
+            return
+        }
+        .CopyCode { code } => {
+            if app.md.code(code) is .Some(text) {
+                app.copy_request = .Some(text)
+                app.md.copied = .Some(code)
+                app.md.copies += 1
+                cmds.after(std.time.millis(COPIED_MS), Msg.CopyDone { n: app.md.copies })
+            }
+            return
+        }
+        .CopyDone { n } => {
+            if n == app.md.copies { app.md.copied = .None }
+            return
+        }
+        .ToggleTerminal => app.toggle_terminal(mut cmds)
+        .Term { thread, input } => {
+            app.term_input(thread, move input)
+            return
+        }
+        .TermWake => return
+        .TermDrag { step } => {
+            match step {
+                .Start => {
+                    app.terms.drag_from = app.term_h()
+                    app.terms.dragging = true
+                }
+                .Move { dy } => {
+                    // The top edge follows the pointer: up makes the panel higher.
+                    if app.terms.dragging { app.terms.height = term_height(app.terms.drag_from - dy, app.win_h) }
+                }
+                .End => {
+                    app.terms.dragging = false
+                    app.save_layout()
+                    // The press on the edge took the keyboard. It goes back where it was.
+                    if app.terms.had_keys && app.term_shown() {
+                        cmds.focus(term_id(app.threads[app.selected].id))
+                    } else {
+                        cmds.focus(composer_id())
+                    }
+                }
+            }
+        }
+        .TermEdge { over } => {
+            app.terms.edge = over
+            return
+        }
+        .TermExited { thread, code, signal } => app.term_exited(thread, code, signal)
+        .TermRestart => app.restart_terminal(mut cmds)
         .Quit => cmds.quit()
     }
     app.look_at_folder()
     app.sync_cards()
+    app.sync_docs()
+    app.shape += 1
 }
 
 priv fn App.answer(mut app: App, allow: bool) needs { suture.agent.Native, std.sys.Fs, std.sys.Env, std.sys.Process } {

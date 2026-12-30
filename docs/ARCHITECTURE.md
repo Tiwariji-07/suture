@@ -53,6 +53,10 @@ A driver is a value that the window owns, one for each running thread. Every dri
 
 A second implementation, the fake driver, replays a recorded stream from a file with no child process. The window uses it for tests, screenshots and demo mode.
 
+## Panels
+
+The window draws replies with `suture.mdview`, one `Document` for each text part. A document that is out of view draws as an empty box of its known height. Each thread has its own terminal from `suture.termview`, which starts the first time the user shows the panel for that thread. The Changes panel shows the diff of the thread's folder with `suture.diffview`.
+
 ## Look
 
 The target is the look of T3 Code: its layout, colors, spacing, radii and fonts, in a dark theme and a light theme. All visual constants live in one file, `app/theme.blood`. Every other file reads them from there.

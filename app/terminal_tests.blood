@@ -1,0 +1,430 @@
+/// Tests for the terminal panel: what `on` decides and what the loop then does. Each
+/// terminal here has no process (`TermMode.Blank`), so no test starts a shell.
+namespace suture
+
+/// The demo threads, with terminals that have no process.
+priv fn term_app() -> App needs { suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let app = demo()
+    app.terms.mode = .Blank
+    app
+}
+
+/// What the loop does for the terminals after a turn.
+priv fn loop_turn(mut app: App) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env } { app.run_terminals() }
+
+priv fn panel_box() -> ui.Id { ui.key("root").child("main").child("terminal") }
+
+priv fn cmd(ch: u32) -> ui.Input { .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } } }
+
+test "the terminal opens one time for each thread, and a hidden panel keeps its terminal" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        assert !app.term_shown() && app.terms.items.is_empty()
+        send(mut app, .ToggleTerminal)
+        assert app.term_shown()
+        // `on` only asks. The loop starts the terminal after the turn.
+        assert app.terms.wanted == [1u64] && app.terms.items.is_empty()
+        assert loop_turn(mut app)
+        assert app.terms.starts == 1 && app.terms.wanted.is_empty()
+        let .Some(first) = app.terms.find(1) else { assert false; return }
+        assert app.terms.items[first].cwd == "/"
+        assert !loop_turn(mut app)
+        // Hide and show: the same terminal, with its content.
+        app.terms.items[first].panel.feed("kept on the screen\r\n")
+        send(mut app, .ToggleTerminal)
+        assert !app.term_shown() && app.terms.items.len() == 1
+        send(mut app, .ToggleTerminal)
+        assert app.term_shown() && app.terms.wanted.is_empty()
+        assert !loop_turn(mut app)
+        assert app.terms.starts == 1
+        assert app.terms.items[first].panel.text().contains("kept on the screen")
+        // Another thread has no panel until the user shows it there, and then its own terminal.
+        send(mut app, .Select { index: 1 })
+        assert !app.term_shown() && app.terms.wanted.is_empty()
+        send(mut app, .ToggleTerminal)
+        assert loop_turn(mut app)
+        assert app.terms.starts == 2 && app.terms.items.len() == 2
+        let .Some(second) = app.terms.find(2) else { assert false; return }
+        assert !app.terms.items[second].panel.text().contains("kept on the screen")
+        // Back in the first thread, the panel still shows its terminal.
+        send(mut app, .Select { index: 0 })
+        assert app.term_shown()
+        assert !loop_turn(mut app)
+        assert app.terms.starts == 2
+        assert app.terms.items[first].panel.text().contains("kept on the screen")
+    }
+}
+
+test "the shell starts in the folder of the thread, or in the home folder" {
+    assert term_folder("/work/demo", "/home/me") == "/work/demo"
+    assert term_folder("", "/home/me") == "/home/me"
+    assert term_folder("~/code/suture", "/home/me") == "/home/me"
+    assert term_folder("", "") == "/"
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = new_app()
+        send(mut app, .ToggleTerminal)
+        assert loop_turn(mut app)
+        assert app.terms.items[0].cwd == "/work/demo"
+    }
+}
+
+test "a run that starts no shell shows a line and a button, and the button starts one" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        // `--demo` asks for no shell.
+        let app = demo()
+        assert app.terms.mode == .Off
+        assert start_app(Args { stress: true, messages: 4 }, "", "", "").terms.mode == .Off
+        assert start_app(Args { screenshot: .Some("x.png") }, "/work", "", "").terms.mode == .Off
+        assert start_app(Args { demo: true, terminal: true }, "", "", "").terms.mode == .Shell
+        assert start_app(Args {}, "/work", "", "").terms.mode == .Shell
+        let w = open_scene(app)
+        input(mut w, mut app, cmd('j'))
+        assert app.term_shown()
+        assert app.terms.wanted.is_empty()
+        assert !loop_turn(mut app)
+        let none = panel_box().child("pane").index(1).child("none")
+        assert w.rect_of(none.child("line")) is .Some(_)
+        assert w.rect_of(none.child("start")) is .Some(_)
+        // The test must start no real shell, so the mode changes before the click.
+        app.terms.mode = .Blank
+        click(mut w, mut app, none.child("start"))
+        assert app.terms.wanted == [1u64]
+        assert loop_turn(mut app)
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(term_id(1)) is .Some(_)
+        assert w.rect_of(none) is .None
+    }
+}
+
+test "the header button and Cmd+J show and hide the panel at the foot of the main column" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        let w = open_scene(app)
+        assert w.rect_of(panel_box()) is .None
+        let .Some(list) = w.rect_of(messages_id(1)) else { assert false; return }
+        let button = ui.key("root").child("main").child("header").child("terminal")
+        let .Some(b) = w.rect_of(button) else { assert false; return }
+        let .Some(changes) = w.rect_of(ui.key("root").child("main").child("header").child("changes")) else { assert false; return }
+        assert b.x + b.w <= changes.x
+        click(mut w, mut app, button)
+        assert app.term_shown()
+        let _ = loop_turn(mut app)
+        w.invalidate()
+        frame(mut w, app)
+        let .Some(panel) = w.rect_of(panel_box()) else { assert false; return }
+        assert panel.h == TERM_H
+        assert panel.y + panel.h == WINDOW_H
+        assert panel.x == SIDEBAR_W + 1.0 && panel.x + panel.w == WINDOW_W
+        // The composer sits above the panel, and the message list gives the room.
+        let .Some(composer) = w.rect_of(ui.key("root").child("main").child("composer")) else { assert false; return }
+        assert composer.y + composer.h <= panel.y + 0.5
+        let .Some(shorter) = w.rect_of(messages_id(1)) else { assert false; return }
+        assert shorter.h == list.h - TERM_H
+        assert w.rect_of(term_id(1)) is .Some(_)
+        input(mut w, mut app, cmd('j'))
+        assert !app.term_shown()
+        assert w.rect_of(panel_box()) is .None
+        input(mut w, mut app, cmd('j'))
+        assert app.term_shown()
+        assert w.rect_of(term_id(1)) is .Some(_)
+        // The Changes panel and the terminal panel show at the same time.
+        input(mut w, mut app, cmd('d'))
+        assert app.changes.open
+        let .Some(beside) = w.rect_of(panel_box()) else { assert false; return }
+        let .Some(diff) = w.rect_of(changes_panel()) else { assert false; return }
+        assert beside.x + beside.w <= diff.x
+        assert diff.y + diff.h == WINDOW_H
+    }
+}
+
+test "the keyboard focus rule: a click gives the keyboard, and the composer takes it back" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        let w = open_scene(app)
+        input(mut w, mut app, cmd('j'))
+        let _ = loop_turn(mut app)
+        w.invalidate()
+        frame(mut w, app)
+        click(mut w, mut app, composer_id())
+        assert app.composer_focused && !app.term_focused()
+        // A click in the panel gives the terminal the keyboard.
+        click(mut w, mut app, term_id(1))
+        assert w.focused() == term_id(1)
+        assert app.term_focused()
+        assert !app.composer_focused
+        // Text now goes to the terminal, not to the composer.
+        input(mut w, mut app, .Commit { text: "ls" })
+        input(mut w, mut app, .Key { key: .Enter })
+        assert app.composer.text == ""
+        assert app.threads[0].messages.len() == 4
+        // T3 Code gives Cmd+N and Cmd+D to its terminal, so they do nothing here.
+        input(mut w, mut app, cmd('n'))
+        assert app.threads.len() == 6
+        input(mut w, mut app, cmd('d'))
+        assert !app.changes.open
+        // The theme shortcut and the thread shortcuts work from the terminal.
+        input(mut w, mut app, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert !app.dark
+        input(mut w, mut app, cmd('2'))
+        assert app.selected == 1
+        // The terminal that went out of view gave the keyboard back.
+        assert !app.terms.items[0].panel.focused()
+        input(mut w, mut app, cmd('1'))
+        assert app.selected == 0 && !app.term_focused()
+        // A click in the composer takes the keyboard, and text goes to the draft.
+        click(mut w, mut app, term_id(1))
+        assert app.term_focused()
+        click(mut w, mut app, composer_id())
+        assert w.focused() == composer_id()
+        assert app.composer_focused && !app.term_focused()
+        input(mut w, mut app, .Commit { text: "hello" })
+        assert app.composer.text == "hello"
+        // With the keyboard in the composer, Cmd+N and Cmd+D work again.
+        input(mut w, mut app, cmd('d'))
+        assert app.changes.open
+        input(mut w, mut app, cmd('d'))
+        // The hide key from the terminal gives the keyboard up.
+        click(mut w, mut app, term_id(1))
+        assert app.term_focused()
+        input(mut w, mut app, cmd('j'))
+        assert !app.term_shown() && !app.term_focused()
+        assert !app.terms.items[0].panel.focused()
+    }
+}
+
+test "a shell that exits leaves one line and a button, and the button starts a new shell" {
+    assert exit_line(.Some(0), .None) == "The shell ended."
+    assert exit_line(.Some(3), .None) == "The shell ended with status 3."
+    assert exit_line(.None, .Some(9)) == "The shell ended: signal 9."
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        let w = open_scene(app)
+        input(mut w, mut app, cmd('j'))
+        let _ = loop_turn(mut app)
+        app.terms.items[0].panel.feed("last words\r\n")
+        w.invalidate()
+        frame(mut w, app)
+        let pane = panel_box().child("pane").index(1)
+        assert w.rect_of(pane.child("ended")) is .None
+        // The loop reports the end of the shell with this message.
+        send(mut app, .TermExited { thread: 1, code: .Some(3), signal: .None })
+        assert app.terms.items[0].ended == "The shell ended with status 3."
+        w.invalidate()
+        frame(mut w, app)
+        // The last screen stays, with the line and the button under it.
+        assert w.rect_of(term_id(1)) is .Some(_)
+        assert app.terms.items[0].panel.text().contains("last words")
+        assert w.rect_of(pane.child("ended").child("line")) is .Some(_)
+        click(mut w, mut app, pane.child("ended").child("start"))
+        // The old terminal waits for its end, and the thread waits for a new one.
+        assert app.terms.items.is_empty()
+        assert app.terms.dead.len() == 1 && app.terms.wanted == [1u64]
+        // The loop never ends one shell and starts one in the same turn.
+        assert loop_turn(mut app)
+        assert app.terms.dead.is_empty() && app.terms.items.is_empty() && app.terms.starts == 1
+        assert loop_turn(mut app)
+        assert app.terms.items.len() == 1 && app.terms.starts == 2
+        assert app.terms.items[0].ended == ""
+        assert !app.terms.items[0].panel.text().contains("last words")
+        // The end of a thread that has no terminal changes nothing.
+        send(mut app, .TermExited { thread: 5, code: .Some(0), signal: .None })
+        assert app.terms.items.len() == 1
+    }
+}
+
+test "a deleted thread closes its terminal, and the end of the app closes all" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        send(mut app, .ToggleTerminal)
+        send(mut app, .Select { index: 1 })
+        send(mut app, .ToggleTerminal)
+        send(mut app, .Select { index: 2 })
+        send(mut app, .ToggleTerminal)
+        assert loop_turn(mut app)
+        assert app.terms.items.len() == 3
+        // Delete thread 2, which is not the selected one.
+        send(mut app, .DeleteThread { id: 2 })
+        assert app.terms.items.len() == 3
+        send(mut app, .DeleteThread { id: 2 })
+        assert app.terms.find(2) is .None
+        assert app.terms.items.len() == 2 && app.terms.dead.len() == 1
+        assert !app.terms.shown.contains(2)
+        assert loop_turn(mut app)
+        assert app.terms.dead.is_empty()
+        // A thread that waits for its terminal and is deleted gets none.
+        send(mut app, .Select { index: 3 })
+        send(mut app, .ToggleTerminal)
+        let id = app.threads[app.selected].id
+        assert app.terms.wanted == [id]
+        send(mut app, .DeleteThread { id })
+        send(mut app, .DeleteThread { id })
+        assert app.terms.wanted.is_empty()
+        assert !loop_turn(mut app)
+        assert app.terms.items.len() == 2
+        app.close_terminals()
+        assert app.terms.items.is_empty() && app.terms.dead.is_empty()
+    }
+}
+
+test "a drag of the top edge changes the height of the panel within its limits" {
+    assert term_height(TERM_H, WINDOW_H) == TERM_H
+    assert term_height(10.0, WINDOW_H) == TERM_MIN_H
+    assert term_height(5000.0, WINDOW_H) == WINDOW_H - TOPBAR_H - COMPOSER_REST_H - TERM_CHAT_MIN_H
+    assert term_height(5000.0, 2000.0) == 2000.0 * TERM_MAX_SHARE
+    // A window with little room gives the panel less than its least height.
+    assert term_height(TERM_H, WINDOW_MIN_H) < TERM_MIN_H
+    assert term_height(TERM_H, WINDOW_MIN_H) > 0.0
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        send(mut app, .ToggleTerminal)
+        send(mut app, .TermDrag { step: .Start })
+        send(mut app, .TermDrag { step: .Move { dy: -60.0 } })
+        assert app.term_h() == TERM_H + 60.0
+        send(mut app, .TermDrag { step: .Move { dy: 40.0 } })
+        assert app.term_h() == TERM_H - 40.0
+        send(mut app, .TermDrag { step: .Move { dy: 900.0 } })
+        assert app.term_h() == TERM_MIN_H
+        send(mut app, .TermDrag { step: .Move { dy: -100.0 } })
+        send(mut app, .TermDrag { step: .End })
+        assert app.terms.height == TERM_H + 100.0
+        // A move with no drag in progress changes nothing.
+        send(mut app, .TermDrag { step: .Move { dy: 50.0 } })
+        assert app.terms.height == TERM_H + 100.0
+        let w = open_scene(app)
+        let .Some(panel) = w.rect_of(panel_box()) else { assert false; return }
+        assert panel.h == TERM_H + 100.0
+        let .Some(edge) = w.rect_of(panel_box().child("edge")) else { assert false; return }
+        assert edge.y == panel.y && edge.h == TERM_EDGE_H
+    }
+}
+
+test "the settings keep the height of the panel" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let data = dir.join("data")?
+        let app = start_app(Args { replay: .Some("pkg/agent/testdata/claude-text.jsonl") }, "/", "/home/me", data)
+        app.terms.mode = .Blank
+        assert app.terms.height == TERM_H
+        send(mut app, .ToggleTerminal)
+        send(mut app, .TermDrag { step: .Start })
+        send(mut app, .TermDrag { step: .Move { dy: -72.0 } })
+        send(mut app, .TermDrag { step: .End })
+        assert app.warnings.is_empty()
+        let again = start_app(Args { replay: .Some("pkg/agent/testdata/claude-text.jsonl") }, "/", "/home/me", data)
+        assert again.terms.height == TERM_H + 72.0
+        // The panel itself starts hidden, and no shell starts with the app.
+        assert !again.term_shown() && again.terms.wanted.is_empty()
+    }
+}
+
+test "a terminal takes the colors of the theme of the app" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        send(mut app, .ToggleTerminal)
+        let _ = loop_turn(mut app)
+        assert term_theme(true).dark && !term_theme(false).dark
+        // The theme message reaches each terminal, and the panel still draws.
+        send(mut app, .ToggleTheme)
+        assert !app.dark
+        let w = open_scene(app)
+        assert w.rect_of(term_id(1)) is .Some(_)
+    }
+}
+
+/// The node that the last focus command of `cmds` names.
+priv fn focus_of(mut cmds: ui.Cmds<Msg>) -> ui.Id {
+    let found = ui.Id.none()
+    while cmds.pop() is .Some(effect) {
+        if effect is .Focus { key } {
+            if found.is_none() { found = key }
+        }
+    }
+    found
+}
+
+test "show gives the keyboard to the terminal, and hide gives it to the composer" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, .ToggleTerminal, mut cmds)
+        assert focus_of(mut cmds) == term_id(1)
+        let _ = loop_turn(mut app)
+        // The window tells the terminal that it has the keyboard.
+        on(mut app, .Term { thread: 1, input: term_in(plain_event(.Focus)) }, mut cmds)
+        assert app.term_focused() && app.terms.had_keys
+        on(mut app, .ToggleTerminal, mut cmds)
+        assert focus_of(mut cmds) == composer_id()
+        assert !app.term_focused()
+        // The loop gives the keyboard to the composer when the terminal is out of view.
+        assert app.terms.had_keys && !app.term_shown()
+        on(mut app, .ComposerFocus { on: true }, mut cmds)
+        assert !app.terms.had_keys
+    }
+}
+
+test "the end of a drag gives the keyboard back to the part that had it" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, .ToggleTerminal, mut cmds)
+        let _ = loop_turn(mut app)
+        let _ = focus_of(mut cmds)
+        on(mut app, .ComposerFocus { on: true }, mut cmds)
+        on(mut app, .TermDrag { step: .Start }, mut cmds)
+        on(mut app, .TermDrag { step: .End }, mut cmds)
+        assert focus_of(mut cmds) == composer_id()
+        on(mut app, .Term { thread: 1, input: term_in(plain_event(.Focus)) }, mut cmds)
+        on(mut app, .TermDrag { step: .Start }, mut cmds)
+        // The press on the edge takes the keyboard from the terminal.
+        on(mut app, .Term { thread: 1, input: term_in(plain_event(.Blur)) }, mut cmds)
+        on(mut app, .TermDrag { step: .End }, mut cmds)
+        assert focus_of(mut cmds) == term_id(1)
+    }
+}
+
+test "the pointer over the top edge asks for the resize pointer" {
+    provide { std.sys.Host, suture.agent.Native, pty.PtySys, std.os.Libc } {
+        let app = term_app()
+        let w = open_scene(app)
+        input(mut w, mut app, cmd('j'))
+        let _ = loop_turn(mut app)
+        w.invalidate()
+        frame(mut w, app)
+        let .Some(edge) = w.rect_of(panel_box().child("edge")) else { assert false; return }
+        assert !app.terms.edge
+        input(mut w, mut app, .Move { x: edge.x + 200.0, y: edge.y + 2.0 })
+        assert app.terms.edge
+        input(mut w, mut app, .Move { x: edge.x + 200.0, y: edge.y - 120.0 })
+        assert !app.terms.edge
+        // A press and a move on the edge change the height.
+        input(mut w, mut app, .Move { x: edge.x + 200.0, y: edge.y + 2.0 })
+        input(mut w, mut app, .Down { x: edge.x + 200.0, y: edge.y + 2.0 })
+        input(mut w, mut app, .Move { x: edge.x + 200.0, y: edge.y - 48.0 })
+        input(mut w, mut app, .Up { x: edge.x + 200.0, y: edge.y - 48.0 })
+        assert app.terms.height == TERM_H + 50.0
+        assert !app.terms.dragging
+    }
+}
+
+test "the steps of --play read keys, text, clicks, drags and waits" {
+    assert parse_key("cmd+j") == .Some((ui.KeyIn.Char { ch: 'j' }, ui.Mods { cmd: true }))
+    assert parse_key("cmd+shift+l") == .Some((ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }))
+    assert parse_key("enter") == .Some((ui.KeyIn.Enter, ui.Mods {}))
+    assert parse_key("cmd") is .None
+    assert parse_key("cmd+nothing") is .None
+    let steps = parse_play("key:cmd+j; type:echo a:b ;click:terminal;click:composer;drag:-80;wait:250;")
+    assert steps == .Ok([
+        PlayStep.Key { key: .Char { ch: 'j' }, mods: ui.Mods { cmd: true } }
+        PlayStep.Type { text: "echo a:b" }
+        PlayStep.Click { target: .Terminal }
+        PlayStep.Click { target: .Composer }
+        PlayStep.Drag { dy: -80.0 }
+        PlayStep.Wait { ms: 250 }
+    ])
+    assert parse_play("click:nowhere") == .Err("click:nowhere")
+    assert parse_play("jump") == .Err("jump")
+    assert parse_play("wait:soon") == .Err("wait:soon")
+    assert parse_args(["--play", "key:cmd+j", "--terminal", "--term-run", "ls"]) == Args { play: "key:cmd+j", terminal: true, term_run: "ls" }
+}

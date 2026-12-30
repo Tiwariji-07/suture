@@ -310,3 +310,78 @@ pub fn diff_theme(dark: bool, place: DiffPlace) -> suture.diffview.Theme {
     }
     t
 }
+
+/// Where a Markdown document sits: a reply on the canvas, the bubble of a user message, or
+/// the text of a thinking block.
+@derive(Copy, Eq, Show)
+pub enum MdLook { Reply, Bubble, Quiet }
+
+/// The colors of a Markdown document. Every color comes from the palette of the app. The code
+/// colors and the sizes are those of `suture.mdview`, which follow the same T3 Code styles.
+pub fn md_theme(dark: bool, look: MdLook) -> suture.mdview.Theme {
+    let p = palette(dark)
+    let t = if dark { suture.mdview.Theme.dark() } else { suture.mdview.Theme.light() }
+    let surface = if look == .Bubble { p.message } else { p.bg }
+    let ink = match look {
+        .Reply => p.fg_soft
+        .Bubble => p.fg
+        .Quiet => p.muted
+    }
+    let strong = if look == .Quiet { p.muted } else { p.fg }
+    // A code block on the canvas has the fill of tool output. On a bubble it is a tint.
+    let block = if look == .Bubble { ui.Color.over_srgb(surface, p.fg, 0.06) } else { p.code_bg }
+    t.colors = suture.mdview.Colors {
+        text: ink
+        heading: strong
+        muted: p.muted
+        link: p.info
+        code_fg: strong
+        code_bg: ui.Color.over_srgb(surface, p.fg, 0.1)
+        block_fg: p.fg
+        block_bg: block
+        block_border: if dark { ui.Color.clear() } else { ui.Color.over_srgb(surface, p.border, 0.7) }
+        block_label: ui.Color.over_srgb(block, p.fg, 0.72)
+        quote_bar: ui.Color.over_srgb(surface, ink, 0.35)
+        // A border is too faint for a rule on a dark surface.
+        rule: if dark { p.muted } else { p.border }
+        table_line: if dark { ui.Color.over_srgb(surface, p.fg, 0.1) } else { ui.Color.over_srgb(surface, p.border, 0.6) }
+        marker: ink
+        check_border: p.muted
+        check_fill: p.info
+        check_mark: p.bg
+        button_fg: p.muted
+        button_hover: p.accent
+    }
+    t
+}
+
+/// The first font slot of the Markdown view: italic, then bold italic. The terminal panel
+/// binds `ui.FACE_USER + 8` to `+ 11`.
+pub const MD_FIRST_FACE: u8 = ui.FACE_USER
+
+/// Time that a code block shows the check mark after a copy.
+pub const COPIED_MS: i64 = 1400
+
+// Terminal panel: `DEFAULT_THREAD_TERMINAL_HEIGHT`, `MIN_DRAWER_HEIGHT` and
+// `MAX_DRAWER_HEIGHT_RATIO` of T3 Code.
+pub const TERM_H: f32 = 280.0
+pub const TERM_MIN_H: f32 = 180.0
+pub const TERM_MAX_SHARE: f32 = 0.75
+/// Room that the panel leaves for the messages between the header and the composer.
+pub const TERM_CHAT_MIN_H: f32 = 80.0
+/// Height of the strip at the top edge that changes the height of the panel.
+pub const TERM_EDGE_H: f32 = 6.0
+/// Room between the edge of the panel and the terminal grid.
+pub const TERM_PAD: f32 = 8.0
+/// Height of the row under a terminal whose shell ended.
+pub const TERM_BAR_H: f32 = 40.0
+/// Height of the composer with one line of text, with the room under it.
+pub const COMPOSER_REST_H: f32 = 124.0
+
+/// The colors and the font of the terminal panel. They are the terminal colors of T3 Code,
+/// whose ground and text are the `--background` and `--foreground` of the palette.
+pub fn term_theme(dark: bool) -> suture.termview.Theme {
+    let t = if dark { suture.termview.Theme.dark() } else { suture.termview.Theme.light() }
+    t.pad = TERM_PAD
+    t
+}

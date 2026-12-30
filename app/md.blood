@@ -1,0 +1,486 @@
+/// The Markdown documents of the message list. Each text part of a message has one
+/// `suture.mdview.Document`. `App.sync_docs` keeps the documents in step with the messages
+/// after each message of `on`, and `draw` only paints them.
+namespace suture
+
+/// Names one code block of one text part.
+@derive(Copy, Eq, Show)
+pub struct CodeRef {
+    pub key: CardKey
+    pub id: u64
+}
+
+/// The document of one part of a message.
+pub struct PartDoc {
+    pub part: u64
+    pub look: MdLook
+    pub doc: suture.mdview.Document
+    /// Bytes of the part text that the document holds.
+    pub fed: u64
+    /// Distance from the top of the message column to the top of the document, as the last
+    /// frame showed it. Negative while no frame showed the document.
+    pub top: f32 = -1.0
+    /// Width of the widest line, for the bubble of a user message.
+    pub wide: f32 = 0.0
+    /// The number of this document among all that the app made. A document that takes
+    /// the place of another one has another number, so its message draws again.
+    pub made: u64 = 0
+}
+
+/// The part of the message column of a thread that `draw` shows: its top as a distance
+/// from the top of the column, and its height. A height of zero means that no frame gave a
+/// scroll position, and `draw` then shows all.
+@derive(Copy, Eq, Show)
+pub struct ViewPart {
+    pub top: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// The documents of one thread.
+pub struct ThreadDocs {
+    pub thread: u64
+    /// What `draw` shows. Each thread has its own message list with its own scroll
+    /// position, so each one keeps its own part. The loop sets it after each turn.
+    pub view: ViewPart = ViewPart {}
+    /// One list for each message: the parts that have a document, in their order.
+    pub msgs: Vec<Vec<PartDoc>> = []
+    /// The column width and the fonts that the layouts are for.
+    pub w: f32 = 0.0
+    pub fonts: u64 = 0
+}
+
+/// All Markdown state of the window.
+pub struct Markdown {
+    pub threads: Vec<ThreadDocs> = []
+    /// One theme for each `MdLook`, in the order of `look_ix`. Empty before the first use.
+    pub looks: Vec<suture.mdview.Theme> = []
+    /// The theme flag that `looks` are for.
+    pub dark: bool = true
+    /// The font slots that the window has. `Markdown.bind` sets them.
+    pub faces: suture.mdview.Faces = suture.mdview.Faces {}
+    pub metrics: suture.mdview.Metrics = suture.mdview.Metrics.estimate(suture.mdview.Theme.dark())
+    /// Counts the changes of the fonts. A layout for another number is out of date.
+    pub fonts: u64 = 1
+    /// The code block that shows the check mark after a copy.
+    pub copied: Option<CodeRef> = .None
+    /// Counts the copies, so that only the timer of the last copy takes the check mark away.
+    pub copies: u64 = 0
+    /// How many times a document got only the new end of its text, and how many times a
+    /// document was made from a whole text.
+    pub appends: u64 = 0
+    pub builds: u64 = 0
+}
+
+/// The scroll position counts in steps of this size, so that a small scroll draws no
+/// message again.
+pub const MD_STEP: f32 = 160.0
+/// Room above and below the window that `draw` also shows. A fast scroll moves the list
+/// one frame before the loop reads the new position.
+pub const MD_PAD: f32 = 320.0
+/// `suture.mdview` draws this much above and below the part that it gets.
+priv const MD_OVER: f32 = 200.0
+
+priv fn look_ix(look: MdLook) -> u64 {
+    match look {
+        .Reply => 0
+        .Bubble => 1
+        .Quiet => 2
+    }
+}
+
+/// Makes the themes for the theme flag `dark`, with the font slots of the window.
+pub fn Markdown.restyle(mut md: Markdown, dark: bool) {
+    md.dark = dark
+    md.looks.clear()
+    for look in [MdLook.Reply, MdLook.Bubble, MdLook.Quiet] {
+        let t = md_theme(dark, look)
+        t.faces = md.faces
+        md.looks.push(move t)
+    }
+}
+
+/// Binds the italic fonts in the window and measures all fonts there. Call it one time
+/// when the window is open, then `App.sync_docs`.
+pub fn Markdown.bind(mut md: Markdown, mut sh: ui.Window) needs { ui.WindowHost } {
+    md.faces = suture.mdview.bind_fonts(mut sh, MD_FIRST_FACE)
+    let dark = md.dark
+    md.restyle(dark)
+    md.metrics = suture.mdview.Metrics.from_window(sh, md.looks[0])
+    md.fonts += 1
+}
+
+/// Index of the documents of the thread with `id`.
+pub fn Markdown.slot(md: Markdown, id: u64) -> Option<u64> {
+    for i in 0..md.threads.len() {
+        if md.threads[i].thread == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the document of the part `key` is: the index of its thread in `threads` and its
+/// index in the list of its message.
+pub fn Markdown.find(md: Markdown, key: CardKey) -> Option<(u64, u64)> {
+    let .Some(k) = md.slot(key.thread) else { return .None }
+    if key.msg >= md.threads[k].msgs.len() { return .None }
+    for j in 0..md.threads[k].msgs[key.msg].len() {
+        if md.threads[k].msgs[key.msg][j].part == key.part { return .Some((k, j)) }
+    }
+    .None
+}
+
+/// Forgets the documents of the thread with `id`.
+pub fn Markdown.drop_thread(mut md: Markdown, id: u64) {
+    md.threads.retain { t => t.thread != id }
+    if md.copied is .Some(c) {
+        if c.key.thread == id { md.copied = .None }
+    }
+}
+
+/// What `draw` shows of one document.
+@derive(Copy, Eq, Show)
+pub enum Shown {
+    All
+    /// The document is out of view. An empty box of its height takes its place.
+    Hidden
+    /// The part from `top` to `bottom`, as distances from the top of the document.
+    Part { top: f32, bottom: f32 }
+}
+
+/// What to show of a document that is `height` points high and starts `top` points below
+/// the top of the message column.
+pub fn ViewPart.shown(view: ViewPart, top: f32, height: f32) -> Shown {
+    if view.h <= 0.0 || top < 0.0 { return .All }
+    let a = view.top - top
+    let b = a + view.h
+    if b < -MD_OVER || a > height + MD_OVER { return .Hidden }
+    if a <= 0.0 && b >= height { return .All }
+    .Part { top: std.num.max(a, 0.0), bottom: std.num.min(b, height) }
+}
+
+/// Gives the selected thread the part of its message column that is in view. Returns true
+/// when the part changed, and `draw` must then run again.
+pub fn App.set_view(mut app: App, view: ViewPart) -> bool {
+    if !app.has_thread() { return false }
+    let .Some(k) = app.md.slot(app.threads[app.selected].id) else { return false }
+    if app.md.threads[k].view == view { return false }
+    app.md.threads[k].view = view
+    true
+}
+
+/// The part of the message column to show for a list that is `list_h` points high and
+/// scrolled by `at` points.
+pub fn view_window(at: f32, list_h: f32) -> ViewPart {
+    let step = std.f32.floor(std.num.max(at, 0.0) / MD_STEP) * MD_STEP
+    let rows = std.f32.ceil(std.num.max(list_h, 1.0) / MD_STEP) * MD_STEP
+    // The column starts below the top pad of the list.
+    ViewPart { top: step - MD_PAD - CHAT_TOP_PAD, h: rows + MD_STEP + MD_PAD * 2.0 }
+}
+
+/// Adds what `draw` reads of the document of `key` to the stamp of its message.
+pub fn Markdown.stamp(md: Markdown, key: CardKey, text: str, mut h: Stamp) {
+    let .Some((k, j)) = md.find(key) else {
+        // No document: `draw` shows the text as it is.
+        h.text(text)
+        return
+    }
+    let d = md.threads[k].msgs[key.msg][j]
+    if d.fed != text.len() {
+        h.text(text)
+        return
+    }
+    h.add(d.made)
+    h.add(d.doc.rev())
+    match md.threads[k].view.shown(d.top, d.doc.height()) {
+        .All => h.add(1)
+        .Hidden => h.add(2)
+        .Part { top, bottom } => {
+            h.add(3)
+            h.add(top.to_u64())
+            h.add(bottom.to_u64())
+        }
+    }
+    if md.copied is .Some(c) {
+        if c.key == key { h.add(c.id + 4) }
+    }
+}
+
+/// Makes each single line break of `text` a hard break, as T3 Code does for a user
+/// message: a line that the user typed stays a line. Lines of a fenced code block stay as
+/// they are.
+pub fn hard_breaks(text: str) -> str {
+    if !text.contains("\n") { return text.clone() }
+    let out = ""
+    let fenced = false
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~")
+        out.push(line)
+        if i + 1 < lines.len() {
+            // A break before an empty line ends a paragraph, and needs no mark.
+            let plain = !fenced && !fence && !trimmed.is_empty() && !lines[i + 1].trim().is_empty()
+            if plain && !line.ends_with("\\") && !line.ends_with("  ") { out.push("  ") }
+            out.push("\n")
+        }
+        if fence { fenced = !fenced }
+    }
+    out
+}
+
+/// True for an address that a click opens in the browser: `http` or `https` with a host,
+/// and no space or control character.
+pub fn opens_in_browser(href: str) -> bool {
+    let rest = if starts_with_scheme(href, "https://") {
+        8u64
+    } else if starts_with_scheme(href, "http://") {
+        7u64
+    } else {
+        return false
+    }
+    if rest >= href.len() { return false }
+    // The host starts with a letter, a digit or the bracket of an IPv6 address.
+    let first = href.byte(rest)
+    let letter = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8)
+    let digit = first >= 48u8 && first <= 57u8
+    if !letter && !digit && first != 91u8 { return false }
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// True when `text` starts with `scheme`, in capital or small letters.
+priv fn starts_with_scheme(text: str, scheme: str) -> bool {
+    if text.len() < scheme.len() { return false }
+    for i in 0..scheme.len() {
+        let b = text.byte(i)
+        let low = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if low != scheme.byte(i) { return false }
+    }
+    true
+}
+
+/// The width of the widest line and shape of a laid out document.
+priv fn natural_width(doc: suture.mdview.Document) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..doc.blocks().len() {
+        let lay = doc.block_layout(i)
+        for r in lay.runs {
+            most = std.num.max(most, r.x + r.w)
+        }
+        for d in lay.decos {
+            most = std.num.max(most, d.x + d.w)
+        }
+    }
+    most
+}
+
+/// Width of the text in the bubble of a user message, for a column that is `column` wide.
+pub fn bubble_text_w(column: f32) -> f32 {
+    std.num.max(std.num.min(column, CHAT_MAX_W * BUBBLE_MAX_FRACTION) - BUBBLE_PAD * 2.0, 40.0)
+}
+
+/// Width of the text of a document with `look` in a column that is `column` wide.
+priv fn look_w(look: MdLook, column: f32) -> f32 {
+    match look {
+        .Reply => column
+        .Bubble => bubble_text_w(column)
+        .Quiet => std.num.max(column - TOOL_BODY_INDENT, 40.0)
+    }
+}
+
+/// Lays out one document for a column that is `column` wide.
+priv fn lay(mut d: PartDoc, column: f32, theme: suture.mdview.Theme, metrics: suture.mdview.Metrics) {
+    d.doc.layout(look_w(d.look, column), theme, metrics)
+    if d.look == .Bubble {
+        // The advance tables have no kerning, so the bubble gets a little more room.
+        d.wide = std.num.min(std.f32.ceil(natural_width(d.doc)) + 2.0, look_w(.Bubble, column))
+    }
+}
+
+/// What `feed` did to a document.
+@derive(Copy, Eq, Show)
+priv enum Fed { Same, Grew, Made, Ended }
+
+/// Makes one document agree with `text`. `live` is true while the turn can still add text.
+priv fn feed(mut d: PartDoc, text: str, live: bool) -> Fed {
+    let out = Fed.Same
+    if d.fed != text.len() {
+        let grows = d.look != .Bubble && d.fed > 0 && text.len() > d.fed && text.is_char_boundary(d.fed) && text[0..d.fed] == d.doc.text()
+        if grows {
+            // Only the new end of the text goes in, and only the end is parsed again.
+            d.doc.append(text[d.fed..text.len()])
+            out = .Grew
+        } else if d.look == .Bubble {
+            d.doc = suture.mdview.Document.from_text(hard_breaks(text))
+            d.top = -1.0
+            out = .Made
+        } else {
+            d.doc = suture.mdview.Document.new()
+            d.doc.append(text)
+            d.top = -1.0
+            out = .Made
+        }
+        d.fed = text.len()
+    }
+    if !live && d.doc.is_streaming() {
+        d.doc.finish()
+        if out == .Same { out = .Ended }
+    }
+    out
+}
+
+/// Makes the documents of the selected thread agree with its messages: one document for
+/// each text part and for each open thinking block. A document whose text grew gets only
+/// the new text. A document is laid out again only when its text, the width of the column
+/// or the fonts changed. `on` calls this after each message. Code that changes a thread
+/// with no message calls it too.
+pub fn App.sync_docs(mut app: App) {
+    if !app.has_thread() { return }
+    if app.md.looks.is_empty() || app.md.dark != app.dark { app.md.restyle(app.dark) }
+    let t = app.selected
+    let id = app.threads[t].id
+    let k = match app.md.slot(id) {
+        .Some(at) => at
+        .None => {
+            app.md.threads.push(ThreadDocs { thread: id })
+            app.md.threads.len() - 1
+        }
+    }
+    let column = app.column_w()
+    let all = app.md.threads[k].w != column || app.md.threads[k].fonts != app.md.fonts
+    app.md.threads[k].w = column
+    app.md.threads[k].fonts = app.md.fonts
+    let count = app.threads[t].messages.len()
+    let running = app.threads[t].status == .Running || app.threads[t].status == .WaitingApproval
+    app.md.threads[k].msgs.truncate(count)
+    while app.md.threads[k].msgs.len() < count { app.md.threads[k].msgs.push([]) }
+    for m in 0..count {
+        let live = running && m + 1 == count
+        let user = app.threads[t].messages[m].role == .User
+        // The documents of a message keep the order of its parts, so one walk pairs them.
+        let j: u64 = 0
+        for p in 0..app.threads[t].messages[m].parts.len() {
+            let look: MdLook = match app.threads[t].messages[m].parts[p] {
+                .Text { .. } => if user { .Bubble } else { .Reply }
+                .Thinking { .. } => {
+                    if !app.open.contains(CardKey { thread: id, msg: m, part: p }) { continue }
+                    .Quiet
+                }
+                .Tool { .. } => continue
+            }
+            let have = j < app.md.threads[k].msgs[m].len() && app.md.threads[k].msgs[m][j].part == p && app.md.threads[k].msgs[m][j].look == look
+            if !have {
+                // The parts of the message changed from here on, for example a thinking
+                // block opened. The documents after this place are made again.
+                app.md.threads[k].msgs[m].truncate(j)
+                app.md.threads[k].msgs[m].push(PartDoc { part: p, look, doc: suture.mdview.Document.new(), fed: 0 })
+            }
+            let fed = match app.threads[t].messages[m].parts[p] {
+                .Text { md } => feed(mut app.md.threads[k].msgs[m][j], md, live)
+                .Thinking { text } => feed(mut app.md.threads[k].msgs[m][j], text, live)
+                .Tool { .. } => Fed.Same
+            }
+            if fed == .Grew { app.md.appends += 1 }
+            if fed == .Made {
+                app.md.builds += 1
+                app.md.threads[k].msgs[m][j].made = app.md.builds
+            }
+            if fed != .Same || all || !have {
+                lay(mut app.md.threads[k].msgs[m][j], column, app.md.looks[look_ix(look)], app.md.metrics)
+            }
+            j += 1
+        }
+        app.md.threads[k].msgs[m].truncate(j)
+    }
+}
+
+/// Reads from the scene where each document of the selected thread is in the message
+/// column. Returns true when a place changed, and `draw` must then run again.
+pub fn App.read_tops(mut app: App, scene: ui.Scene<Msg>) -> bool {
+    if !app.has_thread() { return false }
+    let id = app.threads[app.selected].id
+    let .Some(k) = app.md.slot(id) else { return false }
+    let column = messages_id(id).child("lane").child("column")
+    let .Some(base) = scene.rect_of(column) else { return false }
+    let changed = false
+    for m in 0..app.md.threads[k].msgs.len() {
+        for j in 0..app.md.threads[k].msgs[m].len() {
+            let key = CardKey { thread: id, msg: m, part: app.md.threads[k].msgs[m][j].part }
+            let look = app.md.threads[k].msgs[m][j].look
+            if scene.rect_of(doc_id(column, key, look)) is .Some(r) {
+                let top = std.num.max(r.y - base.y, 0.0)
+                if std.f32.abs(top - app.md.threads[k].msgs[m][j].top) > 0.5 {
+                    app.md.threads[k].msgs[m][j].top = top
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The text of the code block `code`, or nothing when its document is gone.
+pub fn Markdown.code(md: Markdown, code: CodeRef) -> Option<str> {
+    let .Some((k, j)) = md.find(code.key) else { return .None }
+    let text = md.threads[k].msgs[code.key.msg][j].doc.code(code.id)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// Identity of the box of the document of `key` in the message column `column`.
+pub fn doc_id(column: ui.Id, key: CardKey, look: MdLook) -> ui.Id {
+    let msg = column.index(key.msg)
+    match look {
+        .Reply => msg.child("text").index(key.part)
+        .Bubble => msg.child("user").child("bubble").child("text").index(key.part)
+        .Quiet => msg.child("think").index(key.part).child("body").child("text").child("text").index(key.part)
+    }
+}
+
+/// Draws the text of the part `key`. With a document, it draws the Markdown of the part
+/// that is in view. With no document, it draws `text` as it is.
+pub fn draw_text_part(app: App, key: CardKey, text: str, look: MdLook, p: Palette, mut v: ui.View<Msg>) {
+    let found = app.md.find(key)
+    let .Some((k, j)) = found else {
+        draw_plain(key, text, look, p, mut v)
+        return
+    }
+    let d = app.md.threads[k].msgs[key.msg][j]
+    if d.fed != text.len() || d.look != look {
+        // Code changed the thread and did not call `sync_docs`.
+        draw_plain(key, text, look, p, mut v)
+        return
+    }
+    let height = d.doc.height()
+    let width: ui.Sizing = if look == .Bubble { .Fixed(d.wide) } else { .Fill }
+    let shown = app.md.threads[k].view.shown(d.top, height)
+    if shown == .Hidden {
+        v.col_at("text", key.part, ui.Box { w: width, h: .Fixed(height) }) { mut _v => }
+        return
+    }
+    let copied = if app.md.copied is .Some(c) { if c.key == key { c.id } else { suture.mdview.NO_CODE } } else { suture.mdview.NO_CODE }
+    let vis = match shown {
+        .Part { top, bottom } => suture.mdview.Visible { top, bottom, copied }
+        _ => suture.mdview.Visible { copied }
+    }
+    v.col_at("text", key.part, ui.Box { w: width }) { mut v =>
+        suture.mdview.view(mut v, "md", d.doc, app.md.looks[look_ix(look)], vis,
+            { href => Msg.OpenLink { href: href.clone() } },
+            { id => Msg.CopyCode { code: CodeRef { key, id } } })
+    }
+}
+
+/// Plain wrapped text: a line break starts a new line and Markdown marks stay as they are.
+priv fn draw_plain(key: CardKey, text: str, look: MdLook, p: Palette, mut v: ui.View<Msg>) {
+    let ink = match look {
+        .Reply => p.fg_soft
+        .Bubble => p.fg
+        .Quiet => p.muted
+    }
+    let body = v.style(ui.Style { color: .Some(ink), font: font_body() })
+    v.col_at("text", key.part, ui.Box { w: if look == .Bubble { ui.Sizing.Hug } else { ui.Sizing.Fill } }) { mut v =>
+        v.text_box("plain", text, .Hug, .Hug, body)
+    }
+}

@@ -12,16 +12,22 @@ pub fn messages_id(thread_id: u64) -> ui.Id {
     ui.key("root").child("main").child("thread").index(thread_id).child("msgs")
 }
 
-/// Draws the whole window: the sidebar, a rule, the chat column and, when it is open,
-/// the Changes panel.
+/// Draws the whole window: the sidebar, a rule, the chat column with the terminal panel
+/// at its foot and, when it is open, the Changes panel.
 pub fn draw(app: App, mut v: ui.View<Msg>) {
     let p = palette(app.dark)
     let root = v.style(ui.Style { bg: .Some(p.bg) })
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.NewThread)
+        // T3 Code gives Cmd+N and Cmd+D to its terminal while the terminal has the keyboard
+        // (`terminal.new` and `terminal.split`). This terminal has neither command, so the
+        // two keys do nothing there. All other shortcuts work from the terminal too.
+        if !app.term_focused() {
+            v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.NewThread)
+            v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.ToggleChanges)
+        }
         v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, Msg.ToggleTheme)
-        v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.ToggleChanges)
         v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, Msg.PickFolder)
+        v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods { cmd: true }, Msg.ToggleTerminal)
         for n in 1..=9u64 {
             v.key(ui.KeyIn.Char { ch: 48u32 + n.to_u32() }, ui.Mods { cmd: true }, Msg.SelectNth { n })
         }
@@ -36,6 +42,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                     draw_header(app, p, mut v)
                     draw_messages(app, p, mut v)
                     draw_composer(app, p, mut v)
+                    if app.term_shown() { draw_terminal(app, p, mut v) }
                 }
             }
         }

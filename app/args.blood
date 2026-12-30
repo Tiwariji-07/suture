@@ -23,6 +23,15 @@ pub struct Args {
     /// `--changes`: open the Changes panel. `--split` shows it side by side.
     pub changes: bool = false
     pub split: bool = false
+    /// `--terminal`: show the terminal panel of the selected thread and start its shell.
+    /// Without it, `--demo`, `--stress` and `--screenshot` start no shell.
+    pub terminal: bool = false
+    /// `--term-run TEXT`: with `--terminal` and `--screenshot`, type TEXT and Enter in the
+    /// terminal before the screenshot.
+    pub term_run: str = ""
+    /// `--play STEPS`: with `--screenshot`, give the window these inputs before the
+    /// screenshot, as the user would. `play_usage` lists the steps.
+    pub play: str = ""
     /// `--ask-delete`: show the delete question of the selected thread, for a screenshot.
     pub ask_delete: bool = false
     /// `--wait MS`: off screen, let the agents work for at most MS before the screenshot.
@@ -60,7 +69,7 @@ pub struct Args {
     pub error: Option<str> = .None
 }
 
-pub const USAGE: str = "usage: suture [flags]\n  --cwd DIR          the folder of the first new thread (the default is the current folder)\n  --provider NAME    the provider of the first new thread: claude or codex\n  --worktree         the first new thread works in a new git worktree\n  --data DIR         keep threads and settings in DIR for this run\n                     (the default is $$SUTURE_HOME, or ~/Library/Application Support/Suture)\n  --demo             start with built-in threads and a built-in agent; saves nothing\n  --light, --dark    use this theme, not the theme of the settings\n  --changes          open the Changes panel; --split shows it side by side\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit; saves nothing\n                     unless --data names a folder\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --ask-delete       show the delete question of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the selected thread\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval requests of the turn that --send started\n  --wait MS          with --screenshot: let the agent work for at most MS first\n  --stop-after MS    with --wait: stop the turn after MS\n  --replay PATH      play a recording of an agent in place of a real agent\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
+pub const USAGE: str = "usage: suture [flags]\n  --cwd DIR          the folder of the first new thread (the default is the current folder)\n  --provider NAME    the provider of the first new thread: claude or codex\n  --worktree         the first new thread works in a new git worktree\n  --data DIR         keep threads and settings in DIR for this run\n                     (the default is $$SUTURE_HOME, or ~/Library/Application Support/Suture)\n  --demo             start with built-in threads and a built-in agent; saves nothing\n  --light, --dark    use this theme, not the theme of the settings\n  --changes          open the Changes panel; --split shows it side by side\n  --terminal         show the terminal panel and start the shell of the selected thread\n                     (--demo, --stress and --screenshot start no shell without it)\n  --term-run TEXT    with --terminal and --screenshot: type TEXT and Enter in the terminal\n  --play STEPS       with --screenshot: give the window inputs before the screenshot, with\n                     a ; between two steps: key:cmd+j  type:TEXT  click:terminal\n                     click:composer  click:terminal-button  click:start-shell\n                     drag:DY (the top edge of the terminal)  wait:MS\n  --stress           open one thread with 500 messages and print frame times\n  --messages N       the number of messages for --stress\n  --screenshot PATH  draw the window off screen, write a PNG and exit; saves nothing\n                     unless --data names a folder\n  --size WxH         window size in points, for example 1180x760\n  --thread N         select thread N of the sidebar (1 is the first)\n  --open             open every card of the selected thread\n  --ask-delete       show the delete question of the selected thread\n  --draft TEXT       put TEXT in the composer\n  --send TEXT        send TEXT as a prompt to the selected thread\n  --ticks N          run N steps of the demo stream before the first frame\n  --allow, --deny    answer the approval requests of the turn that --send started\n  --wait MS          with --screenshot: let the agent work for at most MS first\n  --stop-after MS    with --wait: stop the turn after MS\n  --replay PATH      play a recording of an agent in place of a real agent\n  --quit-after MS    close the real window after MS milliseconds\n  --live-shot PATH   write a PNG of the real window when it closes\n  --help             show this text\n"
 
 /// Reads a decimal number. Gives `.None` for an empty text or for a character that is no digit.
 pub fn parse_number(text: str) -> Option<u64> {
@@ -91,7 +100,7 @@ pub fn parse_args(words: Vec<str>) -> Args {
     while i < words.len() {
         let w = words[i]
         let value = if i + 1 < words.len() { Option<str>.Some(words[i + 1].clone()) } else { Option<str>.None }
-        let takes_text = w == "--screenshot" || w == "--live-shot" || w == "--draft" || w == "--send" || w == "--cwd" || w == "--data" || w == "--replay" || w == "--provider" || w == "--size"
+        let takes_text = w == "--screenshot" || w == "--live-shot" || w == "--draft" || w == "--send" || w == "--cwd" || w == "--data" || w == "--replay" || w == "--provider" || w == "--size" || w == "--term-run" || w == "--play"
         let takes_number = w == "--thread" || w == "--ticks" || w == "--messages" || w == "--quit-after" || w == "--wait" || w == "--stop-after"
         let takes_value = takes_text || takes_number
         if takes_value {
@@ -105,6 +114,10 @@ pub fn parse_args(words: Vec<str>) -> Args {
                 a.live_shot = .Some(val)
             } else if w == "--draft" {
                 a.draft = val
+            } else if w == "--term-run" {
+                a.term_run = val
+            } else if w == "--play" {
+                a.play = val
             } else if w == "--send" {
                 a.send = val
             } else if w == "--cwd" {
@@ -163,6 +176,8 @@ pub fn parse_args(words: Vec<str>) -> Args {
             a.worktree = true
         } else if w == "--ask-delete" {
             a.ask_delete = true
+        } else if w == "--terminal" {
+            a.terminal = true
         } else if w == "--changes" {
             a.changes = true
         } else if w == "--split" {
@@ -210,6 +225,9 @@ pub fn start_app(a: Args, cwd: str, home: str, data: str) -> App
     } else {
         .Live
     }
+    // A run for a demo, a measurement or a screenshot starts no shell, unless a flag asks.
+    let quiet = a.demo || a.stress || a.screenshot is .Some(_)
+    app.terms.mode = if a.terminal || !quiet { .Shell } else { .Off }
     let cmds = ui.Cmds.new<Msg>()
     if a.stress {
         app.threads = [stress_thread(1, a.messages)]
@@ -266,12 +284,14 @@ pub fn start_app(a: Args, cwd: str, home: str, data: str) -> App
     if a.open { app.open = all_cards(app, app.selected) }
     if a.split { app.changes.split = true }
     if a.changes { on(mut app, .ToggleChanges, mut cmds) }
+    if a.terminal { on(mut app, .ToggleTerminal, mut cmds) }
     if a.ask_delete && app.has_thread() { on(mut app, .DeleteThread { id: app.threads[app.selected].id }, mut cmds) }
     if !a.draft.is_empty() {
         app.composer.insert(a.draft.replace("\\n", "\n"))
         app.composer_focused = true
     }
     app.sync_cards()
+    app.sync_docs()
     app
 }
 

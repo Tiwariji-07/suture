@@ -1,0 +1,415 @@
+/// Tests for the Markdown documents of the message list: how `on` keeps them in step with
+/// the messages, the link rule, the copy button of a code block and what `draw` shows.
+namespace suture
+
+/// The text that the document of the part `part` of message `msg` of thread 1 holds.
+priv fn doc_text(app: App, msg: u64, part: u64) -> str {
+    let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg, part }) else { return "<no document>" }
+    app.md.threads[k].msgs[msg][j].doc.text().to_owned()
+}
+
+/// The change count of the document of the part `part` of message `msg` of thread 1.
+priv fn doc_rev(app: App, msg: u64, part: u64) -> u64 {
+    let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg, part }) else { return 0 }
+    app.md.threads[k].msgs[msg][j].doc.rev()
+}
+
+/// An app whose one thread has a prompt and a complete reply with the text `reply`.
+priv fn reply_app(reply: str) -> App {
+    let app = new_app()
+    app.threads[0].push_user("go")
+    app.threads[0].apply(.TextDelta { text: reply.clone() })
+    app.threads[0].apply(.TurnCompleted)
+    app.sync_docs()
+    app
+}
+
+/// Identity of the box of the reply text of message 1 of thread 1.
+priv fn reply_box() -> ui.Id {
+    doc_id(messages_id(1).child("lane").child("column"), CardKey { thread: 1, msg: 1, part: 0 }, .Reply)
+}
+
+priv const SAMPLE: str = "# Title\n\nSee [the docs](https://example.com/docs) and [mail](mailto:a@example.com).\n\n```python\nprint(1)\n```\n"
+
+test "a delta extends the document of its part, and only the new text goes in" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        type_text(mut app, "Tell me about the theme")
+        send(mut app, .Send)
+        // The prompt has its document as soon as it is in the thread.
+        assert doc_text(app, 0, 0) == "Tell me about the theme"
+        assert app.md.builds == 1 && app.md.appends == 0
+        // The canned stream adds a few bytes for each step of the timer.
+        let made = app.md.builds
+        let steps: u64 = 0
+        let longest: u64 = 0
+        for _ in 0..400u64 {
+            if app.threads[0].status != .Running { break }
+            send(mut app, .Tick)
+            steps += 1
+            // After each message, every text part and its document hold the same text.
+            for m in 0..app.threads[0].messages.len() {
+                for p in 0..app.threads[0].messages[m].parts.len() {
+                    if app.threads[0].messages[m].parts[p] is .Text { md } {
+                        assert doc_text(app, m, p) == md
+                        longest = std.num.max(longest, md.len())
+                    }
+                }
+            }
+        }
+        assert steps > 10 && longest > 40
+        // Each text part was made one time. All other changes were appends.
+        let parts: u64 = 0
+        for m in app.threads[0].messages {
+            for part in m.parts {
+                if part is .Text { .. } { parts += 1 }
+            }
+        }
+        assert app.md.builds == parts
+        assert app.md.builds - made < app.md.appends
+    }
+}
+
+test "a message that changes no text lays out no document again" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = reply_app(SAMPLE)
+        let rev = doc_rev(app, 1, 0)
+        let builds = app.md.builds
+        assert rev > 0
+        send(mut app, .ToggleTheme)
+        send(mut app, .ComposerFocus { on: true })
+        send(mut app, .JumpToBottom)
+        send(mut app, .Resized { w: WINDOW_W, h: WINDOW_H - 100.0 })
+        assert doc_rev(app, 1, 0) == rev
+        assert app.md.builds == builds && app.md.appends == 0
+        // Another width of the column lays the documents out again, with the same text.
+        send(mut app, .Resized { w: WINDOW_W - 300.0, h: WINDOW_H })
+        assert doc_rev(app, 1, 0) > rev
+        assert app.md.builds == builds
+        // The new width is laid out one time.
+        let after = doc_rev(app, 1, 0)
+        send(mut app, .JumpToBottom)
+        assert doc_rev(app, 1, 0) == after
+    }
+}
+
+test "a text that does not start with the old text makes its document again" {
+    let app = reply_app("first text")
+    assert doc_text(app, 1, 0) == "first text"
+    let stamp = message_stamp(app, 1, 1, app.threads[0].messages[1])
+    app.threads[0].messages[1].parts[0] = suture.model.Part.Text { md: "other words here" }
+    let builds = app.md.builds
+    // Before the documents agree with the thread, the stamp reads the text itself.
+    assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != stamp
+    app.sync_docs()
+    assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != stamp
+    assert doc_text(app, 1, 0) == "other words here"
+    assert app.md.builds == builds + 1
+    assert app.md.appends == 0
+}
+
+test "a thread builds its documents when it is first shown" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        // Only the selected thread has documents after the start.
+        assert app.md.threads.len() == 1 && app.md.threads[0].thread == 1
+        assert app.md.find(CardKey { thread: 5, msg: 1, part: 0 }) is .None
+        send(mut app, .Select { index: 4 })
+        let .Some((k, j)) = app.md.find(CardKey { thread: 5, msg: 1, part: 0 }) else { assert false; return }
+        assert app.md.threads[k].msgs[1][j].doc.text().starts_with("Each input asks")
+        assert app.md.threads[k].msgs[1][j].doc.height() > 60.0
+        assert !app.md.threads[k].msgs[1][j].doc.is_streaming()
+        // The thread that the user left keeps its documents.
+        assert app.md.find(CardKey { thread: 1, msg: 1, part: 1 }) is .Some(_)
+        let builds = app.md.builds
+        send(mut app, .Select { index: 0 })
+        send(mut app, .Select { index: 4 })
+        assert app.md.builds == builds
+    }
+}
+
+test "a thinking block has a document only while it is open, and a deleted thread has none" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        app.open = []
+        app.sync_docs()
+        let key = CardKey { thread: 1, msg: 1, part: 0 }
+        assert app.md.find(key) is .None
+        send(mut app, .ToggleCard { key })
+        let .Some((k, j)) = app.md.find(key) else { assert false; return }
+        assert app.md.threads[k].msgs[1][j].look == .Quiet
+        // The reply text after the thinking block still has its own document.
+        assert doc_text(app, 1, 1).starts_with("I will read the theme file")
+        send(mut app, .ToggleCard { key })
+        assert app.md.find(key) is .None
+        assert doc_text(app, 1, 1).starts_with("I will read the theme file")
+        send(mut app, .DeleteThread { id: 1 })
+        send(mut app, .DeleteThread { id: 1 })
+        assert app.md.slot(1) is .None
+    }
+}
+
+test "the link rule: only an http or https address opens" {
+    assert opens_in_browser("https://example.com/docs?q=1#top")
+    assert opens_in_browser("http://example.com")
+    assert opens_in_browser("HTTPS://Example.com")
+    assert opens_in_browser("http://127.0.0.1:8080/x")
+    assert opens_in_browser("http://[::1]/x")
+    assert !opens_in_browser("mailto:a@example.com")
+    assert !opens_in_browser("file:///etc/passwd")
+    assert !opens_in_browser("javascript:alert(1)")
+    assert !opens_in_browser("ftp://example.com/file")
+    assert !opens_in_browser("/a/local/path.md")
+    assert !opens_in_browser("example.com")
+    assert !opens_in_browser("https://")
+    assert !opens_in_browser("http:///no-host")
+    assert !opens_in_browser("https://example.com/a b")
+    assert !opens_in_browser("https://example.com/\u{7}")
+    assert !opens_in_browser("httpx://example.com")
+    assert !opens_in_browser("")
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        send(mut app, .OpenLink { href: "https://example.com/docs" })
+        assert app.open_request == .Some("https://example.com/docs")
+        app.open_request = .None
+        send(mut app, .OpenLink { href: "mailto:a@example.com" })
+        send(mut app, .OpenLink { href: "file:///etc/passwd" })
+        send(mut app, .OpenLink { href: "../README.md" })
+        assert app.open_request is .None
+    }
+}
+
+/// The middle of link `n` of the block `block` of the reply, in the scene `w`.
+priv fn link_point(w: ui.Scene<Msg>, app: App, block: u64, n: u64) -> Option<(f32, f32)> {
+    let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg: 1, part: 0 }) else { return .None }
+    let .Some(at) = w.rect_of(reply_box()) else { return .None }
+    let top = app.md.threads[k].msgs[1][j].doc.top(block)
+    let lay = app.md.threads[k].msgs[1][j].doc.block_layout(block)
+    if n >= lay.hits.len() { return .None }
+    let hit = lay.hits[n]
+    .Some((at.x + hit.x + hit.w * 0.5, at.y + top + hit.y + hit.h * 0.5))
+}
+
+test "a click on a link in a reply asks for the browser, and a mail link stays text" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = reply_app(SAMPLE)
+        let w = open_scene(app)
+        assert w.rect_of(reply_box()) is .Some(_)
+        // The paragraph is the second block. Its first link is the web address.
+        let .Some((x, y)) = link_point(w, app, 1, 0) else { assert false; return }
+        input(mut w, mut app, .Move { x, y })
+        input(mut w, mut app, .Down { x, y })
+        input(mut w, mut app, .Up { x, y })
+        assert app.open_request == .Some("https://example.com/docs")
+        app.open_request = .None
+        let .Some((mx, my)) = link_point(w, app, 1, 1) else { assert false; return }
+        input(mut w, mut app, .Move { x: mx, y: my })
+        input(mut w, mut app, .Down { x: mx, y: my })
+        input(mut w, mut app, .Up { x: mx, y: my })
+        assert app.open_request is .None
+    }
+}
+
+test "copy code puts the code on the clipboard and shows the check mark for a short time" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = reply_app(SAMPLE)
+        let key = CardKey { thread: 1, msg: 1, part: 0 }
+        // The code block is the third block of the reply, and its code is node 0 there.
+        let code = CodeRef { key, id: suture.mdview.code_id(2, 0) }
+        let stamp = message_stamp(app, 1, 1, app.threads[0].messages[1])
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, .CopyCode { code }, mut cmds)
+        assert app.copy_request == .Some("print(1)")
+        assert app.md.copied == .Some(code)
+        // A timer takes the check mark away after a short time.
+        let .Some(effect) = cmds.pop() else { assert false; return }
+        if effect is .After { delay_ns, msg } {
+            assert delay_ns == COPIED_MS.to_u64() * 1000000
+            assert msg == Msg.CopyDone { n: 1 }
+        } else {
+            assert false
+        }
+        // The message draws again with the check mark.
+        assert message_stamp(app, 1, 1, app.threads[0].messages[1]) != stamp
+        // A second copy starts the time again: the timer of the first copy changes nothing.
+        app.copy_request = .None
+        send(mut app, .CopyCode { code })
+        assert app.copy_request == .Some("print(1)")
+        send(mut app, .CopyDone { n: 1 })
+        assert app.md.copied == .Some(code)
+        send(mut app, .CopyDone { n: 2 })
+        assert app.md.copied is .None
+        assert message_stamp(app, 1, 1, app.threads[0].messages[1]) == stamp
+        // A block that does not exist copies nothing.
+        app.copy_request = .None
+        send(mut app, .CopyCode { code: CodeRef { key, id: suture.mdview.code_id(9, 0) } })
+        send(mut app, .CopyCode { code: CodeRef { key: CardKey { thread: 7, msg: 0, part: 0 }, id: 0 } })
+        assert app.copy_request is .None && app.md.copied is .None
+    }
+}
+
+test "a click on the copy button of a code block sends the copy message" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = reply_app(SAMPLE)
+        let w = ui.Scene.open<Msg>(512, WINDOW_W, 1200.0)
+        frame(mut w, app)
+        let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg: 1, part: 0 }) else { assert false; return }
+        let .Some(at) = w.rect_of(reply_box()) else { assert false; return }
+        // The code block is the third block. Its button is in the top right corner.
+        let button = app.md.threads[k].msgs[1][j].doc.block_layout(2).buttons[0]
+        let side = app.md.looks[0].sizes.button_height
+        let x = at.x + button.right - side * 0.5
+        let y = at.y + app.md.threads[k].msgs[1][j].doc.top(2) + button.y + side * 0.5
+        input(mut w, mut app, .Move { x, y })
+        input(mut w, mut app, .Down { x, y })
+        input(mut w, mut app, .Up { x, y })
+        assert app.copy_request == .Some("print(1)")
+        assert app.md.copied == .Some(CodeRef { key: CardKey { thread: 1, msg: 1, part: 0 }, id: suture.mdview.code_id(2, 0) })
+    }
+}
+
+test "a user message draws as Markdown and keeps each line that the user typed" {
+    assert hard_breaks("one line") == "one line"
+    assert hard_breaks("a\nb") == "a  \nb"
+    assert hard_breaks("a\n\nb") == "a\n\nb"
+    assert hard_breaks("a  \nb\\\nc") == "a  \nb\\\nc"
+    assert hard_breaks("run:\n```sh\nls\npwd\n```\ndone\nnow") == "run:  \n```sh\nls\npwd\n```\ndone  \nnow"
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = new_app()
+        type_text(mut app, "Fix **this**\nand `that`")
+        send(mut app, .Send)
+        let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg: 0, part: 0 }) else { assert false; return }
+        assert app.md.threads[k].msgs[0][j].look == .Bubble
+        // Two lines of text, and the bubble is as wide as the longer line.
+        let d = app.md.threads[k].msgs[0][j].doc.dump()
+        assert d.contains("b\"this\"") && d.contains(" br") && d.contains("c\"that\"")
+        assert app.md.threads[k].msgs[0][j].wide > 40.0
+        assert app.md.threads[k].msgs[0][j].wide < bubble_text_w(app.column_w())
+        let w = open_scene(app)
+        let column = messages_id(1).child("lane").child("column")
+        let .Some(bubble) = w.rect_of(column.index(0).child("user").child("bubble")) else { assert false; return }
+        assert bubble.w == app.md.threads[k].msgs[0][j].wide + BUBBLE_PAD * 2.0
+    }
+}
+
+test "draw shows only the documents in view, and a hidden one keeps its room" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = start_app(Args { stress: true, messages: 60 }, "", "", "")
+        let w = open_scene(app)
+        let column = messages_id(1).child("lane").child("column")
+        let all = w.node_count()
+        let .Some(first) = w.rect_of(doc_id(column, CardKey { thread: 1, msg: 1, part: 0 }, .Reply)) else { assert false; return }
+        assert first.h > 40.0
+        // With no scroll position from the loop, every document draws.
+        assert w.rect_of(doc_id(column, CardKey { thread: 1, msg: 1, part: 0 }, .Reply).child("md")) is .Some(_)
+        // The loop reads the places and gives the part in view: the top of the list.
+        assert app.read_tops(w)
+        assert !app.read_tops(w)
+        assert app.set_view(view_window(0.0, 600.0))
+        assert !app.set_view(view_window(40.0, 600.0))
+        w.invalidate()
+        frame(mut w, app)
+        assert w.node_count() < all
+        let near = doc_id(column, CardKey { thread: 1, msg: 1, part: 0 }, .Reply)
+        let far = doc_id(column, CardKey { thread: 1, msg: 59, part: 0 }, .Reply)
+        assert w.rect_of(near.child("md")) is .Some(_)
+        assert w.rect_of(far.child("md")) is .None
+        // The box of a hidden document has the same place and size as before.
+        let .Some(same) = w.rect_of(near) else { assert false; return }
+        assert same.h == first.h && same.y == first.y
+        let .Some(kept) = w.rect_of(far) else { assert false; return }
+        assert kept.h > 40.0
+        assert !app.read_tops(w)
+        // A scroll to the end shows the last messages and hides the first ones.
+        assert app.set_view(view_window(kept.y - first.y, 600.0))
+        w.invalidate()
+        frame(mut w, app)
+        assert w.rect_of(near.child("md")) is .None
+        assert w.rect_of(far.child("md")) is .Some(_)
+    }
+}
+
+test "the part of a document in view follows the scroll position in steps" {
+    // No position from the loop, or a document that no frame showed: all of it draws.
+    assert (ViewPart {}).shown(100.0, 50.0) == Shown.All
+    let view = view_window(1000.0, 600.0)
+    assert view.shown(-1.0, 50.0) == Shown.All
+    // A small scroll gives the same part, so no message draws again.
+    assert view_window(1000.0, 600.0) == view_window(1100.0, 600.0)
+    assert view_window(1000.0, 600.0) != view_window(1000.0 + MD_STEP, 600.0)
+    // The part has room above and below the list.
+    assert view.top < 1000.0 - MD_PAD && view.top + view.h > 1600.0 + MD_PAD
+    // In view, far above, far below, and a long document that is partly in view.
+    assert view.shown(1200.0, 80.0) == Shown.All
+    assert view.shown(10.0, 80.0) == Shown.Hidden
+    assert view.shown(9000.0, 80.0) == Shown.Hidden
+    assert view.shown(0.0, 20000.0) == Shown.Part { top: view.top, bottom: view.top + view.h }
+}
+
+test "each thread keeps the part of its own message list" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = demo()
+        assert app.set_view(view_window(300.0, 600.0))
+        send(mut app, .Select { index: 4 })
+        // The other thread has no scroll position yet, so all of it draws.
+        let .Some(other) = app.md.slot(5) else { assert false; return }
+        assert app.md.threads[other].view == ViewPart {}
+        send(mut app, .Select { index: 0 })
+        let .Some(first) = app.md.slot(1) else { assert false; return }
+        assert app.md.threads[first].view == view_window(300.0, 600.0)
+    }
+}
+
+test "the Markdown theme takes its colors from the palette of the app" {
+    for dark in [true, false] {
+        let p = palette(dark)
+        let reply = md_theme(dark, .Reply)
+        assert reply.colors.text == p.fg_soft
+        assert reply.colors.heading == p.fg
+        assert reply.colors.link == p.info
+        assert reply.colors.block_bg == p.code_bg
+        let bubble = md_theme(dark, .Bubble)
+        assert bubble.colors.text == p.fg
+        assert bubble.colors.block_bg != p.code_bg
+        assert md_theme(dark, .Quiet).colors.text == p.muted
+        // All three use the same sizes, so a change of theme lays out nothing again.
+        assert reply.sizes == bubble.sizes
+        assert reply.sizes == md_theme(!dark, .Reply).sizes
+    }
+}
+
+test "a replayed reply with Markdown becomes one document with a heading, a table and code" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app("app/testdata/markdown.jsonl")
+        prompt(mut app, "Show me Markdown")
+        pump(mut app, 1)
+        assert app.threads[0].status == .Idle
+        let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg: 1, part: 0 }) else { assert false; return }
+        let d = app.md.threads[k].msgs[1][j].doc.dump()
+        assert d.contains("h1 \"Markdown in a reply\"")
+        assert d.contains("ul tight") && d.contains("ol tight")
+        assert d.contains("table 2x3")
+        assert d.contains("code(python)")
+        assert d.contains("<https://example.com/docs>\"link to the docs\"")
+        // The turn ended, so the document has no open markup left.
+        assert !app.md.threads[k].msgs[1][j].doc.is_streaming()
+        let w = ui.Scene.open<Msg>(512, WINDOW_W, 1400.0)
+        frame(mut w, app)
+        assert w.rect_of(reply_box().child("md")) is .Some(_)
+    }
+}
+
+test "a reply that stops in the middle of a code block still draws the code block" {
+    provide { std.sys.Host, suture.agent.Native } {
+        let app = replay_app("app/testdata/markdown-cut.jsonl")
+        prompt(mut app, "Show me a code block")
+        pump(mut app, 1)
+        // The recording has no end of turn, as an agent that exits early.
+        assert app.threads[0].status == .Failed
+        let .Some((k, j)) = app.md.find(CardKey { thread: 1, msg: 1, part: 0 }) else { assert false; return }
+        let d = app.md.threads[k].msgs[1][j].doc.dump()
+        assert d.contains("code(python) \"def greet(name: str) -> str:\\n    # Say hello.\\n")
+        assert !app.md.threads[k].msgs[1][j].doc.is_streaming()
+        assert app.md.threads[k].msgs[1][j].doc.height() > 300.0
+    }
+}

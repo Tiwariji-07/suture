@@ -19,6 +19,10 @@ priv fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32, 
     for watch in app.turns.watches() {
         sh.fd(watch.fd, Msg.AgentWake { thread: watch.thread })
     }
+    // Each terminal has a descriptor and a timer, also the ones that are out of view.
+    for i in 0..app.terms.items.len() {
+        app.terms.items[i].panel.watch(mut sh, "term-${app.terms.items[i].thread}", Msg.TermWake)
+    }
     if timers && app.turns.streaming() {
         sh.every("demo-stream", std.time.millis(TICK_MS), Msg.Tick)
     }
@@ -33,13 +37,25 @@ priv struct ScrollSync {
     thread: u64 = 0
     was: ScrollPos = ScrollPos { at: 0.0, most: 0.0 }
     rev: u64 = 0
+    /// True after the window got the fonts of the Markdown view.
+    bound: bool = false
+    /// The value of `App.shape` that the places of the documents are for.
+    shape: u64 = 0
+    /// Turns that still read the places of the documents. A change of the list shows in
+    /// the scene one turn later.
+    tops_due: u64 = 3
+    /// True while the window shows the resize pointer for the edge of the terminal panel.
+    edge: bool = false
+    /// Turns until the composer gets the keyboard back from a terminal that went out of
+    /// view. Zero when nothing waits.
+    refocus: u64 = 0
 }
 
 /// Keeps the message list at the newest message while `app.follow` is true, and turns
 /// `app.follow` off when the user scrolls up. `pkg/ui` gives `draw` no scroll position, so
 /// the loop reads it from the scene after each turn.
 priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st: ScrollSync)
-    needs { ui.WindowHost, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     if !app.has_thread() { return }
     let thread = app.threads[app.selected].id
     let id = messages_id(thread)
@@ -54,6 +70,7 @@ priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st
         let now = ScrollPos { at: lw.session.scene.scroll_of(id), most }
         if st.thread != thread {
             st.thread = thread
+            st.tops_due = 3
         } else {
             let follow = follow_next(app.follow, st.was, now)
             if follow != app.follow {
@@ -85,6 +102,20 @@ priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st
             }
         }
         st.was = now
+        // `draw` shows only the Markdown that is in view, so it needs the scroll position
+        // and the place of each document.
+        if lw.session.scene.rect_of(id) is .Some(list) {
+            if app.set_view(view_window(now.at, list.h)) { lw.session.invalidate() }
+        }
+        if st.tops_due > 0 {
+            st.tops_due -= 1
+            if app.read_tops(lw.session.scene) { lw.session.invalidate() }
+        }
+    }
+    if st.shape != app.shape {
+        st.shape = app.shape
+        st.tops_due = 3
+        r.wake_now()
     }
     if st.rev != app.rev {
         // The list changed. The next turn lays it out, and then this function runs again.
@@ -93,9 +124,89 @@ priv fn sync_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st
     }
 }
 
+/// The work after each turn of the loop that needs the window or a service that `on` does
+/// not have: the fonts of the Markdown view, the shells of the terminals, their output,
+/// and the scroll position of the message list.
+priv fn after_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !st.bound && r.is_open(ui.app.MAIN) {
+        st.bound = true
+        // The window exists now: it has the italic fonts and the real advance of each font.
+        let _ = r.with_window(ui.app.MAIN, |mut sh| { app.md.bind(mut sh) })
+        app.sync_docs()
+        app.shape += 1
+        r.invalidate(ui.app.MAIN)
+    }
+    if app.run_terminals() {
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+    }
+    // The terminal sets the pointer of its own area. The edge above it comes after.
+    if st.edge && !app.terms.edge {
+        let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.set_cursor(.Default) })
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    for i in 0..app.terms.items.len() {
+        let thread = app.terms.items[i].thread
+        for event in suture.termview.sync(mut r, ui.app.MAIN, mut app.terms.items[i].panel) {
+            match event {
+                .Exited { code, signal } => {
+                    on(mut app, .TermExited { thread, code, signal }, mut cmds)
+                    r.invalidate(ui.app.MAIN)
+                }
+                // A link in the terminal opens by the rule of a link in a message.
+                .OpenUrl { url } => on(mut app, .OpenLink { href: url.clone() }, mut cmds)
+                _ => {}
+            }
+        }
+    }
+    if app.terms.edge {
+        let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.set_cursor(.ResizeNS) })
+    }
+    st.edge = app.terms.edge
+    // The first time a panel shows, its terminal starts after the message that asked for
+    // the keyboard. It gets the keyboard here, as soon as its node is in the window.
+    if app.keys_due() is .Some(id) {
+        let ready = false
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                defer r.restore_slot(ix, move lw)
+                ready = lw.session.scene.rect_of(term_id(id)) is .Some(_)
+            }
+        }
+        if ready {
+            app.terms.keys_for = .None
+            let _ = r.send(mut app, ui.app.MAIN, Msg.TermWake, { mut s, move m, mut c => {
+                on(mut s, move m, mut c)
+                c.focus(term_id(id))
+            } })
+        } else {
+            r.wake_now()
+        }
+    }
+    // A terminal that had the keyboard went out of view: the panel is hidden, or another
+    // thread is selected. The window gives the keyboard to no node then, so the composer
+    // gets it, one turn later, when the frame without the terminal exists.
+    if app.terms.had_keys && !app.term_shown() && st.refocus == 0 { st.refocus = 2 }
+    if st.refocus > 0 {
+        st.refocus -= 1
+        if st.refocus > 0 {
+            r.wake_now()
+        } else if app.terms.had_keys && !app.term_shown() {
+            app.terms.had_keys = false
+            let _ = r.send(mut app, ui.app.MAIN, Msg.ComposerFocus { on: true }, { mut s, move m, mut c => {
+                on(mut s, move m, mut c)
+                c.focus(composer_id())
+            } })
+        }
+    }
+    sync_scroll(mut r, mut app, mut st)
+}
+
 /// Runs the window until the user closes it.
 priv fn run_window(mut app: App, a: Args) -> u8
-    needs { ui.WindowHost, ui.desktop.Host, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let st = ScrollSync {}
@@ -131,13 +242,18 @@ priv fn run_window(mut app: App, a: Args) -> u8
                 let _ = r.send(mut app, ui.app.MAIN, Msg.FolderPicked { path }, { mut s, move m, mut c => { on(mut s, move m, mut c) } })
             }
         }
-        sync_scroll(mut r, mut app, mut st)
+        if std.mem.take(mut app.open_request) is .Some(href) {
+            // `on` let only an `http` or `https` address through.
+            try { ui.desktop.open_url(href)? } catch { e => app.warn("Could not open the link: ${e}") }
+        }
+        after_turn(mut r, mut app, mut st)
     }
     if a.live_shot is .Some(path) {
         let _ = r.with_window(ui.app.MAIN, |mut sh| { let _ = sh.screenshot(path) })
     }
-    // No agent process stays behind when the window closes.
+    // No agent process and no shell stays behind when the window closes.
     app.turns.close_all()
+    app.close_terminals()
     0u8
 }
 
@@ -166,7 +282,7 @@ priv fn pick_folder(app: App) -> Option<str> needs { ui.desktop.Host } {
 /// `--stop-after` stops the turn. The loop of the window does the same work in a real
 /// window: it watches each descriptor and sends `Msg.AgentWake`.
 priv fn run_agents(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     if a.wait == 0 { return }
     let started = std.sys.Clock.now()
     let stopped = false
@@ -206,7 +322,7 @@ priv const AGENT_POLL_MS: i64 = 20
 
 /// Opens an off-screen window and draws `app` until the frame is stable.
 priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync, turns: u64)
-    needs { ui.WindowHost, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     for _ in 0..turns {
         let go = r.next(
             mut app,
@@ -215,13 +331,13 @@ priv fn settle(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mu
             { mut s, move m, mut c => { on(mut s, move m, mut c) } },
         )
         if !go { return }
-        sync_scroll(mut r, mut app, mut st)
+        after_turn(mut r, mut app, mut st)
     }
 }
 
 /// Draws the window off screen and writes it to `path` as a PNG.
 priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
     defer r.close()
     r.set_quit_policy(.Explicit)
@@ -234,7 +350,10 @@ priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8
     }
     if a.stress { report_stress(mut r, mut app, a, mut st) }
     run_agents(mut r, mut app, a, mut st)
+    if a.terminal { run_terminal(mut r, mut app, a, mut st) }
+    if !a.play.is_empty() { run_play(mut r, mut app, a, mut st) }
     defer app.turns.close_all()
+    defer app.close_terminals()
     if a.wait > 0 && a.open {
         // The cards of the turn did not exist when the flags were read.
         app.open = all_cards(app, app.selected)
@@ -250,6 +369,155 @@ priv fn run_screenshot(mut app: App, a: Args, path: str) -> u8
         return 1u8
     }
     0u8
+}
+
+/// A terminal is quiet after this time with no new output.
+priv const TERM_QUIET_NS: u64 = 700_000_000
+/// The longest wait for the prompt of a shell, and for the output of `--term-run`.
+priv const TERM_LONGEST_NS: u64 = 10_000_000_000
+
+/// Draws frames until the terminal of the selected thread has text and stays quiet.
+priv fn until_quiet(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let last = start
+    let text = ""
+    loop {
+        settle(mut r, mut app, a, mut st, 1)
+        let now = std.sys.Clock.now()
+        if !app.has_thread() { break }
+        let .Some(i) = app.terms.find(app.threads[app.selected].id) else {
+            // The shell did not start, or the loop still has to start it.
+            if app.terms.wanted.is_empty() || now - start > TERM_LONGEST_NS { break }
+            continue
+        }
+        let next = app.terms.items[i].panel.text()
+        if next != text {
+            text = move next
+            last = now
+        }
+        let quiet = !text.trim().is_empty() && now - last > TERM_QUIET_NS
+        if quiet || now - start > TERM_LONGEST_NS || !app.terms.items[i].ended.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Off screen, waits for the prompt of the shell of `--terminal`, types the text of
+/// `--term-run` as the user would, and waits for its output.
+priv fn run_terminal(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    until_quiet(mut r, mut app, a, mut st)
+    if !a.term_run.is_empty() && app.has_thread() {
+        let thread = app.threads[app.selected].id
+        let cmds = ui.Cmds.new<Msg>()
+        let none = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let typed = ui.InputEvent { kind: .Text { text: a.term_run.clone() }, x: 0.0, y: 0.0, rect: none, mods: ui.Mods {}, time_ns: 0 }
+        let enter = ui.InputEvent { kind: .Key { key: .Enter, repeat: false }, x: 0.0, y: 0.0, rect: none, mods: ui.Mods {}, time_ns: 0 }
+        on(mut app, .Term { thread, input: term_in(move typed) }, mut cmds)
+        on(mut app, .Term { thread, input: term_in(move enter) }, mut cmds)
+        // The first frames show the typed text, so the output counts as new text.
+        settle(mut r, mut app, a, mut st, 2)
+        until_quiet(mut r, mut app, a, mut st)
+    }
+    r.invalidate(ui.app.MAIN)
+    settle(mut r, mut app, a, mut st, 4)
+}
+
+/// Gives the off-screen window one input, as the host of a real window does. The scene
+/// routes it, and each message that results goes through `on` with its commands.
+priv fn inject(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, input: ui.Input)
+    needs { ui.WindowHost, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            lw.session.scene.input_with(
+                mut app,
+                input.clone(),
+                { s, mut v => { draw(s, mut v) } },
+                { mut s, move m, move c => {
+                    s.inbox.push(move m)
+                    move c
+                } },
+            )
+            lw.session.invalidate()
+        }
+    }
+    for m in move std.mem.take(mut app.inbox) {
+        let _ = r.send(mut app, ui.app.MAIN, m, { mut s, move m, mut c => { on(mut s, move m, mut c) } })
+    }
+}
+
+/// The middle of the node `id` in the off-screen window.
+priv fn middle_of(mut r: ui.app.Runner<ui.app.Main, Msg>, id: ui.Id) -> Option<(f32, f32)> {
+    let out: Option<(f32, f32)> = .None
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            if lw.session.scene.rect_of(id) is .Some(at) { out = .Some((at.x + at.w * 0.5, at.y + at.h * 0.5)) }
+        }
+    }
+    out
+}
+
+/// Runs the steps of `--play` and prints the state after each one.
+priv fn run_play(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let steps = match parse_play(a.play) {
+        .Ok(steps) => steps
+        .Err(step) => {
+            std.sys.Stdio.eprintln("suture: --play does not know the step \"${step}\"")
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("play: start -> ${play_state(app)}")
+    for step in steps {
+        match step {
+            .Key { key, mods } => inject(mut r, mut app, .Key { key, mods })
+            .Type { text } => inject(mut r, mut app, .Commit { text: text.clone() })
+            .Click { target } => {
+                let thread = if app.has_thread() { app.threads[app.selected].id } else { 0u64 }
+                let id = match target {
+                    .Terminal => term_id(thread)
+                    .Composer => composer_id()
+                    .TerminalButton => ui.key("root").child("main").child("header").child("terminal")
+                    .StartShell => ui.key("root").child("main").child("terminal").child("pane").index(thread).child("none").child("start")
+                }
+                match middle_of(mut r, id) {
+                    .Some((x, y)) => {
+                        inject(mut r, mut app, .Move { x, y })
+                        inject(mut r, mut app, .Down { x, y })
+                        inject(mut r, mut app, .Up { x, y })
+                    }
+                    .None => std.sys.Stdio.eprintln("play: ${step} has no place in the window")
+                }
+            }
+            .Drag { dy } => {
+                match middle_of(mut r, ui.key("root").child("main").child("terminal").child("edge")) {
+                    .Some((x, y)) => {
+                        inject(mut r, mut app, .Move { x, y })
+                        inject(mut r, mut app, .Down { x, y })
+                        inject(mut r, mut app, .Move { x, y: y + dy * 0.5 })
+                        inject(mut r, mut app, .Move { x, y: y + dy })
+                        inject(mut r, mut app, .Up { x, y: y + dy })
+                    }
+                    .None => std.sys.Stdio.eprintln("play: ${step} has no place in the window")
+                }
+            }
+            .Wait { ms } => {
+                let start = std.sys.Clock.now()
+                while (std.sys.Clock.now() - start) / 1000000 < ms {
+                    settle(mut r, mut app, a, mut st, 1)
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+        }
+        settle(mut r, mut app, a, mut st, 4)
+        std.sys.Stdio.eprintln("play: ${step} -> ${play_state(app)}")
+    }
+    r.invalidate(ui.app.MAIN)
+    settle(mut r, mut app, a, mut st, 4)
 }
 
 priv fn ms(ns: u64) -> str {
@@ -274,7 +542,7 @@ priv fn summary(samples: Vec<u64>) -> str {
 /// Measures three kinds of frame on the stress thread and prints the times:
 /// a full rebuild, a rebuild after one streamed piece of text, and a scroll.
 priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: Args, mut st: ScrollSync)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let rounds: u64 = 40
     let rebuild: Vec<u64> = []
     let stream: Vec<u64> = []
@@ -290,6 +558,8 @@ priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: A
         // One piece of streamed text at the end of the thread, as `Turns.tick` adds it.
         let t0 = std.sys.Clock.now()
         app.threads[app.selected].apply(.TextDelta { text: "more " })
+        app.sync_docs()
+        app.shape += 1
         app.rev += 1
         r.invalidate(ui.app.MAIN)
         settle(mut r, mut app, a, mut st, 2)
@@ -348,7 +618,7 @@ priv fn report_stress(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, a: A
 
 /// The executable entry: `blood build suture.main -o build/suture`.
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, suture.agent.Native, ui.desktop.Host.Live } {
+    provide { ui.WindowHost, std.sys.Host, suture.agent.Native, ui.desktop.Host.Live, pty.PtySys, std.os.Libc } {
         let a = parse_args(std.os.args())
         if a.error is .Some(message) {
             std.sys.Stdio.eprintln("suture: ${message}")
@@ -377,7 +647,7 @@ pub fn main() -> u8 {
 
 /// Runs the stress report with no screenshot.
 priv fn run_stress_only(mut app: App, a: Args) -> u8
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio, suture.agent.Native, std.sys.Env, std.sys.Process, std.sys.Fs } {
     let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
     defer r.close()
     r.set_quit_policy(.Explicit)

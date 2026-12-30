@@ -1,0 +1,129 @@
+/// `--play STEPS`: inputs for the off-screen window, for a check of the keyboard, the
+/// pointer and the focus with no window on the screen. Each step goes through the scene and
+/// through `on` as an input of the user does, and prints one line with the state after it.
+namespace suture
+
+/// One step of `--play`.
+@derive(Eq, Show)
+pub enum PlayStep {
+    /// `key:cmd+j`, `key:enter`: one key with its modifiers.
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// `type:TEXT`: text for the node that has the keyboard.
+    Type { text: str }
+    /// `click:terminal`, `click:composer`, `click:terminal-button`, `click:start-shell`: a
+    /// click in the middle of that part.
+    Click { target: PlayTarget }
+    /// `drag:DY`: a drag of the top edge of the terminal panel by DY points. Up is negative.
+    Drag { dy: f32 }
+    /// `wait:MS`: frames for MS milliseconds, for the output of a shell.
+    Wait { ms: u64 }
+}
+
+/// A part of the window that a step can click.
+@derive(Copy, Eq, Show)
+pub enum PlayTarget { Terminal, Composer, TerminalButton, StartShell }
+
+/// Reads one key with its modifiers, for example `cmd+shift+l`, `enter` or `cmd+1`.
+pub fn parse_key(text: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for word in text.split("+") {
+        if word == "cmd" {
+            mods.cmd = true
+        } else if word == "shift" {
+            mods.shift = true
+        } else if word == "opt" || word == "alt" {
+            mods.opt = true
+        } else if word == "ctrl" {
+            mods.ctrl = true
+        } else if word == "enter" {
+            key = .Some(.Enter)
+        } else if word == "escape" {
+            key = .Some(.Escape)
+        } else if word == "backspace" {
+            key = .Some(.Backspace)
+        } else if word == "tab" {
+            key = .Some(.Tab)
+        } else if word == "space" {
+            key = .Some(.Space)
+        } else if word.len() == 1 && word.byte(0) > 32u8 && word.byte(0) < 127u8 {
+            key = .Some(.Char { ch: word.byte(0).to_u32() })
+        } else {
+            return .None
+        }
+    }
+    let .Some(found) = key else { return .None }
+    .Some((found, mods))
+}
+
+/// Reads a whole number with an optional minus sign.
+priv fn parse_signed(text: str) -> Option<f32> {
+    if text.starts_with("-") {
+        let .Some(n) = parse_number(text[1..text.len()]) else { return .None }
+        return .Some(0.0 - n.to_f32())
+    }
+    let .Some(n) = parse_number(text) else { return .None }
+    .Some(n.to_f32())
+}
+
+/// Reads the steps of `--play`. A step that it does not know gives its text as the error.
+pub fn parse_play(text: str) -> Result<Vec<PlayStep>, str> {
+    let out: Vec<PlayStep> = []
+    for piece in text.split(";") {
+        let step = piece.trim()
+        if step.is_empty() { continue }
+        let colon = step.find(":") ?? step.len()
+        if colon == step.len() { return .Err(step) }
+        let verb = step[0..colon]
+        let arg = step[colon + 1..step.len()]
+        if verb == "key" {
+            let .Some((key, mods)) = parse_key(arg) else { return .Err(step) }
+            out.push(.Key { key, mods })
+        } else if verb == "type" {
+            out.push(.Type { text: arg.clone() })
+        } else if verb == "click" {
+            let target: PlayTarget = if arg == "terminal" {
+                .Terminal
+            } else if arg == "composer" {
+                .Composer
+            } else if arg == "terminal-button" {
+                .TerminalButton
+            } else if arg == "start-shell" {
+                .StartShell
+            } else {
+                return .Err(step)
+            }
+            out.push(.Click { target })
+        } else if verb == "drag" {
+            let .Some(dy) = parse_signed(arg) else { return .Err(step) }
+            out.push(.Drag { dy })
+        } else if verb == "wait" {
+            let .Some(ms) = parse_number(arg) else { return .Err(step) }
+            out.push(.Wait { ms })
+        } else {
+            return .Err(step)
+        }
+    }
+    .Ok(out)
+}
+
+/// The last two lines of the terminal of the selected thread that have text.
+priv fn last_lines(app: App) -> str {
+    if !app.has_thread() { return "" }
+    let .Some(i) = app.terms.find(app.threads[app.selected].id) else { return "" }
+    let before = ""
+    let last = ""
+    for line in app.terms.items[i].panel.text().lines() {
+        if !line.trim().is_empty() {
+            before = move last
+            last = line.trim()
+        }
+    }
+    if before.is_empty() { last } else { "${before} | ${last}" }
+}
+
+/// One line about the state that the steps change.
+pub fn play_state(app: App) -> str {
+    let focus = if app.term_focused() { "terminal" } else if app.composer_focused { "composer" } else { "none" }
+    "panel=${app.term_shown()} height=${app.term_h().to_u64()} keyboard=${focus} threads=${app.threads.len()} changes=${app.changes.open} draft=\"${app.composer.text}\" terminal=\"${last_lines(app)}\""
+}

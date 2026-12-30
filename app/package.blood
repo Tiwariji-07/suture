@@ -2,6 +2,8 @@ Package {
     name: "suture"
     version: "0.1.0"
     entry: "suture.main"
+    // The terminal panel gives `std.os.Libc` to the shell of the user.
+    ffi: Ffi {}
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
@@ -12,5 +14,8 @@ Package {
         Dep { name: "suture.gitx", source: .Path { path: "../pkg/gitx" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "suture.diffview", source: .Path { path: "../pkg/diffview" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "suture.termview", source: .Path { path: "../pkg/termview" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "suture.mdview", source: .Path { path: "../pkg/mdview" }, allow_ffi: true }
     ]
 }

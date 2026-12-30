@@ -1,0 +1,402 @@
+/// The terminal panel at the foot of the main column. Each thread has its own terminal.
+///
+/// `on` only decides: it asks for a shell in `Terms.wanted` and puts a panel that must end
+/// in `Terms.dead`. The loop of the window does the work with `App.run_terminals`, because
+/// a shell needs services that `on` does not have. `suture.termview` is the terminal itself.
+namespace suture
+
+/// How a thread gets its terminal.
+@derive(Copy, Eq, Show)
+pub enum TermMode {
+    /// Start the login shell of the user.
+    Shell
+    /// A terminal with no process. For tests.
+    Blank
+    /// Start no shell until the user asks with the button of the panel. For `--demo`,
+    /// `--stress` and `--screenshot`.
+    Off
+}
+
+/// One input event of a terminal, in the form that a `Msg` can hold.
+@derive(Eq, Show)
+pub struct TermIn {
+    pub kind: ui.InputKind
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub mods: ui.Mods
+    pub time_ns: u64
+}
+
+/// The form of an input event that a `Msg` can hold.
+pub fn term_in(move ev: ui.InputEvent) -> TermIn {
+    TermIn { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, mods: ev.mods, time_ns: ev.time_ns, kind: move ev.kind }
+}
+
+priv fn TermIn.event(move t: TermIn) -> ui.InputEvent {
+    ui.InputEvent { x: t.x, y: t.y, rect: ui.Rect.new(0.0, 0.0, t.w, t.h), mods: t.mods, time_ns: t.time_ns, kind: move t.kind }
+}
+
+/// An event with no position, for example a loss of focus.
+priv fn plain_event(move kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+/// The terminal of one thread.
+pub struct Term {
+    pub thread: u64
+    pub panel: suture.termview.Panel
+    /// The folder that the shell started in.
+    pub cwd: str = ""
+    /// One line about the end of the shell. Empty while the shell runs.
+    pub ended: str = ""
+}
+
+/// One line for a thread whose shell did not start.
+@derive(Eq, Show)
+pub struct TermNote {
+    pub thread: u64
+    pub line: str
+}
+
+/// The terminals of all threads and the state of the panel.
+pub struct Terms {
+    pub mode: TermMode = .Blank
+    /// Ids of the threads whose panel shows.
+    pub shown: Vec<u64> = []
+    /// The height that the user gave the panel, in points. `App.term_h` gives the height
+    /// that the window has room for.
+    pub height: f32 = TERM_H
+    pub items: Vec<Term> = []
+    /// Ids of the threads that need a shell. The loop starts them.
+    pub wanted: Vec<u64> = []
+    /// Panels of deleted threads and of shells that the user replaced. The loop ends them.
+    pub dead: Vec<suture.termview.Panel> = []
+    /// Why the shell of a thread did not start.
+    pub notes: Vec<TermNote> = []
+    /// Height of the panel when the drag of its top edge started.
+    pub drag_from: f32 = TERM_H
+    pub dragging: bool = false
+    /// True while the pointer is over the top edge. The loop then shows the resize pointer.
+    pub edge: bool = false
+    /// Counts the terminals that started.
+    pub starts: u64 = 0
+    /// True when the terminal was the last part that got the keyboard, false for the
+    /// composer. A drag of the top edge takes the keyboard away, and gives it back there.
+    pub had_keys: bool = false
+    /// Id of the thread whose terminal must get the keyboard when it is in the window. A
+    /// terminal that the loop still has to start has no node that can take the keyboard,
+    /// so the loop gives it later.
+    pub keys_for: Option<u64> = .None
+}
+
+/// Identity of the terminal of the thread with `thread_id`, for keyboard focus.
+pub fn term_id(thread_id: u64) -> ui.Id {
+    ui.key("root").child("main").child("terminal").child("pane").index(thread_id).child("term")
+}
+
+/// Index of the terminal of the thread with `id`.
+pub fn Terms.find(ts: Terms, id: u64) -> Option<u64> {
+    for i in 0..ts.items.len() {
+        if ts.items[i].thread == id { return .Some(i) }
+    }
+    .None
+}
+
+/// True when the panel shows for the selected thread.
+pub fn App.term_shown(app: App) -> bool {
+    app.has_thread() && !app.panel_covers() && app.terms.shown.contains(app.threads[app.selected].id)
+}
+
+/// True when the terminal of the selected thread has the keyboard.
+pub fn App.term_focused(app: App) -> bool {
+    if !app.term_shown() { return false }
+    match app.terms.find(app.threads[app.selected].id) {
+        .Some(i) => app.terms.items[i].panel.focused()
+        .None => false
+    }
+}
+
+/// The terminal that waits for the keyboard: the one of the selected thread, when its
+/// panel shows and its shell has started.
+pub fn App.keys_due(app: App) -> Option<u64> {
+    let .Some(id) = app.terms.keys_for else { return .None }
+    if !app.term_shown() || app.threads[app.selected].id != id { return .None }
+    let .Some(i) = app.terms.find(id) else { return .None }
+    // A shell that ended takes no input.
+    if !app.terms.items[i].ended.is_empty() || app.terms.items[i].panel.focused() { return .None }
+    .Some(id)
+}
+
+/// The height of the panel that fits a window that is `win_h` points high: at least
+/// `TERM_MIN_H`, and at most 75% of the window or the room that the header, a composer
+/// with one line and a small part of the messages leave.
+pub fn term_height(wanted: f32, win_h: f32) -> f32 {
+    let room = win_h - TOPBAR_H - COMPOSER_REST_H - TERM_CHAT_MIN_H
+    let limit = std.num.max(std.num.min(win_h * TERM_MAX_SHARE, room), TERM_EDGE_H * 4.0)
+    let safe = if std.f32.is_finite(wanted) { wanted } else { TERM_H }
+    std.num.min(std.num.max(std.f32.round(safe), TERM_MIN_H), limit)
+}
+
+/// Height of the panel in the window of now.
+pub fn App.term_h(app: App) -> f32 { term_height(app.terms.height, app.win_h) }
+
+/// Takes the keyboard away from each terminal. A hidden terminal gets no event from the
+/// window, so the app tells it.
+pub fn App.blur_terminals(mut app: App) {
+    for i in 0..app.terms.items.len() {
+        if app.terms.items[i].panel.focused() { app.terms.items[i].panel.input(plain_event(.Blur)) }
+    }
+}
+
+/// Asks the loop for a shell for the thread with `id`, when it has none.
+priv fn App.want_terminal(mut app: App, id: u64) {
+    if app.terms.mode == .Off { return }
+    if app.terms.find(id) is .Some(_) || app.terms.wanted.contains(id) { return }
+    app.terms.notes.retain { n => n.thread != id }
+    app.terms.wanted.push(id)
+}
+
+/// Shows or hides the panel of the selected thread. The first time it shows for a thread,
+/// the thread gets its terminal. A hidden panel keeps its terminal and its content.
+pub fn App.toggle_terminal(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if !app.has_thread() || app.panel_covers() { return }
+    let id = app.threads[app.selected].id
+    if app.terms.shown.contains(id) {
+        app.terms.shown.retain { t => t != id }
+        app.blur_terminals()
+        app.terms.edge = false
+        app.terms.dragging = false
+        app.terms.keys_for = .None
+        cmds.focus(composer_id())
+        return
+    }
+    app.terms.shown.push(id)
+    app.want_terminal(id)
+    app.terms.keys_for = .Some(id)
+    cmds.focus(term_id(id))
+}
+
+/// Gives one input event of the panel to the terminal of the thread with `thread`.
+pub fn App.term_input(mut app: App, thread: u64, move input: TermIn) {
+    let .Some(i) = app.terms.find(thread) else { return }
+    if input.kind is .Focus {
+        app.terms.had_keys = true
+        app.terms.keys_for = .None
+    }
+    app.terms.items[i].panel.input(TermIn.event(move input))
+}
+
+/// The line that the panel shows after its shell ended.
+pub fn exit_line(code: Option<u32>, signal: Option<u32>) -> str {
+    if signal is .Some(n) { return "The shell ended: signal ${n}." }
+    match code {
+        .Some(n) => if n == 0 { "The shell ended." } else { "The shell ended with status ${n}." }
+        .None => "The shell ended."
+    }
+}
+
+/// Records that the shell of the thread with `thread` ended. The panel keeps the last
+/// screen and shows one line with a button for a new shell.
+pub fn App.term_exited(mut app: App, thread: u64, code: Option<u32>, signal: Option<u32>) {
+    let .Some(i) = app.terms.find(thread) else { return }
+    app.terms.items[i].ended = exit_line(code, signal)
+    if app.terms.items[i].panel.focused() { app.terms.items[i].panel.input(plain_event(.Blur)) }
+}
+
+/// Takes the terminal of the thread with `id` out of the app. The loop ends its shell.
+pub fn App.retire_terminal(mut app: App, id: u64) {
+    app.terms.wanted.retain { t => t != id }
+    app.terms.notes.retain { n => n.thread != id }
+    let kept: Vec<Term> = []
+    for term in move std.mem.take(mut app.terms.items) {
+        if term.thread == id {
+            let Term { panel, .. } = move term
+            app.terms.dead.push(move panel)
+        } else {
+            kept.push(move term)
+        }
+    }
+    app.terms.items = move kept
+}
+
+/// Starts a new shell for the selected thread, in place of one that ended or did not
+/// start. The loop ends the old one in this turn and starts the new one in the next turn.
+pub fn App.restart_terminal(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if !app.has_thread() { return }
+    let id = app.threads[app.selected].id
+    // The button is the request of the user for a shell in a run that starts none.
+    if app.terms.mode == .Off { app.terms.mode = .Shell }
+    app.retire_terminal(id)
+    app.want_terminal(id)
+    app.terms.keys_for = .Some(id)
+    cmds.focus(term_id(id))
+}
+
+/// Forgets all that the app keeps for the terminal of a deleted thread.
+pub fn App.drop_terminal(mut app: App, id: u64) {
+    app.terms.shown.retain { t => t != id }
+    if app.terms.keys_for == .Some(id) { app.terms.keys_for = .None }
+    app.retire_terminal(id)
+}
+
+/// Gives each terminal the colors of the theme of the app.
+pub fn App.theme_terminals(mut app: App) {
+    for i in 0..app.terms.items.len() {
+        app.terms.items[i].panel.set_theme(term_theme(app.dark))
+    }
+}
+
+/// The folder for the shell of a thread: the folder of the thread, or the home folder when
+/// the thread has no real folder.
+pub fn term_folder(cwd: str, home: str) -> str {
+    if cwd.starts_with("/") { return cwd.clone() }
+    if home.starts_with("/") { return home.clone() }
+    "/"
+}
+
+/// Ends the shells that `on` put aside and starts the shells that it asked for. The loop
+/// calls this after each turn. It never ends one shell and starts one in the same call:
+/// the new shell waits for the next turn. Returns true when the panel needs a new frame.
+pub fn App.run_terminals(mut app: App) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    if !app.terms.dead.is_empty() {
+        for panel in move std.mem.take(mut app.terms.dead) {
+            let gone = move panel
+            gone.close()
+        }
+        return true
+    }
+    if app.terms.wanted.is_empty() { return false }
+    for id in move std.mem.take(mut app.terms.wanted) {
+        if app.terms.find(id) is .Some(_) { continue }
+        let .Some(t) = thread_index(app.threads, id) else { continue }
+        let cwd = term_folder(app.threads[t].cwd, app.home)
+        match app.terms.mode {
+            .Off => {}
+            .Blank => {
+                app.terms.items.push(Term { thread: id, panel: suture.termview.blank(24, 80, term_theme(app.dark)), cwd })
+                app.terms.starts += 1
+            }
+            .Shell => {
+                let opened = try suture.termview.open(suture.termview.Options { cwd: cwd.clone() }, term_theme(app.dark))
+                match move opened {
+                    .Ok(panel) => {
+                        app.terms.items.push(Term { thread: id, panel, cwd })
+                        app.terms.starts += 1
+                    }
+                    .Err(e) => app.terms.notes.push(TermNote { thread: id, line: "The shell did not start in ${show_path(cwd, app.home)}: ${e.kind}" })
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Ends every shell. Call it before the app ends.
+pub fn App.close_terminals(mut app: App) needs { pty.PtySys, std.os.Libc } {
+    for panel in move std.mem.take(mut app.terms.dead) {
+        let gone = move panel
+        gone.close()
+    }
+    for term in move std.mem.take(mut app.terms.items) {
+        let Term { panel, .. } = move term
+        panel.close()
+    }
+    app.terms.wanted.clear()
+}
+
+/// The button in the header that shows and hides the panel (Cmd+J, as in T3 Code).
+priv fn draw_terminal_button(open: bool, words: bool, hint: bool, p: Palette, mut v: ui.View<Msg>) {
+    let base = ui.Style { radius: RADIUS - 2.0, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0) }
+    let style = if open { v.style(ui.Style { bg: .Some(p.accent), ..base }) } else { v.style(base) }
+    v.row("terminal", ui.Box { w: .Hug, h: .Fixed(CONTROL_H - 2.0), align: .Center, gap: 6.0, style }) { mut v =>
+        v.on_click(Msg.ToggleTerminal)
+        icon(mut v, "icon", "terminal", 12.0, if open { p.fg } else { p.muted })
+        if words {
+            let label = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+            v.text("label", "Terminal", label)
+        }
+        if hint {
+            let keys = v.style(ui.Style { color: .Some(p.label), font: font_small() })
+            v.text("hint", "⌘J", keys)
+        }
+    }
+}
+
+/// The panel: a top edge that changes its height, then the terminal of the selected
+/// thread, or one line with a button when the thread has no shell that runs.
+pub fn draw_terminal(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let id = app.threads[app.selected].id
+    let ground = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    v.col("terminal", ui.Box { h: .Fixed(app.term_h()), style: ground }) { mut v =>
+        let over = app.terms.edge
+        v.col("edge", ui.Box { h: .Fixed(TERM_EDGE_H) }) { mut v =>
+            v.on_drag { ev =>
+                match ev.kind {
+                    .Start => Option<Msg>.Some(Msg.TermDrag { step: .Start })
+                    .Move => Option<Msg>.Some(Msg.TermDrag { step: .Move { dy: ev.y - ev.start_y } })
+                    .End | .Cancel => Option<Msg>.Some(Msg.TermDrag { step: .End })
+                }
+            }
+            // `border-t border-foreground/17`, and the accent color under the pointer.
+            let line = if over { p.primary } else { ui.Color.over_srgb(p.bg, p.fg, 0.17) }
+            v.rect("rule", ui.Box { h: .Fixed(if over { 2.0 } else { 1.0 }), style: v.style(ui.Style { bg: .Some(line) }) })
+        }
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+            let now = !(e.kind is .Leave)
+            if now == over { ui.Reply.Pass } else { ui.Reply.Send(Msg.TermEdge { over: now }) }
+        }
+        v.col_at("pane", id, ui.Box { h: .Fill }) { mut v =>
+            match app.terms.find(id) {
+                .Some(i) => {
+                    app.terms.items[i].panel.view(mut v, "term", { move ev => Msg.Term { thread: id, input: term_in(move ev) } })
+                    if !app.terms.items[i].ended.is_empty() {
+                        v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+                        draw_term_bar(app.terms.items[i].ended, "Start a new shell", p, mut v)
+                    }
+                }
+                .None => {
+                    let waits = app.terms.wanted.contains(id)
+                    let line = if waits { "" } else { term_note(app, id) }
+                    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                        if !waits {
+                            let note = v.style(ui.Style { color: .Some(p.muted), font: font_ui() })
+                            v.text_box("line", line, .Hug, .Hug, note)
+                            draw_term_start("Start a shell", p, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Why the thread with `id` has no terminal.
+priv fn term_note(app: App, id: u64) -> str {
+    for n in app.terms.notes {
+        if n.thread == id { return n.line.clone() }
+    }
+    "This thread has no shell."
+}
+
+/// The button that starts a shell.
+priv fn draw_term_start(label: str, p: Palette, mut v: ui.View<Msg>) {
+    let button = v.style(ui.Style {
+        radius: RADIUS - 2.0, border_w: 1.0, border: .Some(p.border), hover_bg: .Some(p.accent), pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row("start", ui.Box { w: .Hug, h: .Fixed(CONTROL_H - 2.0), align: .Center, style: button }) { mut v =>
+        v.on_click(Msg.TermRestart)
+        let text = v.style(ui.Style { color: .Some(p.fg), font: font_small_medium() })
+        v.text("label", label, text)
+    }
+}
+
+/// The row under a terminal whose shell ended: one line and the button for a new shell.
+priv fn draw_term_bar(line: str, label: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row("ended", ui.Box { h: .Fixed(TERM_BAR_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let note = v.style(ui.Style { color: .Some(p.muted), font: font_small() })
+        v.text_box("line", line, .Fill, .Fixed(LEADING_XS), note)
+        draw_term_start(label, p, mut v)
+    }
+}

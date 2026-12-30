@@ -1,0 +1,174 @@
+{"type": "system", "subtype": "init", "session_id": "id-md", "cwd": "/work/demo"}
+{"type": "stream_event", "event": {"type": "message_start"}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "# Mark"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "down in "}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "a reply\n\nThis reply has "}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "**bold** text, *italic* text, `i"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "nline code` and "}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "a [link "}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "to the docs](https://exa"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "mple.com/docs).\n\n## A list\n\n- Fi"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "rst item\n- Secon"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "d item w"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ith `code`\n- Third item\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "\n1. Step one\n2. Step two\n\n| Name"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " | Value |\n|----"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "--|-----"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "-:|\n| alpha | 1 |\n| beta"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " | 22 |\n\n> A quote with one line"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ".\n\n```python\ndef"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " greet(n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ame: str) -> str:\n    # "}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Say hello.\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 1\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 2\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 3\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 4\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 5\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 6\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 7\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 8\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 9\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 10\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 11\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 12\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 13\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 14\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 15\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 16\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 17\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 18\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 19\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 20\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 21\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 22\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 23\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 24\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 25\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 26\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 27\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 28\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 29\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 30\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 31\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 32\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 33\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 34\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 35\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 36\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 37\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 38\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 39\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 40\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 41\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 42\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 43\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 44\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 45\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 46\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 47\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 48\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 49\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 50\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 51\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 52\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 53\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 54\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 55\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 56\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 57\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 58\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 59\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 60\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 61\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 62\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 63\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 64\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 65\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 66\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 67\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 68\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 69\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 70\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 71\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 72\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 73\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 74\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 75\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 76\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 77\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 78\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 79\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 80\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 81\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 82\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 83\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 84\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 85\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 86\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 87\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 88\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 89\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 90\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 91\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 92\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 93\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 94\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 95\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 96\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 97\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 98\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 99\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 100\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 101\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 102\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 103\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 104\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 105\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 106\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 107\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 108\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 109\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 110\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 111\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 112\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 113\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 114\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 115\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 116\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 117\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 118\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 119\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 120\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 121\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 122\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 123\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 124\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 125\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 126\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 127\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 128\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 129\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 130\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 131\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 132\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 133\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 134\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 135\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 136\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 137\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 138\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 139\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 140\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 141\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 142\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 143\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 144\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 145\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 146\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 147\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 148\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 149\n"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "    total = total + 150\n"}}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "# Markdown in a reply\n\nThis reply has **bold** text, *italic* text, `inline code` and a [link to the docs](https://example.com/docs).\n\n## A list\n\n- First item\n- Second item with `code`\n- Third item\n\n1. Step one\n2. Step two\n\n| Name | Value |\n|------|------:|\n| alpha | 1 |\n| beta | 22 |\n\n> A quote with one line.\n\n```python\ndef greet(name: str) -> str:\n    # Say hello.\n    total = total + 1\n    total = total + 2\n    total = total + 3\n    total = total + 4\n    total = total + 5\n    total = total + 6\n    total = total + 7\n    total = total + 8\n    total = total + 9\n    total = total + 10\n    total = total + 11\n    total = total + 12\n    total = total + 13\n    total = total + 14\n    total = total + 15\n    total = total + 16\n    total = total + 17\n    total = total + 18\n    total = total + 19\n    total = total + 20\n    total = total + 21\n    total = total + 22\n    total = total + 23\n    total = total + 24\n    total = total + 25\n    total = total + 26\n    total = total + 27\n    total = total + 28\n    total = total + 29\n    total = total + 30\n    total = total + 31\n    total = total + 32\n    total = total + 33\n    total = total + 34\n    total = total + 35\n    total = total + 36\n    total = total + 37\n    total = total + 38\n    total = total + 39\n    total = total + 40\n    total = total + 41\n    total = total + 42\n    total = total + 43\n    total = total + 44\n    total = total + 45\n    total = total + 46\n    total = total + 47\n    total = total + 48\n    total = total + 49\n    total = total + 50\n    total = total + 51\n    total = total + 52\n    total = total + 53\n    total = total + 54\n    total = total + 55\n    total = total + 56\n    total = total + 57\n    total = total + 58\n    total = total + 59\n    total = total + 60\n    total = total + 61\n    total = total + 62\n    total = total + 63\n    total = total + 64\n    total = total + 65\n    total = total + 66\n    total = total + 67\n    total = total + 68\n    total = total + 69\n    total = total + 70\n    total = total + 71\n    total = total + 72\n    total = total + 73\n    total = total + 74\n    total = total + 75\n    total = total + 76\n    total = total + 77\n    total = total + 78\n    total = total + 79\n    total = total + 80\n    total = total + 81\n    total = total + 82\n    total = total + 83\n    total = total + 84\n    total = total + 85\n    total = total + 86\n    total = total + 87\n    total = total + 88\n    total = total + 89\n    total = total + 90\n    total = total + 91\n    total = total + 92\n    total = total + 93\n    total = total + 94\n    total = total + 95\n    total = total + 96\n    total = total + 97\n    total = total + 98\n    total = total + 99\n    total = total + 100\n    total = total + 101\n    total = total + 102\n    total = total + 103\n    total = total + 104\n    total = total + 105\n    total = total + 106\n    total = total + 107\n    total = total + 108\n    total = total + 109\n    total = total + 110\n    total = total + 111\n    total = total + 112\n    total = total + 113\n    total = total + 114\n    total = total + 115\n    total = total + 116\n    total = total + 117\n    total = total + 118\n    total = total + 119\n    total = total + 120\n    total = total + 121\n    total = total + 122\n    total = total + 123\n    total = total + 124\n    total = total + 125\n    total = total + 126\n    total = total + 127\n    total = total + 128\n    total = total + 129\n    total = total + 130\n    total = total + 131\n    total = total + 132\n    total = total + 133\n    total = total + 134\n    total = total + 135\n    total = total + 136\n    total = total + 137\n    total = total + 138\n    total = total + 139\n    total = total + 140\n    total = total + 141\n    total = total + 142\n    total = total + 143\n    total = total + 144\n    total = total + 145\n    total = total + 146\n    total = total + 147\n    total = total + 148\n    total = total + 149\n    total = total + 150\n"}]}}
+{"type": "result", "subtype": "success", "result": "# Markdown in a reply\n\nThis reply has **bold** text, *italic* text, `inline code` and a [link to the docs](https://example.com/docs).\n\n## A list\n\n- First item\n- Second item with `code`\n- Third item\n\n1. Step one\n2. Step two\n\n| Name | Value |\n|------|------:|\n| alpha | 1 |\n| beta | 22 |\n\n> A quote with one line.\n\n```python\ndef greet(name: str) -> str:\n    # Say hello.\n    total = total + 1\n    total = total + 2\n    total = total + 3\n    total = total + 4\n    total = total + 5\n    total = total + 6\n    total = total + 7\n    total = total + 8\n    total = total + 9\n    total = total + 10\n    total = total + 11\n    total = total + 12\n    total = total + 13\n    total = total + 14\n    total = total + 15\n    total = total + 16\n    total = total + 17\n    total = total + 18\n    total = total + 19\n    total = total + 20\n    total = total + 21\n    total = total + 22\n    total = total + 23\n    total = total + 24\n    total = total + 25\n    total = total + 26\n    total = total + 27\n    total = total + 28\n    total = total + 29\n    total = total + 30\n    total = total + 31\n    total = total + 32\n    total = total + 33\n    total = total + 34\n    total = total + 35\n    total = total + 36\n    total = total + 37\n    total = total + 38\n    total = total + 39\n    total = total + 40\n    total = total + 41\n    total = total + 42\n    total = total + 43\n    total = total + 44\n    total = total + 45\n    total = total + 46\n    total = total + 47\n    total = total + 48\n    total = total + 49\n    total = total + 50\n    total = total + 51\n    total = total + 52\n    total = total + 53\n    total = total + 54\n    total = total + 55\n    total = total + 56\n    total = total + 57\n    total = total + 58\n    total = total + 59\n    total = total + 60\n    total = total + 61\n    total = total + 62\n    total = total + 63\n    total = total + 64\n    total = total + 65\n    total = total + 66\n    total = total + 67\n    total = total + 68\n    total = total + 69\n    total = total + 70\n    total = total + 71\n    total = total + 72\n    total = total + 73\n    total = total + 74\n    total = total + 75\n    total = total + 76\n    total = total + 77\n    total = total + 78\n    total = total + 79\n    total = total + 80\n    total = total + 81\n    total = total + 82\n    total = total + 83\n    total = total + 84\n    total = total + 85\n    total = total + 86\n    total = total + 87\n    total = total + 88\n    total = total + 89\n    total = total + 90\n    total = total + 91\n    total = total + 92\n    total = total + 93\n    total = total + 94\n    total = total + 95\n    total = total + 96\n    total = total + 97\n    total = total + 98\n    total = total + 99\n    total = total + 100\n    total = total + 101\n    total = total + 102\n    total = total + 103\n    total = total + 104\n    total = total + 105\n    total = total + 106\n    total = total + 107\n    total = total + 108\n    total = total + 109\n    total = total + 110\n    total = total + 111\n    total = total + 112\n    total = total + 113\n    total = total + 114\n    total = total + 115\n    total = total + 116\n    total = total + 117\n    total = total + 118\n    total = total + 119\n    total = total + 120\n    total = total + 121\n    total = total + 122\n    total = total + 123\n    total = total + 124\n    total = total + 125\n    total = total + 126\n    total = total + 127\n    total = total + 128\n    total = total + 129\n    total = total + 130\n    total = total + 131\n    total = total + 132\n    total = total + 133\n    total = total + 134\n    total = total + 135\n    total = total + 136\n    total = total + 137\n    total = total + 138\n    total = total + 139\n    total = total + 140\n    total = total + 141\n    total = total + 142\n    total = total + 143\n    total = total + 144\n    total = total + 145\n    total = total + 146\n    total = total + 147\n    total = total + 148\n    total = total + 149\n    total = total + 150\n", "is_error": false, "session_id": "id-md"}

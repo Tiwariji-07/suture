@@ -59,6 +59,7 @@ pub fn App.load(mut app: App, keep_theme: bool) -> Option<u64> needs { std.sys.F
             app.default_model = s.default_model.clone()
             app.projects = s.projects.clone()
             wanted = s.selected_thread
+            app.load_layout()
         }
         .Err(e) => {
             // The damaged file stays as it is, so that the user can repair it.
@@ -121,4 +122,49 @@ pub fn App.save_settings(mut app: App) needs { std.sys.Fs } {
     if (try suture.store.save_settings(app.data, settings)) is .Err(e) {
         app.warn(store_line("Could not save", e))
     }
+}
+
+/// What the app keeps about the layout of the window: the height of the terminal panel.
+/// It has its own file, because `suture.store.Settings` has no field for it.
+@derive(Copy, std.Json)
+priv struct Layout {
+    terminal_height: f32 = TERM_H
+}
+
+priv const LAYOUT_FILE: str = "layout.json"
+
+/// Reads the layout file. A file that is absent or damaged keeps the defaults.
+pub fn App.load_layout(mut app: App) needs { std.sys.Fs } {
+    if app.data.is_empty() { return }
+    let path = std.path.join(app.data, LAYOUT_FILE)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        // No file yet: the first run, or a user who never changed the layout.
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, .. } => {
+            app.warn("Could not load ${LAYOUT_FILE}: ${kind}")
+            return
+        }
+        std.Malformed { .. } => {
+            app.warn("Could not load ${LAYOUT_FILE}: the file is not text")
+            return
+        }
+    }
+    let bytes: [u8] = text
+    let layout = std.json.decode_bytes<Layout>(bytes) catch {
+        e => {
+            app.warn("Could not load ${LAYOUT_FILE}: invalid JSON at byte ${e.at}")
+            return
+        }
+    }
+    if std.f32.is_finite(layout.terminal_height) && layout.terminal_height > 0.0 {
+        app.terms.height = layout.terminal_height
+    }
+}
+
+/// Saves the height of the terminal panel.
+pub fn App.save_layout(mut app: App) needs { std.sys.Fs } {
+    if app.data.is_empty() || !app.settings_ok { return }
+    let json = std.json.encode(Layout { terminal_height: app.terms.height })
+    let saved = try { std.sys.write_text(std.path.join(app.data, LAYOUT_FILE), json)? }
+    if saved is .Err(e) { app.warn("Could not save ${LAYOUT_FILE}: ${e.kind}") }
 }

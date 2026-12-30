@@ -38,6 +38,7 @@ pub fn draw_header(app: App, p: Palette, mut v: ui.View<Msg>) {
                 v.text("path", if short { folder_name(t.cwd) } else { show_path(t.cwd, app.home) }, meta)
             }
         }
+        draw_terminal_button(app.term_shown(), room >= HEADER_CWD_MIN_W, room >= HEADER_MODEL_MIN_W, p, mut v)
         draw_changes_button(app.changes.open, !tight, p, mut v)
     }
 }
@@ -117,7 +118,7 @@ pub fn draw_messages(app: App, p: Palette, mut v: ui.View<Msg>) {
                             let group = v.open_col_ix(i, ui.Box { gap: PART_GAP })
                             defer v.end(move group)
                             if t.messages[i].role == .User {
-                                draw_user_message(t.messages[i], p, mut v)
+                                draw_user_message(app, t.id, i, t.messages[i], p, mut v)
                             } else {
                                 draw_assistant_message(app, t.id, i, t.messages[i], p, mut v)
                             }
@@ -144,12 +145,18 @@ pub fn message_stamp(app: App, thread: u64, index: u64, m: suture.model.Message)
         match m.parts[i] {
             .Text { md } => {
                 h.add(11)
-                h.text(md)
+                // The document counts its changes, so the stamp reads no text.
+                app.md.stamp(CardKey { thread, msg: index, part: i }, md, mut h)
             }
             .Thinking { text } => {
                 h.add(12)
-                h.text(text)
-                h.add(if app.is_open(CardKey { thread, msg: index, part: i }) { 1u64 } else { 0u64 })
+                let key = CardKey { thread, msg: index, part: i }
+                if app.is_open(key) {
+                    h.add(1)
+                    app.md.stamp(key, text, mut h)
+                } else {
+                    h.add(0)
+                }
             }
             .Tool { call } => {
                 h.add(13)
@@ -245,13 +252,14 @@ priv fn draw_empty(app: App, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// A user message: a bubble on the right that takes at most 80% of the column.
-priv fn draw_user_message(m: suture.model.Message, p: Palette, mut v: ui.View<Msg>) {
+/// A user message: a bubble on the right that takes at most 80% of the column. T3 Code
+/// draws the text of a user message as Markdown too.
+priv fn draw_user_message(app: App, thread: u64, msg: u64, m: suture.model.Message, p: Palette, mut v: ui.View<Msg>) {
     let bubble = v.style(ui.Style { bg: .Some(p.message), radius: RADIUS_2XL, pad: ui.Insets.all(BUBBLE_PAD) })
     v.row("user", ui.Box { justify: .End }) { mut v =>
         v.col("bubble", ui.Box { w: .Hug, max_w: CHAT_MAX_W * BUBBLE_MAX_FRACTION, gap: PART_GAP, style: bubble }) { mut v =>
             for i in 0..m.parts.len() {
-                if m.parts[i] is .Text { md } { draw_markdown(mut v, "text-${i}", md, p, p.fg) }
+                if m.parts[i] is .Text { md } { draw_text_part(app, CardKey { thread, msg, part: i }, md, .Bubble, p, mut v) }
             }
         }
     }
@@ -262,8 +270,8 @@ priv fn draw_assistant_message(app: App, thread: u64, msg: u64, m: suture.model.
     for i in 0..m.parts.len() {
         let key = CardKey { thread, msg, part: i }
         match m.parts[i] {
-            .Text { md } => draw_markdown(mut v, "text-${i}", md, p, p.fg_soft)
-            .Thinking { text } => draw_thinking(app.is_open(key), key, text, p, mut v)
+            .Text { md } => draw_text_part(app, key, md, .Reply, p, mut v)
+            .Thinking { text } => draw_thinking(app, key, text, p, mut v)
             .Tool { call } => draw_tool(app, key, call, p, mut v)
         }
     }
@@ -290,7 +298,8 @@ priv fn card_head_style(p: Palette, mut v: ui.View<Msg>) -> ui.StyleId {
 }
 
 /// A thinking block. It is closed until the user opens it.
-priv fn draw_thinking(open: bool, key: CardKey, text: str, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_thinking(app: App, key: CardKey, text: str, p: Palette, mut v: ui.View<Msg>) {
+    let open = app.is_open(key)
     v.col_at("think", key.part, ui.Box { gap: 4.0 }) { mut v =>
         let head = card_head_style(p, mut v)
         v.row("head", ui.Box { w: .Hug, align: .Center, gap: TOOL_ROW_GAP, style: head }) { mut v =>
@@ -304,7 +313,7 @@ priv fn draw_thinking(open: bool, key: CardKey, text: str, p: Palette, mut v: ui
             v.row("body", ui.Box { gap: TOOL_ROW_GAP, pad: ui.Insets { left: 11.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
                 v.rect("rule", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border), radius: 1.0 }) })
                 v.col("text", ui.Box { pad: ui.Insets { left: TOOL_BODY_INDENT - 23.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    draw_markdown(mut v, "md", text, p, p.muted)
+                    draw_text_part(app, key, text, .Quiet, p, mut v)
                 }
             }
         }
